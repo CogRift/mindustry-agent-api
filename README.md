@@ -36,6 +36,7 @@ Mlogly — проектируемая веб-IDE, компилятор и ген
 - [Пайплайн компиляции](docs/compiler/pipeline.md)
 - [Диагностика и привязка ошибок](docs/diagnostics/diagnostic-contract.md)
 - [Контракт RTOS](docs/rtos/kernel-contract.md)
+- [Предложения по координации и отказоустойчивости](docs/architecture/proposals/coordination-and-failover.md)
 - [Базовые блоки и libraries](docs/blocks/base-blocks-and-libraries.md)
 - [Реестр команд](docs/mindustry/command-registry.md)
 - [Agent API](docs/debug/agent-api.md)
@@ -50,7 +51,7 @@ Mlogly — проектируемая веб-IDE, компилятор и ген
 
 Каталоги и файлы используют **kebab-case**. Поля сериализованных данных — camelCase. Имена сущностей — стабильные opaque IDs, независимые от отображаемых имён. Нативные символы Mindustry сохраняют точное написание.
 
-Контейнер — ZIP. Расширение `.mlogly` — PROPOSED/OPEN. `.mips` — версионированное сериализованное Blockly workspace с Mlogly metadata; точная схема envelope — OPEN.
+Контейнер — ZIP. Расширение .mlogly — PROPOSED/OPEN. .mips — версионированное сериализованное Blockly workspace с Mlogly metadata; точная схема envelope — OPEN.
 
 ## Источники истины
 

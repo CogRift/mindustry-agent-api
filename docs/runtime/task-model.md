@@ -10,15 +10,25 @@
 
 ## Static task — ACCEPTED
 
-- Полная программа размещается на одном конкретном processor.
+- Полная программа размещается на совместимом processor.
 - Задача **никогда не делится** на сегменты.
-- На Yield scheduler может получить управление, но program counter, local variables и runtime state остаются в processor-resident slot.
+- На Yield scheduler может получить управление, но program counter, local variables и runtime state остаются в processor-resident context.
 - Нет serialization в shared memory и последующего restore.
 - Экземпляр закреплён за допустимым processor/context slot.
 - Любая native Mindustry Object variable, используемая задачей, автоматически делает задачу static.
 - Если полная программа вместе с необходимой RTOS/dispatch частью не помещается в доступный program budget, compile/placement завершится диагностикой; splitting запрещён.
 
-threadCount > 1 для static запрашивает полные копии программы, каждая должна иметь собственный допустимый resident slot и корректные link bindings. Возможность и пределы такого клонирования требуют проверки на реальных процессорах — OPEN. Если слотов или подходящих link profiles нет, scheduler не должен притворяться, что копии созданы.
+### Static threadCount
+
+threadCount=N требует N полных копий с независимыми resident contexts и совместимыми link bindings. Это не означает N физических executors внутри одного processor. В текущей модели Mindustry LogicBuild имеет один LExecutor, одну instruction array и один @counter.
+
+**Baseline:** один static task instance на один физический processor. Размещение нескольких static instances на одном processor допускается только после реализации и проверки composite MLOG image с отдельными processor-resident variable namespaces и независимым control-flow state для каждой копии. Все такие instances совместно используют instruction budget и один executor; это кооперативное multiplexing, а не параллельное исполнение.
+
+Static allocation — compile/deployment phase. Для каждой копии проверяются: generated instruction budget с RTOS overhead; processor eligibility; полная link profile; resident variable/Object storage; конфликт с другими назначенными static allocations. При нехватке ресурса выдаётся STATIC_SLOT_UNAVAILABLE. По умолчанию deployment всех N копий — all-or-nothing; запуск меньшего количества допускается только по явной политике пользователя.
+
+Нативные Object references остаются только в локальном resident контексте назначенного processor. Их нельзя переносить на другой processor как часть dynamic continuation. Потеря link после запуска переводит соответствующий instance в FAILED/degraded; автоматическая миграция запрещена.
+
+Подробный контракт — [Static clone allocation proposal](../architecture/proposals/coordination-and-failover.md#4-static-task-clone-allocation).
 
 ## Dynamic task — ACCEPTED
 
@@ -48,7 +58,7 @@ Promotion действует на всю task, не только на одну �
 threadCount — положительное целое, количество копий логической задачи. В UI лучше показывать «Потоки / instances» с пояснением «создаёт независимые экземпляры задачи».
 
 - Dynamic N: N отдельных contexts; local variables изолированы по instance. Scheduler распределяет runnable instances по совместимым processor queues. Сегменты каждой копии проходят последовательно.
-- Static N: N полных программных копий, закреплённых за отдельными resident slots/processor targets; нельзя мигрировать и делить. Фактическая capacity и Object link constraints определяют, выполнимо ли размещение.
+- Static N: N полных resident instances, закреплённых за совместимыми processor allocations. По умолчанию один instance на физический processor; composite multiplexing — отдельная проверяемая возможность.
 - Default 1 — рекомендация, не архитектурное ограничение.
 - Глобального искусственного лимита threadCount нет; реальная вместимость определяется игрой, processor topology, generated program sizes и shared memory.
 
@@ -77,7 +87,7 @@ Yield отдаёт управление RTOS scheduler и фиксирует т�
 
 ## OPEN
 
-- Допустимость клонирования static task и resident slots на каждом processor kind.
+- Максимальная static clone capacity на каждом processor profile и feasibility composite resident multiplexing.
 - Требование user-authored Yield vs безопасные compiler-generated Yield points.
 - Recovery dynamic context при исчезновении processor после save/до restore.
 - Какие global/super operations имеют определённую атомарность/ordering.

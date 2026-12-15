@@ -15,19 +15,25 @@ Scheduler is not embedded into kernel source. Master/slave consume versioned sch
 
 Master occupies one dedicated processor within a cluster. Responsibilities: startup and system initialization; discovery/reconciliation of linked memory banks/cells; assign and verify memory markers/order; initialize RTOS memory regions and queues; start/stop task instances and worker programs; dispatch dynamic runnable instances/segments; preserve sequential continuation ordering; monitor worker heartbeat and load; run Global Watchdog; record failure/recovery telemetry.
 
+Master is the sole writer of dispatch slots, scheduler queue ownership, dispatch generations and master epoch. It sends work through master-owned per-worker inbox records. Workers write only their own result/telemetry outboxes. The master validates the worker's masterEpoch + dispatchSequence before consuming a completion and issuing the next segment.
+
+Do not use a multi-worker read/write/reread claim against one FREE slot: without CAS, the loser is not guaranteed to detect that it lost. Backpressure leaves work queued when inboxes/slots are full; it never overwrites in-flight work.
+
 Master does not execute user task bodies unless a separately defined management operation is created. Its own generated MLOG size must fit its processor's instruction limit.
 
 ## Slave / micro
 
-Slave runs assigned user program parts and reports to shared memory: last invocation/completed work marker; last Yield timestamp/tick; recent execution duration or measured instruction throughput; active task/instance/segment IDs; queue depth or ready count; fault/error state; heartbeat sequence.
+Slave runs assigned user program parts and reports to its own mailbox: last invocation/completion tick; completed work units; completed/failed assignment count; pending assignment count; current task/instance/segment IDs; dispatch sequence and epoch; fault/error state; heartbeat sequence.
+
+Load is named throughput, latency and estimatedCapacityRatio, not CPU utilization. @counter is the next instruction position, not an instruction-execution counter. @ipt is the processor instruction allowance per tick. See [telemetry proposal](../architecture/proposals/coordination-and-failover.md#2-processor-load-telemetry).
 
 Exact microprocessor measurement primitives must come from game registry. Where true CPU utilization is unavailable, the metric is called estimated load/throughput, not CPU percentage.
 
 ## Scheduler
 
-Scheduler owns task states and queues: CREATED → READY → RUNNING → YIELDED/WAITING → READY → COMPLETED, plus STOPPED/FAILED. State transitions are versioned.
+Scheduler owns task states and queues: CREATED → READY → ASSIGNED → RUNNING → YIELDED/WAITING → READY → COMPLETED, plus STOPPED/FAILED. State transitions are versioned and written only by active master.
 
-For dynamic task: Yield writes a complete continuation record; another processor may claim the next segment only after validating that continuation and acquiring the next state version. For static task: Yield changes ready/running status, but resident context stays on the pinned processor.
+For dynamic task: Yield writes a complete continuation record; master assigns the next segment only after validating that continuation and its schema. Another processor may claim no shared slot; it executes only the dispatch assigned to its inbox. For static task: Yield changes scheduling state, but resident context stays on the pinned processor.
 
 ThreadCount instances have unique instance IDs and independent local contexts. Scheduler can distribute runnable dynamic instances (for example 4/6) according to measured capacity. It does not multiply segment count into instance count.
 
@@ -37,10 +43,18 @@ Global Watchdog tracks worker heartbeat sequence/age, master progress and schedu
 
 Recovery must be idempotent. A task may be retried only when its side effects are declared replay-safe or guarded by checkpoints. The watchdog must not duplicate a non-idempotent task after ambiguous completion.
 
+## Master failover
+
+Use one active master and an ordered cold-standby candidate. Heartbeat timeout means MASTER_SUSPECTED, not permission to promote. Epoch-based shared-memory election alone cannot prevent two writers. Standby must first fence the former master (candidate: disable it through a validated control enabled false operation and verify disabled state; otherwise require authoritative absence from provider/operator). Only then increment epoch and become sole dispatch writer.
+
+If fencing cannot be proved, dispatch remains frozen/degraded. Reconciliation of old RUNNING assignments retries only replay-safe/checkpointed work; all ambiguous non-idempotent outcomes are FAILED/OUTCOME_UNKNOWN. The old master remains disabled and can rejoin only through reset-to-standby. See [failover proposal](../architecture/proposals/coordination-and-failover.md#3-master-failover-and-fencing).
+
 ## OPEN
 
+- Exact memory read/write visibility and multi-position record validation under processor interleaving.
+- Whether a non-privileged standby can reliably control and read back the active master within range/link constraints on all target processor profiles.
+- Fencing behavior if active master and first standby are both lost.
 - Multiple master clusters: discovery and cross-cluster super-memory coordination.
-- Exact atomic claim/queue protocol on MLOG memory.
-- Available processor timing/load counters by processor kind.
-- Failover if the master processor itself is lost.
-- Static thread clones and resident slot guarantees.
+- Exact atomic claim/queue protocol is replaced by the proposed single-writer dispatch + worker mailbox protocol; its runtime timing and throughput need measurement.
+- Available processor timing/load counters by processor kind; telemetry currently reports estimates rather than CPU percentage.
+- Static resident allocation capacity and composite multiplexing feasibility.

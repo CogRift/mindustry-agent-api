@@ -39,6 +39,31 @@ Canonical address — (logicalMemoryId, physicalKind, index). Bank index 0–511
 
 Отдельно выделяются super variables, global variables per CodeSpace, dynamic task contexts per task/instance, scheduler queues, continuation descriptors, master/slave telemetry, watchdog, inventory metadata and firmware-owned ranges. У каждой allocation записи есть owner, size, serializer, schema version and lifetime. Пересечение диапазонов запрещено.
 
-## Concurrency
+## Concurrency and ownership
 
-Нельзя предполагать, что несколько MLOG read/write команд образуют атомарную транзакцию. Shared records используют single-writer ownership либо versioned sequence protocol (write-in-progress / completed version). Readers проверяют согласованность multi-cell record. Scheduler queues and task contexts обязаны иметь version/sequence validation.
+Несколько MLOG read/write операций не образуют атомарную транзакцию. read → check → write → reread не является CAS: два worker могут по очереди увидеть собственную запись до того, как второй перезапишет слот, и оба принять claim. Версионирование помогает отбрасывать устаревшие сообщения, но не делает multi-writer claim безопасным.
+
+**PROPOSED default:** single-writer ownership для каждой общей записи:
+- active master — единственный writer scheduler queue, dispatch slots, slot generations and master epoch;
+- каждый worker — единственный writer своей telemetry/result mailbox;
+- master читает worker outbox, затем подтверждает потребление через собственную следующую dispatch generation;
+- worker принимает только адресованный ему dispatch с новым sequence и текущим epoch;
+- stale result/dispatch с несовпадающей парой (epoch, sequence) игнорируется и диагностируется.
+
+Не использовать общую очередь, из которой несколько worker конкурируют за один FREE слот через read/write/reread. Делать per-worker inbox/outbox, а работу назначать централизованно. Повторное использование mailbox разрешается только после того, как подтверждено потребление предыдущего sequence.
+
+Epoch и generation защищают от ABA/stale records при соблюдении single-writer ownership. Они не заменяют CAS и не служат fencing при двух активных master. Без master fencing переход к другому writer остаётся небезопасным.
+
+Backpressure обязателен: полная очередь не перезаписывается; новая работа остаётся READY, растут pending depth/QUEUE_FULL telemetry. Размер dispatch slots и mailbox рассчитывается из числа workers, in-flight assignments, continuation size и доступной shared memory; фиксированное число не зашивать.
+
+Полный proposed dispatch/worker mailbox protocol — [Coordination proposals](../architecture/proposals/coordination-and-failover.md#1-dispatch-slots-and-worker-mailboxes).
+
+## Master epoch and failover
+
+Master heartbeat includes masterEpoch, sequence and @tick. Timeout sets MASTER_SUSPECTED; epoch increment in shared memory alone does not fence stale master. Standby may become active only after a validated game-side fence disables the previous processor or authoritative provider reports it absent. If fencing cannot be proved, freeze dispatch and require operator/provider recovery. Details: [cold standby and fencing](../architecture/proposals/coordination-and-failover.md#3-master-failover-and-fencing).
+
+## Record consistency
+
+Shared records use fixed schemas and explicit owner. Multi-position records include version/sequence and validity marker. Single-writer reduces overlapping writes but does not make an arbitrary multi-position update atomic to readers; use write-in-progress/committed generations and validate reads before acting. Readers must reject incomplete or inconsistent records.
+
+MLOG memory is numeric. Native Object references are never stored as pointers.

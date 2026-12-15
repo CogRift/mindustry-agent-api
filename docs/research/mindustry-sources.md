@@ -1,6 +1,6 @@
 # Mindustry research sources
 
-Research snapshot: 2026-12-15. GitHub master and community wiki content can change; production behavior records must pin exact release/commit and mod set.
+Research snapshot: 2026-12-16. GitHub master and community wiki content can change; production behavior records must pin exact release/commit and mod set.
 
 ## Source hierarchy
 
@@ -29,6 +29,23 @@ References:
 - https://mindustrygame.github.io/wiki/logic/3-variables/
 - https://github.com/Anuken/Mindustry/blob/master/core/src/mindustry/world/blocks/logic/LogicBlock.java
 - https://github.com/Anuken/Mindustry/blob/master/core/src/mindustry/logic/LAssembler.java
+
+### Processor counters and per-tick budget
+The Logic Wiki documents @counter as the next line/instruction position (program counter), not a count of executed instructions. It documents @ipt as instructions executed per tick (60 ticks/second), with base values Micro=2, Logic=8 and Hyper=25. @tick is elapsed map ticks. These values are profile/version dependent; query active game/mod.
+
+The current upstream LExecutor source has one instruction array, one counter variable and one ipt value per executor. runOnce() advances the current counter as an instruction executes. LogicBuild owns one LExecutor and executes its instruction loop only while enabled.
+
+References:
+- https://mindustrygame.github.io/wiki/logic/3-variables/
+- https://github.com/Anuken/Mindustry/blob/master/core/src/mindustry/logic/LExecutor.java
+- https://github.com/Anuken/Mindustry/blob/master/core/src/mindustry/world/blocks/logic/LogicBlock.java
+
+### Building control and master fencing candidate
+Current upstream LExecutor.ControlI implements building control and records the disabler when changing enabled. A non-privileged processor may control only a valid linked/in-range building under the current link/team/range rules. LogicBuild.updateTile() runs the instruction loop only when enabled is true. This suggests control enabled false plus authoritative read-back may be a fencing candidate for cold standby, but must be validated on the target game/mod and link profile.
+
+References:
+- https://github.com/Anuken/Mindustry/blob/master/core/src/mindustry/logic/LExecutor.java
+- https://github.com/Anuken/Mindustry/blob/master/core/src/mindustry/world/blocks/logic/LogicBlock.java
 
 ### Instruction count
 The inspected upstream LExecutor source currently defines maxInstructions = 1000. It is a generated instruction/program limit, not a Blockly block count. Game/mod runtime query remains mandatory.
