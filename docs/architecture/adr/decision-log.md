@@ -1,0 +1,17 @@
+# ADR decision log
+
+| ADR | Topic | Status |
+|---|---|---|
+| [0001](0001-zip-vfs.md) | ZIP VFS; IDE outside project | ACCEPTED; extension and exact MIPS envelope OPEN |
+| [0002](0002-naming.md) | kebab-case paths, serialized naming and stable IDs | ACCEPTED |
+| [0003](0003-task-execution.md) | Static/dynamic task semantics, Yield and threadCount | ACCEPTED; static clone capacity OPEN |
+| [0004](0004-variables-and-inference.md) | super/global/local scopes and type inference | ACCEPTED; cross-cluster consistency OPEN |
+| [0005](0005-memory-inventory.md) | Unified cell/bank inventory and startup markers | ACCEPTED; marker location OPEN |
+| [0006](0006-command-registry.md) | Game-sourced command registry and validation | ACCEPTED |
+| [0007](0007-agent-api.md) | CLI host API over HTTP and WebSocket | ACCEPTED; host security/binding details OPEN |
+| [0008](0008-md3.md) | MD3 Expressive adapter | ACCEPTED; concrete component library OPEN |
+| [0009](0009-mod-last.md) | Mindustry editor-modification mod is the last phase | ACCEPTED |
+
+Topics such as compiler partitioning, RTOS contracts, firmware/build/out separation, diagnostics and the detailed project VFS are specified in their corresponding architecture documents. They are not assigned separate ADR numbers in this baseline.
+
+Every ADR follows decision → reason → alternatives → cost/risk. An OPEN implementation detail does not revoke the accepted high-level decision.

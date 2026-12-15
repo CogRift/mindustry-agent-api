@@ -1,0 +1,83 @@
+# Static and dynamic task model
+
+## Два разных параметра
+
+- **Execution class** определяет сохранение состояния и возможность деления: static или dynamic.
+- **threadCount** определяет число независимых копий задачи.
+- **Segment count** определяется compiler и не равен threadCount.
+
+Например, dynamic task с threadCount=10 создаёт 10 независимых instances с отдельными local variables. Если compiler разбил программу на 3 сегмента, каждый instance проходит собственную последовательность из 3 сегментов; количество сегментов не умножает threadCount.
+
+## Static task — ACCEPTED
+
+- Полная программа размещается на одном конкретном processor.
+- Задача **никогда не делится** на сегменты.
+- На Yield scheduler может получить управление, но program counter, local variables и runtime state остаются в processor-resident slot.
+- Нет serialization в shared memory и последующего restore.
+- Экземпляр закреплён за допустимым processor/context slot.
+- Любая native Mindustry Object variable, используемая задачей, автоматически делает задачу static.
+- Если полная программа вместе с необходимой RTOS/dispatch частью не помещается в доступный program budget, compile/placement завершится диагностикой; splitting запрещён.
+
+threadCount > 1 для static запрашивает полные копии программы, каждая должна иметь собственный допустимый resident slot и корректные link bindings. Возможность и пределы такого клонирования требуют проверки на реальных процессорах — OPEN. Если слотов или подходящих link profiles нет, scheduler не должен притворяться, что копии созданы.
+
+## Dynamic task — ACCEPTED
+
+- Каждый instance имеет отдельный serializable context.
+- При каждом scheduler-visible Yield сохраняются все live values, continuation/program counter, task/instance ID, текущий сегмент, control-flow state, loop/call state, wait/status/error state и schema version.
+- При возобновлении processor загружает context и продолжает с сохранённой точки.
+- Dynamic task можно делить на цепочку последовательных segments, если все split-boundary значения сериализуемы и доступна безопасная точка передачи.
+- Instance последовательно исполняет segment 0, Yield/save, segment 1, Yield/save, далее. Два сегмента одного instance не исполняются одновременно.
+- Разные instances могут работать параллельно на разных processors.
+- Scheduler может распределять новые runnable instances по processor queues согласно измеренной загрузке.
+
+## Object → automatic static promotion
+
+Типы не указываются пользователем вручную. Compiler анализирует все присваивания и типы выходов блоков. Если любой путь присваивает native Mindustry Object, задача автоматически становится static.
+
+Примеры:
+- set a = 1 + 1 → num; static promotion нет.
+- set a = reactor1 → linked Building/Object; задача становится static.
+- Если ветви присваивают number и Object, объединённый тип — mixed/union, содержащий Object; задача становится static.
+- Library wrapper над настоящим Building/Unit Object наследует Object semantics.
+- Числовой сериализуемый locator record (например, x/y + kind) не является Object; задача может оставаться dynamic, пока не разрешит ссылку в настоящий Object.
+
+Promotion действует на всю task, не только на одну ветвь. IDE показывает блок-причину и присваивание, из-за которого task стала static.
+
+## threadCount — instances, не OS threads
+
+threadCount — положительное целое, количество копий логической задачи. В UI лучше показывать «Потоки / instances» с пояснением «создаёт независимые экземпляры задачи».
+
+- Dynamic N: N отдельных contexts; local variables изолированы по instance. Scheduler распределяет runnable instances по совместимым processor queues. Сегменты каждой копии проходят последовательно.
+- Static N: N полных программных копий, закреплённых за отдельными resident slots/processor targets; нельзя мигрировать и делить. Фактическая capacity и Object link constraints определяют, выполнимо ли размещение.
+- Default 1 — рекомендация, не архитектурное ограничение.
+- Глобального искусственного лимита threadCount нет; реальная вместимость определяется игрой, processor topology, generated program sizes и shared memory.
+
+## Eligibility dynamic splitting
+
+Task остаётся dynamic/splittable только если:
+1. Все live values на boundary сериализуемы.
+2. Нет native Object reference.
+3. Program counter и control-flow continuation можно восстановить точно.
+4. Side effects имеют определённый порядок при handoff.
+5. Следующий processor обладает нужными capabilities и link bindings.
+6. Нет неявной привязки к processor-resident object или состоянию, которое не входит в context.
+7. Существует безопасная граница до превышения instruction budget.
+
+Static tasks не делятся даже если Object-переменных нет.
+
+## Yield contract
+
+Yield отдаёт управление RTOS scheduler и фиксирует точку продолжения. Для dynamic: полное сохранение context в shared memory. Для static: только смена scheduling state; контекст остаётся в resident slot. Compiler не может вставлять Yield, меняющий наблюдаемую последовательность/временные свойства, без явного safe-point contract.
+
+## Распределение и миграция
+
+Пример dynamic threadCount=10, два подходящих processor: scheduler может распределить 4 instances на один и 6 на другой в зависимости от загрузки. Если одна копия задачи разделена на два сегмента, processor B выполняет второй сегмент только после Yield первого; это не параллелизм внутри одного instance.
+
+Миграция dynamic instance допустима только через complete context handoff. Static instance не мигрирует. Load balancing не меняет threadCount — он меняет размещение runnable copies.
+
+## OPEN
+
+- Допустимость клонирования static task и resident slots на каждом processor kind.
+- Требование user-authored Yield vs безопасные compiler-generated Yield points.
+- Recovery dynamic context при исчезновении processor после save/до restore.
+- Какие global/super operations имеют определённую атомарность/ordering.
