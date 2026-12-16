@@ -1,112 +1,147 @@
-# RTOS, scheduler, master and slave contracts
+# RTOS, Master Kernel, Worker and scheduler contracts
 
-## Source placement
+**Status:** Master-controlled assignment and Worker/context cardinality are ACCEPTED high-level architecture. Mailbox timing, lease parameters and target performance remain subject to validation.
 
-- system/kernel/master — master/mega source and contract-facing templates.
-- system/kernel/slave — slave/micro source and templates.
-- system/rtos/scheduler — scheduler policies, queues, task states and dispatch protocol.
-- system/rtos/watchdog — global watchdog policy.
-- system/rtos/shared-memory — memory maps, context records and inventory.
-- Firmware is top-level /firmware and is already compiled/ready code; it is not system/kernel source.
+## 1. Source placement
 
-Scheduler is not embedded into kernel source. Master/slave consume versioned scheduler and memory contracts.
+- `system/kernel/master` — Master Kernel/mega source and contract-facing templates.
+- `system/kernel/slave` — Worker/slave source and templates.
+- `system/rtos/scheduler` — scheduler policies, queues, task states and dispatch protocol.
+- `system/rtos/watchdog` — global watchdog policy.
+- `system/rtos/shared-memory` — memory maps, context records and inventory.
+- Firmware is top-level `/firmware`; it is compiled/ready code and is not kernel source.
 
-## Master / mega
+Scheduler policy is a separate RTOS component. The Master Kernel is its authoritative dispatch owner and performs the actual Worker assignment.
 
-Master occupies one dedicated processor within a cluster. Responsibilities: startup and system initialization; discovery/reconciliation of linked memory banks/cells; assign and verify memory markers/order; initialize RTOS memory regions and queues; start/stop task instances and worker programs; dispatch dynamic runnable instances/segments; preserve sequential continuation ordering; monitor worker heartbeat and load; run Global Watchdog; record failure/recovery telemetry.
+## 2. Entities and cardinality
 
-Master is the sole writer of dispatch slots, scheduler queue ownership, dispatch generations and master epoch. It sends work through master-owned per-worker inbox records. Workers write only their own result/telemetry outboxes. The master validates the worker's masterEpoch + dispatchSequence before consuming a completion and issuing the next segment.
+- **Task** is the logical program definition.
+- **Task Instance** is one launched execution, identified by `instanceId`, with an independent context.
+- **Worker** is one execution resource comprising one physical processor or a group of processors selected by the task-splitting/placement plan.
+- **Master Kernel** creates/controls Task Instance lifecycle and assigns instances to Workers.
 
-Do not use a multi-worker read/write/reread claim against one FREE slot: without CAS, the loser is not guaranteed to detect that it lost. Backpressure leaves work queued when inboxes/slots are full; it never overwrites in-flight work.
+The Task field `threadCount` is the requested number of Worker resources allocated to that Task. It is not the number of Task Instances or program copies. Instances are created by start/spawn. Segments are created by compiler splitting.
 
-Master does not execute user task bodies unless a separately defined management operation is created. Its own generated MLOG size must fit its processor's instruction limit.
+A Worker runs at most one Task Instance context at a time. It may serve multiple instances sequentially by saving one context at Yield and loading another. One instance may be assigned to at most one Worker at a time. When a Task has one runnable instance and multiple Workers, the Master assigns it to the least-loaded compatible Worker; the remaining Worker does not receive a duplicate of that instance.
 
-## Slave / micro
+## 3. Master Kernel
 
-Slave runs assigned user program parts and reports to its own mailbox: last invocation/completion tick; completed work units; completed/failed assignment count; pending assignment count; current task/instance/segment IDs; dispatch sequence and epoch; fault/error state; heartbeat sequence.
+The Master Kernel is the sole authority for task start/stop/spawn lifecycle and Worker assignment. Responsibilities:
 
-Load is named throughput, latency and estimatedCapacityRatio, not CPU utilization. @counter is the next instruction position, not an instruction-execution counter. @ipt is the processor instruction allowance per tick. See [telemetry proposal](../architecture/proposals/coordination-and-failover.md#2-processor-load-telemetry).
+- initialize the RTOS and discover/reconcile the shared-memory inventory;
+- initialize task-instance records, Worker records, queues and mailboxes;
+- allocate/validate Worker processor groups against processor capabilities and link bindings;
+- create, start, stop and cancel Task Instances;
+- select the least-loaded compatible Worker for each READY instance;
+- publish assignments into the selected Worker's master-owned inbox;
+- validate Worker ACK/YIELDED/DONE/FAILED outbox records;
+- preserve continuation and segment ordering;
+- monitor Worker load, heartbeat, progress and faults;
+- manage master lease/epoch/quorum state and reconciliation.
 
-Exact microprocessor measurement primitives must come from game registry. Where true CPU utilization is unavailable, the metric is called estimated load/throughput, not CPU percentage.
+The Master Kernel is the only writer of scheduler queues, dispatch records, Worker inboxes and master ownership state. Workers never claim a shared READY slot and never choose an unassigned Task Instance.
 
-## Scheduler
+The Master does not execute user Task bodies. Its own MLOG image must fit its processor instruction limit.
 
-Scheduler owns task states and queues: CREATED → READY → ASSIGNED → RUNNING → YIELDED/WAITING → READY → COMPLETED, plus STOPPED/FAILED. State transitions are versioned and written only by active master.
+## 4. Worker
 
-For dynamic task: Yield writes a complete continuation record; master assigns the next segment only after validating that continuation and its schema. Another processor may claim no shared slot; it executes only the dispatch assigned to its inbox. For static task: Yield changes scheduling state, but resident context stays on the pinned processor.
+A Worker has a stable `workerId` and one or more physical `processorIds`. A non-split task normally uses a single-processor Worker. A split dynamic task may require a Worker group spanning the processors used by the task's sequential segment topology.
 
-ThreadCount instances have unique instance IDs and independent local contexts. Scheduler can distribute runnable dynamic instances (for example 4/6) according to measured capacity. It does not multiply segment count into instance count.
+Each Worker:
 
-## Global Watchdog
+- accepts only dispatches published by the active Master for its Worker ID and current lease/epoch;
+- loads the assigned Task Instance's required context portion;
+- executes only the assigned continuation/segment;
+- at Yield, persists every compiler-derived modified-variable write-set member and required control state;
+- publishes ACK/RUNNING/YIELDED/DONE/FAILED only to its own result/telemetry outbox;
+- returns to its generated dispatcher entry and waits for the next Master assignment.
 
-Global Watchdog tracks worker heartbeat sequence/age, master progress and scheduler liveness. It distinguishes slow, stalled, disconnected and failed. Thresholds depend on processor tick/time semantics and are configurable; no fixed timeout is accepted without target testing.
+A Worker dispatcher is not a second scheduler. It consumes only its own Master-written inbox and must not race with other Workers to claim work.
 
-Recovery must be idempotent. A task may be retried only when its side effects are declared replay-safe or guarded by checkpoints. The watchdog must not duplicate a non-idempotent task after ambiguous completion.
+Worker load is represented as measured/estimated throughput, latency, queue depth and capacity ratio; do not label it CPU utilization unless the target exposes a true utilization counter. Native `@counter` is the next instruction position, not an execution count. `@ipt` is the processor instruction allowance per tick.
 
-## Master failover
+## 5. Scheduler and instance state
 
-Use one active master and an ordered cold-standby candidate. Heartbeat timeout means MASTER_SUSPECTED, not permission to promote. Epoch-based shared-memory election alone cannot prevent two writers. Standby must first fence the former master (candidate: disable it through a validated control enabled false operation and verify disabled state; otherwise require authoritative absence from provider/operator). Only then increment epoch and become sole dispatch writer.
+The scheduler owns state transitions, but the Master Kernel is the only writer:
 
-If fencing cannot be proved, dispatch remains frozen/degraded. Reconciliation of old RUNNING assignments retries only replay-safe/checkpointed work; all ambiguous non-idempotent outcomes are FAILED/OUTCOME_UNKNOWN. The old master remains disabled and can rejoin only through reset-to-standby. See [failover proposal](../architecture/proposals/coordination-and-failover.md#3-master-failover-and-fencing).
+`CREATED → READY → ASSIGNED → RUNNING → YIELDED/WAITING → READY → COMPLETED`
 
-## OPEN
+with STOPPED/FAILED/CANCELLED branches.
 
-- Exact memory read/write visibility and multi-position record validation under processor interleaving.
-- Whether a non-privileged standby can reliably control and read back the active master within range/link constraints on all target processor profiles.
-- Fencing behavior if active master and first standby are both lost.
-- Multiple master clusters: discovery and cross-cluster super-memory coordination.
-- Exact atomic claim/queue protocol is replaced by the proposed single-writer dispatch + worker mailbox protocol; its runtime timing and throughput need measurement.
-- Available processor timing/load counters by processor kind; telemetry currently reports estimates rather than CPU percentage.
-- Static resident allocation capacity and composite multiplexing feasibility.
+- Each Task Instance has its own context and `resumeContinuationId`.
+- A Worker assignment includes taskId, instanceId, workerId, dispatchSequence, masterEpoch/lease identity, segmentId when applicable, continuation reference and required link/capability profile.
+- A Task Instance cannot be RUNNING on two Workers simultaneously.
+- Multiple instances assigned to one Worker are multiplexed sequentially. Yield saves the current instance context before the Worker loads another.
+- Segments belonging to one dynamic instance are sequential. Worker groups may contain the processors needed by the split plan, but splitting does not create concurrent copies of the same instance.
+- Worker count and Task Instance count are independent dimensions.
 
+Load balancing occurs at the instance/assignment boundary, not by cloning a Task Instance. The Master selects the least-loaded compatible Worker among the Worker resources allocated to the Task.
 
-## Timer queue and dynamic wait records — PROPOSED
+## 6. Context save, restore and Yield
 
-Dynamic wait uses the Mlogly @second monotonic wall-clock domain. A timer entry must be versioned and include taskId, instanceId, waitKind, deadline/nextPollDeadline, resumeContinuationId, frame schemaVersion, dispatch identity and cancellation generation. Scheduler must not dispatch WAITING_TIMER before the deadline is reached, even while game simulation is paused. WAITING_CONDITION rechecks its condition at waitUntilPollSeconds intervals. Target must provide the wall-clock override capability; stock simulation-time @second is incompatible.
+The Task Instance owns the logical context. The Worker currently assigned to that instance is its exclusive context writer until it yields or completes; the Master may inspect stable identity/continuation metadata but must not mutate user variables.
 
-Static wait does not enter the RTOS timer queue: its processor remains pinned and executes one polling pass per execution slice. Yield Inserter inserts Processor Yield on every polling-loop backedge; the next deadline check resumes from resident @counter on the next slice. It must not spin through the whole @ipt allowance in one update.
+At each scheduler-visible Yield:
 
-## Mandatory scheduler telemetry memory fields — PROPOSED
+1. The compiler-generated safe-point code writes all variables that may have been modified since the most recent context load. This is a compile-time write set, including transitive call/effect writes and conditional paths; runtime scanning for dirty variables is not required.
+2. It updates `resumeContinuationId` and the control state required for exact resumption.
+3. It commits the instance context update and publishes a result to the Worker's outbox.
+4. It transfers control to the Worker-local dispatcher entry.
+5. The Master chooses and publishes the next assignment. The Worker restores the requested read set for that continuation.
 
-The worker telemetry mailbox must expose at least:
+Values not modified since the last load remain in the instance context and need not be rewritten. The compiler must not omit a modified variable merely because it is dead immediately after the next continuation. The compiler may separately minimize the restore/read set.
 
-- identity: processorId, taskId, instanceId, segmentId;
-- dispatch fencing: masterEpoch, dispatchSequence, mailbox schemaVersion;
-- progress: heartbeatSequence, progressSequence, lastInvocationTick, lastCompletionTick, lastYieldTick;
-- work: workUnitsCompleted, completedAssignments, failedAssignments, pendingAssignments;
-- queue/load: queueDepth and the calibrated estimatedCapacity/load metric with calibration profile/version;
-- health: workerState, faultCode/error state and last state transition.
+A native processor `@counter` is never the serialized continuation. The continuation table resolves `resumeContinuationId` to generated labels.
 
-The master/scheduler additionally maintains timer queue depth, READY/WAITING counts, stale message count, last accepted worker progress and master liveness/epoch state. The minimum baseline telemetry fields remain distinct from optional @counter-delta sampling. @counter is the next instruction position, and delta is only a calibrated progress signal.
+### Vanilla MLOG dispatcher lowering
 
-These fields are contract data, not a claim that shared-memory atomic writes exist. Worker ownership is limited to its own telemetry/result mailbox; master alone owns dispatch slots and scheduler queues.
+No mod-provided processor-yield primitive is required. Backend lowering uses ordinary MLOG control flow to transfer to an embedded dispatcher entry after save/commit/publication. The dispatcher accepts only a Master-published assignment. A generic loop/jump without the save, commit and mailbox handoff is not a valid Yield. Mlogly never emits native `WaitI`.
 
-## Reconciliation after failures — PROPOSED
+## 7. Worker mailboxes and shared-memory ownership
 
-1. Mark a worker or master SUSPECTED before declaring it lost.
-2. Fence the former master before standby promotion. Epoch alone is not fencing.
-3. Freeze dispatch if fencing cannot be proved.
-4. For each old RUNNING assignment, use checkpoint and effectClass to determine whether replay is safe.
-5. Return replay-safe/checkpointed work to READY; mark ambiguous non-idempotent outcomes FAILED/OUTCOME_UNKNOWN.
-6. Remove/invalidate timer entries for cancelled or terminal instances; reject stale timer completions using generation/schema identity.
-7. Record reconciliation decisions in telemetry and diagnostics.
+MLOG multi-position reads/writes are not atomic and no CAS is assumed.
 
-The accepted single-writer master/worker mailbox rule is not replaced by a multi-worker read/check/write claim. See [proposed claim/reconciliation semantics](../compiler/proposed-contracts.md#8-runtime-integration) and [readiness checks](../compiler/architecture-readiness.md#5-live-game-specification-validation).
+- **Master-owned inbox/dispatch record:** only the Master writes it. It carries Worker ID, taskId, instanceId, segment/continuation identity, masterEpoch, lease identity, dispatchSequence and state.
+- **Worker-owned outbox:** only the owning Worker writes its result/telemetry. It carries Worker ID, taskId, instanceId, masterEpoch, lease identity, dispatchSequence, resultSequence, state, timestamps and fault information.
+- **Task Instance context:** only the Worker currently assigned to that instance writes it. The Master does not mutate its variable sections.
+- **Scheduler queues and Worker allocation:** only the active Master mutates ownership and queue state.
 
+A Worker accepts only a matching Worker ID, valid lease/epoch and newer dispatch sequence. Stale or duplicate messages are rejected. Mailboxes are not reused until the Master has consumed the preceding result/sequence. Full queues apply backpressure; no in-flight record is overwritten.
 
-## Dynamic frame page allocator — PROPOSED
+Never use multi-worker read/write/reread claiming of one FREE slot. Version fields detect stale records but do not create CAS semantics.
 
-Dynamic contexts use the canonical named-section schema in [Frame schema](../runtime/frame-schema.md). Page configuration is `compiler.conf.sharedMemory.pageCells`: the count of Cell-capacity units (one unit = 64 numeric slots) in one logical page. The suggested initial profile is 32 units/page (2048 numeric slots). A Memory Bank (512 numeric slots) backs eight such units. Pages may be backed by Cells, Banks or multiple physical ranges.
+## 8. Wait queues
 
-- Frames are aligned to logical page boundaries and may span multiple pages.
-- `frameRef`, `frameAddress` and header.frameBase are opaque logical page references, never physical link indexes or raw Cell/Bank indexes.
-- Allocation never overlaps another region. Live-frame compaction requires an explicit quiesce/relocation/publish protocol.
-- The allocator metadata/free-space map is mutated only by the designated serialized RTOS memory owner. This is distinct from task frame-section ownership.
-- The owning task instance is the only writer of its frame sections. Scheduler reads header/directory for compatibility and dispatch decisions but does not mutate task sections.
-- Recycled pages are zeroed before reallocation; owner/generation checks reject stale writes.
+Mlogly `@second` uses the simulation clock with tick granularity. It pauses when the game simulation is paused. Timer and condition-wait records use that same clock domain; a WAITING_TIMER instance is not made READY until its simulation-time deadline is reached. A paused game does not cause the deadline to elapse.
 
-Frame allocation is separate from dispatch-slot ownership: master owns dispatch records/queues, each task instance owns its frame sections, and each worker owns its telemetry/result mailbox.
+Condition polling defaults to one simulation tick. Per-pass configuration overrides project `compiler.conf`, which overrides the built-in default. Versioned snapshots provide a consistent read view for `wait until`; effectful conditions are re-evaluated on every poll and their result is not cached across polls.
 
-## Effect manifest and effect join consumption — PROPOSED
+## 9. Master lease, epoch and Worker quorum
 
-Each build pins the IDE block registry version, blockManifestVersion and effectSchemaVersion. L1 maps primitive block effects from family manifests. Composite effects use the canonical [effects.join.table.json](../compiler/effects.join.table.json). Yield Inserter consumes effect sets, safePointAfter, CFG/liveness and exception-region constraints. Task Splitter consumes the same effects for boundary/replay/cost decisions. Failover reconciliation consumes replayPolicy. Runtime never infers an effect from an operation name or UI label.
+Failover uses a lease plus monotonically increasing master epoch and Worker quorum. A heartbeat timeout alone does not grant ownership.
+
+- The active Master periodically renews a lease recorded with its epoch and expiry in the simulation-tick domain.
+- Workers validate the current lease/epoch before accepting an assignment and before accepting a completion or other Master-owned state transition.
+- A standby observes lease expiry and obtains the required Worker quorum confirmation before publishing a new epoch and taking dispatch ownership.
+- If lease state or quorum is ambiguous, dispatch fails closed: no promotion and no new assignments.
+- A former Master with an old epoch is stale; its assignments/results are rejected by Workers and the current scheduler protocol.
+
+**Safety limitation:** a shared-memory lease is logical fencing, not a physical mechanism that can stop an old processor from executing arbitrary MLOG writes. Every dispatch consumer and every protected state/effect boundary must validate the lease/epoch. The design must not claim protection for an unguarded raw write by a stale processor. No external watchdog mod or non-vanilla game modification is a required component.
+
+Recovery retries only replay-safe/checkpointed work. An ambiguous non-idempotent operation becomes FAILED/OUTCOME_UNKNOWN rather than being automatically repeated.
+
+## 10. Global Watchdog and telemetry
+
+Global Watchdog tracks Worker heartbeat sequence/age, progress, Master lease renewal, scheduler liveness and quorum observations. It distinguishes slow, stalled, disconnected and failed. Thresholds are configurable and measured against simulation ticks; paused simulation does not advance these timers.
+
+Each Worker reports at least: workerId, processorIds, taskId/instanceId/segmentId, dispatchSequence, masterEpoch/lease identity, heartbeatSequence, progressSequence, lastInvocationTick, lastYieldTick, lastCompletionTick, completed/failed assignment counts, pending count, queue depth, estimated capacity/load metric and fault state.
+
+## 11. OPEN
+
+- Exact worker-group composition and member-processor handoff for each split plan.
+- Static Object-bearing Task Instance multiplexing: storage of per-instance native Object references on a pinned processor.
+- Exact memory visibility and multi-position record validation under processor interleaving.
+- Lease duration, renewal cadence, quorum size and recovery thresholds for each target profile.
+- Behavior when both active Master and first standby are lost.
+- Cross-cluster Worker/Task Instance coordination.
+- Target-specific throughput/load calibration and maximum Worker-group capacity.

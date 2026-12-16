@@ -1,121 +1,118 @@
-# Static and dynamic task model
+# Task, Task Instance and Worker model
 
-## Два разных параметра
+**Status: ACCEPTED.** This document is the normative high-level execution model. Exact native-Object context handling and processor-group sizing remain OPEN where stated.
 
-- **Execution class** определяет сохранение состояния и возможность деления: static или dynamic.
-- **threadCount** определяет число независимых копий задачи.
-- **Segment count** определяется compiler и не равен threadCount.
+## 1. Three independent entities
 
-Например, dynamic task с threadCount=10 создаёт 10 независимых instances с отдельными local variables. Если compiler разбил программу на 3 сегмента, каждый instance проходит собственную последовательность из 3 сегментов; количество сегментов не умножает threadCount.
+### Task
 
-## Static task — ACCEPTED
+A **Task** is the logical program definition stored in a CodeSpace. It owns the code, execution class, compile configuration and requested Worker capacity. A Task definition is not itself a running execution context.
 
-- Полная программа размещается на совместимом processor.
-- Задача **никогда не делится** на сегменты.
-- На Yield scheduler может получить управление, но program counter, local variables и runtime state остаются в processor-resident context.
-- Нет serialization в shared memory и последующего restore.
-- Экземпляр закреплён за допустимым processor/context slot.
-- Любая native Mindustry Object variable, используемая задачей, автоматически делает задачу static.
-- Если полная программа вместе с необходимой RTOS/dispatch частью не помещается в доступный program budget, compile/placement завершится диагностикой; splitting запрещён.
+### Task Instance
 
-### Static threadCount
+A **Task Instance** is one launched execution of a Task. Each instance has a unique `instanceId`, lifecycle state, continuation position and independent variable context. Instances are created by task start/spawn/lifecycle operations; they are not created by `threadCount`.
 
-threadCount=N требует N полных копий с независимыми resident contexts и совместимыми link bindings. Это не означает N физических executors внутри одного processor. В текущей модели Mindustry LogicBuild имеет один LExecutor, одну instruction array и один @counter.
+Two instances of the same Task are independent executions. Their local variables and continuation state must not alias. Shared/global variables are separate language scopes and do not become instance-local merely because a Worker loads an instance context.
 
-**Baseline:** один static task instance на один физический processor. Размещение нескольких static instances на одном processor допускается только после реализации и проверки composite MLOG image с отдельными processor-resident variable namespaces и независимым control-flow state для каждой копии. Все такие instances совместно используют instruction budget и один executor; это кооперативное multiplexing, а не параллельное исполнение.
+### Worker
 
-Static allocation — compile/deployment phase. Для каждой копии проверяются: generated instruction budget с RTOS overhead; processor eligibility; полная link profile; resident variable/Object storage; конфликт с другими назначенными static allocations. При нехватке ресурса выдаётся STATIC_SLOT_UNAVAILABLE. По умолчанию deployment всех N копий — all-or-nothing; запуск меньшего количества допускается только по явной политике пользователя.
+A **Worker** is an execution resource assigned by the Master Kernel to run Task Instances. It consists of one physical processor or a group of processors. The compiler's task-splitting/placement plan determines the required processor topology: an unsplit task normally uses a one-processor Worker; a split task may require a Worker group spanning the processors assigned to its segment topology.
 
-Нативные Object references остаются только в локальном resident контексте назначенного processor. Их нельзя переносить на другой processor как часть dynamic continuation. Потеря link после запуска переводит соответствующий instance в FAILED/degraded; автоматическая миграция запрещена.
+A Worker is **not** a copy of a Task, a Task Instance, or an independently cloned task program. It does not own a Task Instance's persistent context. It loads and executes one assigned instance context at a time and may later load another instance context.
 
-Подробный контракт — [Static clone allocation proposal](../architecture/proposals/coordination-and-failover.md#4-static-task-clone-allocation).
+## 2. threadCount and cardinality
 
-## Dynamic task — ACCEPTED
+The existing Task field `threadCount` denotes the requested number of Worker resources for that Task. It does not denote:
+- the number of Task Instances to launch;
+- the number of copies of the Task program;
+- the number of sequential segments;
+- the number of concurrent executions of one Task Instance.
 
-- Каждый instance имеет отдельный serializable context.
-- При каждом scheduler-visible Yield сохраняются все live values, логическая точка продолжения resumeContinuationId, task/instance ID, текущий сегмент, control-flow state, loop/call state, wait/status/error state и schema version. Нативный @counter принадлежит processor executor и не сериализуется как continuation задачи.
-- При возобновлении processor загружает context и продолжает с сохранённой точки.
-- Dynamic task можно делить на цепочку последовательных segments, если все split-boundary значения сериализуемы и доступна безопасная точка передачи.
-- Instance последовательно исполняет segment 0, Yield/save, segment 1, Yield/save, далее. Два сегмента одного instance не исполняются одновременно.
-- Разные instances могут работать параллельно на разных processors.
-- Scheduler может распределять новые runnable instances по processor queues согласно измеренной загрузке.
+Task Instance count is determined independently by task start/spawn operations. Segment count is determined by the compiler's splitting plan.
 
-## Object → automatic static promotion
+Consequences:
 
-Типы не указываются пользователем вручную. Compiler анализирует все присваивания и типы выходов блоков. Если любой путь присваивает native Mindustry Object, задача автоматически становится static.
+- **One ready instance, two Workers:** the Master Kernel assigns the instance to the least-loaded compatible Worker. The second Worker has no instance of this Task to execute and remains idle for this Task.
+- **Two ready instances, one Worker:** the Worker executes one instance context, saves it at Yield, then loads the other instance context. The instances take turns; they do not execute simultaneously on that Worker.
+- **Two ready instances, two compatible Workers:** the Master Kernel may assign one instance to each Worker, allowing independent execution.
+- One Task Instance is assigned to at most one Worker at a time. One instance is never duplicated to fill extra Workers.
 
-Примеры:
-- set a = 1 + 1 → num; static promotion нет.
-- set a = reactor1 → linked Building/Object; задача становится static.
-- Если ветви присваивают number и Object, объединённый тип — mixed/union, содержащий Object; задача становится static.
-- Library wrapper над настоящим Building/Unit Object наследует Object semantics.
-- Числовой сериализуемый locator record (например, x/y + kind) не является Object; задача может оставаться dynamic, пока не разрешит ссылку в настоящий Object.
+`threadCount` is a capacity/allocation request, not a promise that every Worker is busy. Worker allocation supports all-or-nothing and explicit partial allocation; the default is partial. Allocated Worker count is not automatically increased when resources later become available (`no-auto`).
 
-Promotion действует на всю task, не только на одну ветвь. IDE показывает блок-причину и присваивание, из-за которого task стала static.
+## 3. Master-controlled assignment
 
-## threadCount — instances, не OS threads
+The **Master Kernel** owns task lifecycle and dispatch. It creates/starts/stops instances, observes Worker load and compatibility, selects a Worker for each READY instance, and publishes an assignment to that Worker's inbox.
 
-threadCount — положительное целое, количество копий логической задачи. В UI лучше показывать «Потоки / instances» с пояснением «создаёт независимые экземпляры задачи».
+Workers never race to claim a shared queue slot, select an unassigned instance, or independently choose the next task. A Worker accepts only an assignment published for its Worker identity with a valid master epoch, lease and dispatch sequence.
 
-- Dynamic N: N отдельных contexts; local variables изолированы по instance. Scheduler распределяет runnable instances по совместимым processor queues. Сегменты каждой копии проходят последовательно.
-- Static N: N полных resident instances, закреплённых за совместимыми processor allocations. По умолчанию один instance на физический processor; composite multiplexing — отдельная проверяемая возможность.
-- Default 1 — рекомендация, не архитектурное ограничение.
-- Глобального искусственного лимита threadCount нет; реальная вместимость определяется игрой, processor topology, generated program sizes и shared memory.
+For load balancing, the Master chooses the least-loaded compatible Worker among those allocated/eligible for the Task. Compatibility includes processor capabilities, link bindings, execution class and the Worker group's segment topology.
 
-## Eligibility dynamic splitting
+## 4. Context switching at Yield
 
-Task остаётся dynamic/splittable только если:
-1. Все live values на boundary сериализуемы.
-2. Нет native Object reference.
-3. Program counter и control-flow continuation можно восстановить точно.
-4. Side effects имеют определённый порядок при handoff.
-5. Следующий processor обладает нужными capabilities и link bindings.
-6. Нет неявной привязки к processor-resident object или состоянию, которое не входит в context.
-7. Существует безопасная граница до превышения instruction budget.
+Each Task Instance owns a persistent logical context, including its identity, `resumeContinuationId`, variable state and required control state. Context belongs to the instance, not to the Worker that happens to execute it.
 
-Static tasks не делятся даже если Object-переменных нет.
+For every scheduler-visible Yield:
 
-## Yield contract
+1. The Worker reaches the compiler-generated safe point.
+2. The compiler-generated save plan writes **all variables that may have been modified since that context was loaded** back to the instance context. The save set is derived during compilation from assignments, control-flow paths and transitive call/effect summaries. It is not discovered by scanning variables at runtime.
+3. The continuation and required control state (for example loop/call/exception/wait state) are committed with the context update.
+4. The Worker publishes its Yield/completion result to its own outbox and transfers control to its embedded dispatcher entry.
+5. The Master Kernel chooses the next assignment. When an instance is assigned again, the Worker loads the portion of that instance context required by the selected continuation and resumes through `resumeContinuationId`.
 
-Yield отдаёт управление RTOS scheduler и фиксирует точку продолжения через resumeContinuationId. @counter остаётся внутренней позицией текущего MLOG executor. Для dynamic: полное сохранение context в shared memory. Для static: только смена scheduling state; контекст остаётся в resident slot. Compiler не может вставлять Yield, меняющий наблюдаемую последовательность/временные свойства, без явного safe-point contract.
+The compiler may use a conservative save set: a variable that is assigned on only one possible branch is included whenever that branch can execute before the safe point. Writing back an unchanged prior value on a path that did not take the branch is safe. A variable must not be omitted merely because it is dead after the immediate continuation; the accepted rule is to persist every modified variable.
 
-## Распределение и миграция
+The restore/read set is separately derived by the compiler for the selected continuation. This allows a Worker to load only the context portion needed to resume while preserving the complete logical context in shared memory.
 
-Пример dynamic threadCount=10, два подходящих processor: scheduler может распределить 4 instances на один и 6 на другой в зависимости от загрузки. Если одна копия задачи разделена на два сегмента, processor B выполняет второй сегмент только после Yield первого; это не параллелизм внутри одного instance.
+The processor's native `@counter` is not a Task Instance continuation and is not serialized as one. `resumeContinuationId` is a logical compiler continuation key resolved by the generated continuation table.
 
-Миграция dynamic instance допустима только через complete context handoff. Static instance не мигрирует. Load balancing не меняет threadCount — он меняет размещение runnable copies.
+## 5. Worker dispatcher and vanilla MLOG lowering
 
-## OPEN
+Yield is implemented without a mod-provided processor instruction. The backend emits ordinary MLOG control flow that transfers execution to a generated Worker dispatcher entry after the context save and mailbox publication sequence.
 
-- Максимальная static clone capacity на каждом processor profile и feasibility composite resident multiplexing.
-- Требование user-authored Yield vs безопасные compiler-generated Yield points.
-- Recovery dynamic context при исчезновении processor после save/до restore.
-- Какие global/super operations имеют определённую атомарность/ordering.
+The dispatcher consumes only Master-published assignments from that Worker's inbox. It does not implement worker-side task stealing or a competing scheduler. A plain cyclic jump without context save, result publication and dispatcher protocol is not a valid Yield.
 
+Mlogly never emits native `WaitI`. Timed and condition waits lower to explicit polling state machines with the same dispatcher handoff at their safe points.
 
-## Timer queue, dispatch ownership and reconciliation — PROPOSED
+## 6. Static and dynamic execution classes
 
-Dynamic waits use the monotonic wall-clock deadline produced by the Mlogly @second target contract. The scheduler records a versioned timer entry containing at least:
+Execution class controls splitting and mobility; it does not redefine Task Instance or Worker cardinality.
 
-- taskId, instanceId and current segmentId;
-- waitKind (timer or condition polling);
-- deadline or nextPollDeadline in fractional seconds;
-- resumeContinuationId and frame schemaVersion;
-- dispatch identity/masterEpoch or equivalent generation;
-- entry state and cancellation/version metadata.
+### Static
 
-The scheduler does not dispatch a WAITING_TIMER instance before @second reaches its deadline. WAITING_CONDITION uses the configured waitUntilPollSeconds and re-evaluates the condition after each scheduled poll. The deadline continues to elapse during game pause. Stock Mindustry @second is simulation-time and pauses; the Mlogly target must supply a wall-clock override capability before this contract can be used.
+- The program is not split.
+- Its Worker is normally one compatible physical processor.
+- The instance remains processor-affine and is not migrated to a different Worker.
+- Yield still participates in Worker scheduling and persists the compiler-derived modified serializable state.
+- Native Mindustry Object references are never written as raw pointers to shared numeric memory. Object-bearing instances remain bound to a compatible processor/Worker.
 
-Dispatch assignment ownership remains single-writer: active master writes dispatch slots and scheduler ownership; workers publish to their own inbox/result/telemetry mailboxes. Version fields reject stale messages but do not provide CAS or atomic multi-writer claiming.
+### Dynamic
 
-On reconciliation after worker/master loss, an old RUNNING assignment is replayed only when its effect set is replay-safe or a checkpoint proves the last committed point. Otherwise the outcome is FAILED/OUTCOME_UNKNOWN; non-idempotent effects must not be duplicated automatically. See [proposed runtime contracts](../compiler/proposed-contracts.md#8-runtime-integration) and [readiness checks](../compiler/architecture-readiness.md#5-live-game-specification-validation).
+- The compiler may split the program into a sequence of resumable segments at safe points.
+- A Worker may therefore be a processor group whose member processors host the task's segment topology.
+- Segments of one Task Instance execute sequentially; adjacent segments of the same instance are never concurrent.
+- At segment handoff, the Worker persists the modified context and the Master assigns the next segment through the relevant Worker group.
 
+## 7. Allocation and topology invariants
 
-## Sectioned dynamic frame — PROPOSED
+- Each allocated Worker has a stable `workerId` and an explicit set of physical processor IDs.
+- Different simultaneously allocated Worker groups must not claim the same physical processor as independent resources.
+- A Task Instance is never active on two Worker groups at once.
+- One Worker may serve multiple Task Instances sequentially by loading a different context after Yield.
+- Worker group membership is determined by compiler splitting/placement and verified against processor capability/link profiles.
+- Partial allocation reports allocated/requested Worker counts. It does not silently create additional Workers later.
+- Static Object affinity is preserved; a lack of a compatible Worker never justifies silently converting a static task to dynamic.
 
-Dynamic contexts use the sectioned, independently versioned frame defined in [frame-schema.md](frame-schema.md). Page size is configured by `sharedMemory.pageCells` in Cell-capacity units. The scheduler validates header schemaVersion, capabilityFlags and required sectionVersion values before restore. Page references are logical frameRef values, not processor-local link indexes. Frame writes are owned by the instance; the scheduler is a read-only header consumer. Page sizing, migration, compression, liveness and zeroing rules are specified in that canonical document.
+## 8. Native Object handling
 
+Native Mindustry Object references (for example Building or Unit references) cannot be serialized as raw pointers into numeric shared memory. Object use continues to promote the Task to static and constrains Worker assignment to a compatible processor context.
 
-## Processor Yield inside wait — PROPOSED
+The exact representation of per-instance Object values when multiple Task Instances share one static Worker is **OPEN**. Until that is specified and validated, the implementation must not claim that Object-bearing instances can be freely context-switched or migrated. It must either preserve their processor-local Object state in a validated per-instance slot model or reject the unsupported allocation with an explicit diagnostic.
 
-Every compiler-generated timed/condition polling backedge ends with an explicit Processor Yield operation. A static task keeps its resident executor and resumes from its processor-local `@counter` on the next execution slice. A dynamic task performs the RTOS frame/queue handoff first and uses Processor Yield as the terminal MLOG instruction of that handoff. A plain `jump` never substitutes for Processor Yield. Each supported processor profile must advertise the separate target/mod capability `processor.yield`; Mlogly never falls back to native WaitI or `wait 0`. Missing support fails compilation/deployment with `PROCESSOR_YIELD_UNSUPPORTED`.
+## 9. Required scenarios
+
+1. One Task Instance with two allocated Workers: exactly one least-loaded compatible Worker receives it.
+2. Two Task Instances with one Worker: both contexts are independently saved/restored and the Worker alternates between them at Yield.
+3. Two Task Instances with two Workers: Master assigns them independently when both are runnable.
+4. A split dynamic instance: its segment chain remains sequential within its Worker group.
+5. A stale or wrong-epoch Worker inbox record: the Worker rejects it without executing the instance.
+6. A Yield whose preceding control flow may modify multiple variables: every compiler-derived write-set member is persisted, including conditionally written variables.
