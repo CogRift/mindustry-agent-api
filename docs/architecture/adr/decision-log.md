@@ -11,7 +11,9 @@
 | [0007](0007-agent-api.md) | CLI host API over HTTP and WebSocket | ACCEPTED; host security/binding details OPEN |
 | [0008](0008-md3.md) | MD3 Expressive adapter | ACCEPTED; concrete component library OPEN |
 | [0009](0009-mod-last.md) | Mindustry editor-modification mod is the last phase | ACCEPTED |
-| [0010](0010-compiler-pipeline-contracts.md) | Data-driven pass graph and L0–L8 stage contracts | PROPOSED |\n| [0011](0011-wait-clock-and-lowering.md) | wait via @second polling; no native WaitI | PROPOSED |\n| [0012](0012-async-and-failover-tradeoffs.md) | Yield-in-try and cold-standby trade-offs | PROPOSED |
+| [0010](0010-compiler-pipeline-contracts.md) | Data-driven pass graph and L0–L8 stage contracts | PROPOSED |
+| [0011](0011-wait-clock-and-lowering.md) | wait via @second polling; no native WaitI | PROPOSED |
+| [0012](0012-async-and-failover-tradeoffs.md) | Yield-in-try and cold-standby trade-offs | PROPOSED |
 
 Compiler pass composition, formal IR stages, wait clock semantics and selected async/failover trade-offs are tracked in ADR-0010–0012. Their status remains PROPOSED until explicit acceptance and target-game validation.
 
