@@ -40,40 +40,41 @@
 
 1. Every HIR basic block has one explicit terminator and fully declared successors.
 2. No implicit fall-through is allowed at L2 or later.
-3. Every Task Instance has its own persistent context and logical `resumeContinuationId`.
-4. `resumeContinuationId` is a logical key into the continuation table; it is not an instruction index, address or `@counter`.
-5. At every scheduler-visible Yield, the compiler-derived conservative may-write set is persisted. It includes every variable that may have been modified since context load, including conditional and transitive call writes.
-6. Restore/read set is derived separately for the selected continuation. Liveness may minimize restore work but does not delete persisted modified values.
-7. Safe points may not reorder observable non-idempotent effects.
-8. Yield inside try/catch/finally is allowed only at compiler-proven loop-safe points; handler, pending exception and finally state survive suspension.
+3. Every Task Instance has local state. Dynamic instances additionally have a persistent context and logical `resumeContinuationId`; static instances retain execution position/state on their dedicated processor.
+4. `resumeContinuationId` is a logical key into the dynamic continuation table; it is not an instruction index, address or `@counter`.
+5. At every dynamic scheduler-visible Yield, the compiler-derived conservative may-write set is persisted. It includes every variable that may have been modified since context load, including conditional and transitive call writes.
+6. Dynamic restore/read set is derived separately. Liveness may minimize restore work but does not delete persisted modified values.
+7. Static Yield never serializes its processor-resident execution context and never makes its Worker available to another Task/instance.
+8. Safe points may not reorder observable non-idempotent effects.
+9. Yield inside try/catch/finally is allowed only at compiler-proven loop-safe points; handler, pending exception and finally state survive suspension using resident state for static and frame state for dynamic.
 
-**Property tests:** every resume key resolves once; conditional/transitive may-writes are saved; restore set satisfies continuation reads; CFG terminators and successor sets agree.
+**Property tests:** every dynamic resume key resolves once; conditional/transitive dynamic may-writes are saved; static @counter/context survives safe points without a frame save; CFG terminators and successor sets agree.
 
 ## Wait and simulation-clock contract
 
 1. Mlogly-generated code never emits native `WaitI`.
-2. Yield uses ordinary vanilla MLOG control flow: save context, publish the Worker outbox result, then jump to the embedded Worker dispatcher. No mod-provided Processor Yield capability exists in the contract.
-3. A plain jump without save/commit/outbox publication and dispatcher inbox validation is not a Yield.
+2. Yield uses ordinary vanilla MLOG control flow; no mod-provided Processor Yield capability exists in the contract.
+3. A plain jump without the corresponding execution-class safe-point behavior is not a Yield.
 4. A `wait(duration)` deadline is evaluated once on entry: `deadline = @second + duration`, with double arithmetic and `@second < deadline`.
 5. Mlogly `@second` is simulation time and pauses with the game. Wait deadlines therefore do not elapse during a game pause.
 6. Negative, non-finite or not-provably-finite durations fail with `WAIT_DURATION_NOT_FINITE`; zero completes immediately; L8 warns above `maxPracticalWait`.
-7. Every wait/poll loop has Yield on each required polling backedge for both static and dynamic Task Instances.
+7. Every wait/poll loop has a Yield on each required polling backedge for both static and dynamic Tasks. Static Yield resumes the same resident instance without context-frame serialization; dynamic Yield persists its compile-time may-write set and continuation/control state.
 8. `wait until` uses versioned snapshots. Pure and effectful conditions are allowed; effectful conditions are re-executed on every poll and never cached across polls.
 9. Poll period precedence is per-pass configuration → project `compiler.conf` → built-in default; the default is one simulation tick.
 10. Long-wait diagnostics cover both per-iteration execution cost and total expected `@ipt` consumption.
 
-**Property tests:** no native WaitI; Yield lowering uses only vanilla MLOG; saved write-set is complete; duration is captured once; simulation pause suspends deadline progression; effectful conditions execute each poll; versioned snapshots are internally consistent; nested wait slots remain distinct.
+**Property tests:** no native WaitI; Yield lowering uses only vanilla MLOG; dynamic saved write-set is complete; static Yield produces no context-frame writes; duration is captured once; simulation pause suspends deadline progression; effectful conditions execute each poll; versioned snapshots are internally consistent; nested wait slots remain distinct.
 
 ## Effects, safe points and splitting preconditions
 
-1. Safe points are selected from block-manifest `safePointAfter` policies only at CFG boundaries proven safe for effect ordering, context save and exception-region policy.
+1. Safe points are selected from block-manifest `safePointAfter` policies only at CFG boundaries proven safe for effect ordering, context handling and exception-region policy.
 2. Every potentially unbounded loop and polling loop has a safe point on each relevant backedge or fails with `UNBOUNDED_LOOP_WITHOUT_SAFEPOINT`.
-3. Every safe point has a compiler-derived may-write set, continuation, required control-state save and Worker dispatcher transition.
+3. Every dynamic safe point has a compiler-derived may-write set, continuation, required control-state save and Worker dispatcher transition. Static safe points preserve resident state and cannot switch instance/task.
 4. Yield inside exception regions is limited to loop-safe points; finally/cancellation behavior is preserved.
-5. Splitter cost includes generated dispatcher, context save/restore, mailbox and assignment overhead for both execution classes.
+5. Splitter cost includes generated dispatcher, dynamic context save/restore, static Task memory access, mailbox and assignment overhead as applicable.
 6. Static Tasks are not split or demoted to dynamic due to capacity shortage. Dynamic segments of one Task Instance are strictly sequential.
 
-**Property tests:** safe-point proofs preserve effect order; modified writes survive context switches; no dynamic segment exceeds actual target program-size limits; static tasks either fit their allowed Worker topology or fail explicitly.
+**Property tests:** safe-point proofs preserve effect order; dynamic modified writes survive context switches; static Worker never changes its bound instance; no dynamic segment exceeds actual target program-size limits.
 
 
 
@@ -91,33 +92,32 @@
 
 ## Runtime manifest and verification
 
-1. `build/execution-threads.json` describes Tasks, requested/allocated Workers, Task Instances, segment chains and rejected/unplaced allocations.
-2. `threadCount` counts requested Worker resources; Task Instance count is determined by start/spawn; segment count is determined by compiler splitting.
-3. Every assignment binds one Task Instance to one Worker/Worker group with current Master lease/epoch and dispatch sequence.
-4. One Worker runs at most one Task Instance context at a time; a Task Instance is active on at most one Worker at a time.
-5. Scheduler/assignment ownership belongs only to Master Kernel. Workers own their result/telemetry outboxes and the instance context only while assigned.
-6. A Worker may serve multiple Task Instances sequentially through context save/restore. Workers do not claim/steal work.
-7. Every Task Instance context has schema and continuation references; frameRef never embeds a physical link index.
+1. `build/execution-threads.json` describes Tasks, requested/allocated Workers, Task Instances, segment chains, static Task memory allocations and rejected/unplaced items.
+2. `threadCount` counts requested Worker resources. Dynamic Task Instance count is determined by start/spawn. Static active instance count is bounded by allocated dedicated Workers and each static instance consumes one Worker. Segment count is determined by compiler splitting.
+3. Every Worker has one bound Task ID. A static Worker additionally has one bound instanceId; a dynamic Worker may serve multiple instances of its bound Task sequentially.
+4. Every dynamic assignment binds one Task Instance to one Worker/Worker group with current Master lease/epoch and dispatch sequence.
+5. A Worker executes at most one Task Instance at a time; a Task Instance is active on at most one Worker at a time.
+6. Scheduler/assignment ownership belongs only to Master Kernel. Workers own their result/telemetry outboxes; dynamic context or static Task data access is exclusive to the active Worker.
+7. Static workers do not claim, steal or load another instance. Dynamic workers do not claim work or execute another Task definition.
+8. Dynamic Task Instance contexts and static Task data regions are different memory allocation classes.
 
-**Property tests:** manifest cross-references resolve; no segment is orphaned; instance count is never inferred from threadCount; no duplicate instance assignment exists; one Worker can switch contexts without state aliasing; stale dispatch identity is rejected.
-
-
+**Property tests:** manifest cross-references resolve; no segment is orphaned; static instances have unique Workers; dynamic instance count is not inferred from threadCount; a dynamic Worker switches contexts only among same-Task instances; no duplicate instance assignment exists.
 
 ## Frame schema and page memory
 
-1. Frame `header` and `locals` sections are mandatory; locals may be empty only when the Task Instance has no serializable variables.
-2. Persistent context retains the current value of every Task Instance variable, including variables not read by the immediate continuation.
-3. At Yield, the compiler-derived may-write set is written back. It includes every variable that may have been changed since the preceding context load, including conditional and transitive call writes.
-4. Restore/read set is computed separately and may use liveness; liveness must not shrink the persistent context or the may-write save set.
-5. Native Mindustry Object references are never serialized as raw pointers; Object-bearing Task Instances retain processor affinity and require an explicitly validated processor-local storage model.
-6. Every section has a `sectionVersion`; the shared `schemaVersion` increments for incompatible context or continuation-table changes.
-7. `frameBase` is a logical page reference; pages are aligned and are not exposed as raw cell/bank indexes.
-8. Context writes are serialized: only the Worker currently assigned to the Task Instance may mutate it. Master reads metadata but does not mutate user variable sections.
-9. Recycled slots/pages are zero/null initialized before reassignment.
+1. Dynamic Task Instance frame `header` and `locals` sections are mandatory; locals may be empty only when no serializable variables exist.
+2. Dynamic context retains persistent serializable Task Instance variables. At Yield, the compiler-derived may-write set is written back, including conditional and transitive call writes.
+3. Dynamic restore/read set is computed separately and may use liveness; liveness must not shrink the persistent context or may-write save set.
+4. Static Task Instances do not use dynamic continuation frames and never serialize their execution context at Yield.
+5. Static fixed-size local arrays reside in a separate Task-owned data-memory allocation, with explicit owner, layout, size, lifetime and bounds.
+6. Native Mindustry Object references are never serialized as raw pointers; Object-bearing Task Instances are static and bound to an exclusive processor-affine Worker.
+7. Every dynamic frame section has a `sectionVersion`; the shared `schemaVersion` increments for incompatible context or continuation-table changes.
+8. `frameBase` is a logical page reference; pages are aligned and are not exposed as raw cell/bank indexes.
+9. Dynamic context writes are serialized: only the Worker currently assigned to the Task Instance may mutate it. Master reads metadata but does not mutate user variable sections.
+10. Static Task memory writes are exclusive to the dedicated Worker bound to that static instance. It is not a continuation-frame save.
+11. Recycled slots/pages are zero/null initialized before reassignment.
 
-**Property tests:** conditional may-writes are persisted; restore sets satisfy resume reads; stale context/schema is rejected; page bounds and ownership are valid; no native Object pointer occurs in shared memory; state is not lost when switching one Worker between instances.
-
-
+**Property tests:** dynamic conditional may-writes are persisted; restore sets satisfy resume reads; static arrays persist in dedicated Task memory without Yield snapshots; stale context/schema is rejected; page bounds/ownership valid; no native Object pointer occurs in shared memory.
 
 ## Declarative effect manifests and join
 
