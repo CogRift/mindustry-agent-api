@@ -77,7 +77,7 @@ Static tasks не делятся даже если Object-переменных �
 
 ## Yield contract
 
-Yield отдаёт управление RTOS scheduler и фиксирует точку продолжения через resumeContinuationId. @counter остаётся внутренней позицией текущего MLOG executor. Для dynamic: полное сохранение context в shared memory. Для static: только смена scheduling state; контекст остаётся в resident slot. Compiler не может вставлять Yield, меняющий наблюдаемую последовательность/временные свойства, без явного safe-point contract.
+Yield имеет два слоя. Processor Yield завершает текущую порцию исполнения MLOG для static и dynamic tasks; @counter остаётся внутренней позицией executor, поэтому static task продолжает со следующего execution slice на том же processor без сериализации context. RTOS Yield — дополнительное действие dynamic task: сохранить complete context, записать resumeContinuationId и передать управление scheduler. Compiler обязан вставлять Processor Yield на backedge потенциально бесконечных циклов, в том числе в сгенерированный wait polling loop. Сам cyclic jump уступкой управления не является.
 
 ## Распределение и миграция
 

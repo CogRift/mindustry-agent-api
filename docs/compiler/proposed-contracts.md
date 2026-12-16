@@ -10,7 +10,7 @@
 
 - **wait** — ожидание времени или условия. Все Mlogly wait-конструкции разворачиваются compiler в polling-логику на основе @second; нативная Mindustry-инструкция WaitI в Mlogly не генерируется.
 - **yield** — передача управления RTOS scheduler с фиксацией точки продолжения динамической задачи.
-- **safe point / automatic yield** — допустимая граница, которую compiler обнаруживает или вставляет. Для static-задачи safe point сам по себе не выполняет RTOS context switch.
+- **safe point / automatic yield** — допустимая граница, которую compiler обнаруживает или вставляет. В точке safe point любая задача уступает текущую порцию исполнения MLOG (Processor Yield). Dynamic-задача дополнительно сохраняет continuation и передаёт управление RTOS scheduler (RTOS Yield); static-задача остаётся в resident executor и продолжает с сохранённого @counter на следующем execution slice.
 
 Пути ниже относятся к корню ZIP VFS проекта. IDE, реализация pass'ов, реестр IDE и browser runtime в ZIP проекта не помещаются.
 
@@ -186,7 +186,7 @@ MVP может физически объединить L0+L1 и L5+L6+L7. Стр
 
 ### 3.1. Нативный WaitI запрещён
 
-Все конструкции Mlogly wait разворачиваются compiler в polling-программу на основе `@second`. Backend не генерирует нативный Mindustry `WaitI`.
+Все конструкции Mlogly wait разворачиваются compiler в polling-программу на основе `@second`. Backend не использует нативный `WaitI` для реализации таймера `wait(duration)`. Отдельная target-specific инструкция Processor Yield может использовать `wait 0`, если активный target profile гарантирует zero-wait yield; это не является lowering пользовательского временного ожидания. Поддержку необходимо проверять по версии игры.
 
 Это сознательный trade-off: static-задача теряет эффективность нативного ожидания и во время ожидания может расходовать весь доступный ей instruction-throughput на busy loop. Выигрыш — единая, явная и сериализуемая семантика wait; динамическая задача может сохранить deadline и быть помещена в RTOS timer queue без активного polling до наступления срока.
 
@@ -239,9 +239,9 @@ L_after:
 
 ### 3.4. Safe point внутри wait
 
-Для static-задачи yield-safe-point — no-op. Processor продолжает исполнять polling loop. Это не означает фиксированные две инструкции на тик или одну итерацию на тик: Logic processor исполняет инструкции до исчерпания доступного per-tick allowance, если instruction не вызвала yield. Поэтому статический wait может занять практически весь доступный `@ipt` throughput на каждом simulation update в течение ожидания. Реальная стоимость зависит от processor profile и должна измеряться.
+Для static-задачи safe point внутри wait обязательно выполняет **Processor Yield**: он завершает текущую порцию исполнения MLOG, но не сохраняет dynamic frame, не мигрирует задачу и не передаёт владение RTOS scheduler. После следующего processor update выполнение продолжается с сохранённого `@counter`, выполняется следующая проверка deadline. Поэтому polling-цикл не должен прокручиваться до исчерпания всего `@ipt` allowance за один update; обычно получается не более одной проверки за execution slice. Точное число инструкций на проверку зависит от backend lowering и target primitive и должно проверяться на каждом профиле.
 
-Для dynamic-задачи safe point сохраняет deadline и logical continuation, затем передаёт управление RTOS:
+Для dynamic-задачи safe point также выполняет Processor Yield, а затем сохраняет deadline и logical continuation и передаёт управление RTOS:
 
 ```text
 L_resume:
@@ -324,8 +324,8 @@ Yield Inserter — отдельный pass уровня L4 с passId **mly.yield
 
 **Шаг 5 — инструментация.**
 
-- Static task: safe point — no-op либо отладочная yield-hint без RTOS-вызова.
-- Dynamic task: сохранить live frame, записать resumeContinuationId следующей точки и вызвать RTOS yield.
+- Static task: выполнить Processor Yield без сохранения/переноса frame и без RTOS dispatch; resident context и `@counter` остаются в текущем processor executor.
+- Dynamic task: сохранить live frame, записать resumeContinuationId следующей точки, поставить состояние/таймер в scheduler и выполнить RTOS Yield; backend также завершает текущую порцию исполнения processor.
 - Стоимость save/restore/dispatch добавляется к модели стоимости до Task Splitter. Splitter пересчитывает бюджет с учётом этой стоимости.
 
 **Шаг 6 — fairness.** Для цикла с доказанной верхней границей итераций дополнительный safe point может быть опущен, если N × cost(body) меньше maxInstructionsBetweenYields. При conservative safe point ставится всегда.
@@ -421,7 +421,7 @@ Slot allocation — compile/deployment phase. Для каждой копии п�
 
 Program-size limit — максимальное число инструкций в загруженном MLOG image. Runtime throughput — число инструкций, которое processor исполняет за simulation tick, задаваемое его @ipt/processor profile. Это разные ресурсы и разные измерения; Task Splitter не должен путать размер MLOG с объёмом исполнения за тик.
 
-Static wait содержит короткий код, поэтому сам по себе почти не увеличивает program-size limit. Но его polling loop может непрерывно расходовать доступный runtime throughput: в актуальном upstream LogicBlock execution loop вызывает executor.runOnce(), пока accumulator позволяет исполнить инструкцию, и останавливается раньше только при executor.yield. Поэтому оценка «две инструкции на тик» неверна как общая модель использования ресурса. Для длительного static wait нужно измерять фактическое количество исполнений и долю доступного @ipt. Dynamic wait, помещённый в timer queue, не должен spin-исполняться на протяжении ожидания.
+Static wait содержит короткий код и на каждой итерации polling достигает Processor Yield, вставленного Yield Inserter на обратном ребре цикла. Поэтому цикл не должен непрерывно вырабатывать весь доступный runtime throughput: после Processor Yield LogicBlock завершает текущий execution slice, а следующая проверка произойдёт при следующем update. Расход ограничен инструкциями одной проверки/перехода и поведением accumulator; точную стоимость нужно измерить. Dynamic wait использует RTOS timer queue и вообще не должен повторно диспатчиться до deadline.
 
 ### 7.4. Command registry как вход
 
@@ -534,3 +534,15 @@ MVP minimum включает getCommands, validateCommand, readCell, writeCell, 
 Контракты каждого уровня и обязательные переходы вынесены в [L0–L8 contracts](ir/L0-L8.contracts.md). Сквозные инварианты и требования к property-тестам — в [IR invariants](ir/invariants.md). Критерии готовности, trade-offs, проверки на реальной игре, анти-паттерны и scope следующего архитектурного PR — в [architecture readiness](architecture-readiness.md).
 
 Все эти документы остаются PROPOSED. Написанный контракт не означает, что соответствующая стадия уже реализована.
+
+
+### 5.4. Processor Yield versus RTOS Yield
+
+Yield Inserter обязан вставлять Processor Yield на обратном ребре каждого потенциально бесконечного цикла, включая compiler-generated polling loop для `wait(duration)` и `wait until`. Сам MLOG `jump` не является уступкой управления и не устанавливает executor yield flag: уступка возникает из отдельной target instruction, которую добавляет compiler.
+
+- **Processor Yield** завершает текущую порцию исполнения Logic processor. Он обязателен для static и dynamic tasks на safe point. Для static task контекст остаётся в том же executor; на следующем update исполнение продолжается с текущего `@counter`.
+- **RTOS Yield** дополнительно сохраняет live frame/continuation и передаёт владение планировщику. Он применяется к dynamic task.
+- Для target profiles, где zero-duration `wait 0` имеет подтверждённую семантику processor-yield, backend может использовать его как lowering primitive `ProcessorYield`. Это отдельное применение с нулевой длительностью и не является реализацией `wait(duration)`. Feature capability должна быть явно отражена в game/processor registry.
+- Если target не поддерживает подходящую Processor Yield primitive, сборка не должна молча оставлять циклический jump без уступки: требуется target-specific lowering либо ошибка `PROCESSOR_YIELD_UNSUPPORTED`. В текущей upstream-истории Mindustry v8 Build 155 / Logic target 8.1+ `wait 0` документирован как yielding; target 8.0 и более ранние профили могут иметь иное поведение.
+
+На Mindustry v8 Build 155 / target 8.1+ zero-duration `wait 0` описан как yielding instruction; для более ранних target profiles семантика отличается. Версия и feature flag должны определяться target registry, а не предполагаться compiler'ом.
