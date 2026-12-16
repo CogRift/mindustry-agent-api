@@ -234,7 +234,7 @@ L_after:
 - Если условие состоит только из чистых чтений известных переменных, compiler создаёт `WAITING_CONDITION` и цикл проверки с safe point.
 - Если условие обращается к внешнему sensor/object, MVP не строит подписку на sensor. Ожидание выполняется polling; подписки subscribe/unsubscribe остаются расширением v2 и потребуют RTOS protocol.
 - Конфигурация периода внешнего polling задаётся в дробных секундах через `waitUntilPollSeconds`, а не в тиках. Рекомендуемое исходное значение для 60-tick/s профиля — `0.0166666667` секунды; целевое значение должно быть согласовано с фактическим профилем игры. Единицы параметра обязаны совпадать с единицами `@second`.
-- Для dynamic task scheduler хранит `nextPollDeadline` и не диспатчит instance раньше наступления этой точки; после dispatch условие проверяется повторно. Для static task safe point не переключает RTOS context, но обязательно выполняет Processor Yield; проверка возобновляется на следующем execution slice. Внешний sensor читается только при достижении следующегоPollDeadline.
+- Для dynamic task scheduler хранит `nextPollDeadline` и не диспатчит instance раньше наступления этой точки; после dispatch условие проверяется повторно. Для static task safe point не переключает RTOS context, но обязательно выполняет Processor Yield; проверка возобновляется на следующем execution slice. Внешний sensor читается только при достижении `nextPollDeadline`.
 
 
 ### 3.4. Safe point внутри wait
