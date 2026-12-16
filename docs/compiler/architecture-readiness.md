@@ -51,9 +51,9 @@ The first two rows correct an earlier mistaken description: current upstream @se
 - `waitUntilPollSeconds` is a positive finite fractional-seconds value. The field `waitUntilPollTicks` is removed from the proposed schema.
 - A baseline suggested default for a 60-tick/s target is approximately `0.0166666667` seconds; this is a profile default, not a universal constant.
 - `@second` is currently assigned from `state.tick / 60f` in upstream `GlobalVars.update()`. The calculation is float-rounded before being stored as the processor numeric value.
-- `@tick` comes from `state.tick`. `@time` is also calculated from `state.tick` in milliseconds in the current upstream implementation; it is not JVM wall time.
+- `@tick` comes from the floating `state.tick` accumulator, which is advanced by `delta * 60f`; it is not guaranteed to be an integer on every update. `@time` is also calculated from `state.tick` in milliseconds in the current upstream implementation; it is not JVM wall time.
 - `Logic.update()` advances `state.tick` inside the `!state.isPaused()` branch. A paused game therefore freezes this simulation clock in the current source.
-- Nominal 60-tick/s behavior suggests about 1/60 second between updates, but target frame cadence and float precision affect actual deadline observation. The desired ±1 tick bound is an acceptance target to measure, not a cross-version guarantee.
+- Nominal 60-tick/s behavior suggests about 1/60 second of simulation time per nominal tick, but state.tick is advanced using frame delta and target update cadence can jump by more than one nominal tick. Target frame cadence and float precision affect actual deadline observation. The desired ±1 tick bound is an acceptance target to measure, not a cross-version guarantee.
 - Current language decision: negative duration is a no-op, zero completes immediately, NaN/Infinity produce `WAIT_DURATION_NOT_FINITE`. L1 also verifies that the duration expression is numeric and that the deadline cannot become non-finite; duration is evaluated once on entry.
 
 Primary upstream source references:
