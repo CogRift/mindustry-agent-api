@@ -64,7 +64,7 @@ If fencing cannot be proved, dispatch remains frozen/degraded. Reconciliation of
 
 Dynamic wait uses the Mlogly @second monotonic wall-clock domain. A timer entry must be versioned and include taskId, instanceId, waitKind, deadline/nextPollDeadline, resumeContinuationId, frame schemaVersion, dispatch identity and cancellation generation. Scheduler must not dispatch WAITING_TIMER before the deadline is reached, even while game simulation is paused. WAITING_CONDITION rechecks its condition at waitUntilPollSeconds intervals. Target must provide the wall-clock override capability; stock simulation-time @second is incompatible.
 
-Static wait does not enter the RTOS timer queue: its processor remains pinned and executes the generated polling loop. This can consume the processor's available @ipt throughput while the condition is false.
+Static wait does not enter the RTOS timer queue: its processor remains pinned and executes one polling pass per execution slice. Yield Inserter inserts Processor Yield on every polling-loop backedge; the next deadline check resumes from resident @counter on the next slice. It must not spin through the whole @ipt allowance in one update.
 
 ## Mandatory scheduler telemetry memory fields — PROPOSED
 
@@ -94,19 +94,19 @@ These fields are contract data, not a claim that shared-memory atomic writes exi
 The accepted single-writer master/worker mailbox rule is not replaced by a multi-worker read/check/write claim. See [proposed claim/reconciliation semantics](../compiler/proposed-contracts.md#8-runtime-integration) and [readiness checks](../compiler/architecture-readiness.md#5-live-game-specification-validation).
 
 
-## Dynamic frame storage — PROPOSED
-
-Dynamic frames use the named-section schema in [Frame schema](../runtime/frame-schema.md). The shared-memory allocator works in fixed-size logical pages; page size is configured by `compiler.conf.framePageSizeSlots`. Each frame has one owner instance and a generation. The owner alone writes sections; scheduler reads a stable header and validates schemaVersion/capabilityFlags before dispatch/restore. A too-new frame is CTX_SCHEMA_TOO_NEW; section mismatch is CTX_SCHEMA_MISMATCH.
-
-Frame allocation is separate from dispatch-slot ownership. It must not bypass the established single-writer rule: master owns dispatch records/queues, each instance owns its frame, and workers own their telemetry/result mailboxes.
-
-
 ## Dynamic frame page allocator — PROPOSED
 
-Dynamic contexts use the named-section frame schema in [frame-schema.md](../compiler/ir/frame-schema.md). The allocator operates over logical pages configured by `sharedMemory.pageCells`; a suggested starting profile is 32 Cell blocks per page. Cell (64 numeric slots) and bank (512 numeric slots) remain physical backing forms. Scheduler and task code use opaque page-level frameRef/frameAddress values, never physical cell/bank indexes. Frames are page-aligned and can span multiple pages.
+Dynamic contexts use the canonical named-section schema in [Frame schema](../runtime/frame-schema.md). Page configuration is `compiler.conf.sharedMemory.pageCells`: the count of Cell-capacity units (one unit = 64 numeric slots) in one logical page. The suggested initial profile is 32 units/page (2048 numeric slots). A Memory Bank (512 numeric slots) backs eight such units. Pages may be backed by Cells, Banks or multiple physical ranges.
 
-The owning task instance is the only writer of its frame sections. Scheduler reads header/directory only for compatibility and dispatch decisions. Page reuse requires zero/null initialization; incompatible schema or codec fails explicitly. Page allocator metadata and free-space accounting are scheduler-owned contracts, but allocator mutation remains serialized by the designated RTOS memory owner.
+- Frames are aligned to logical page boundaries and may span multiple pages.
+- `frameRef`, `frameAddress` and header.frameBase are opaque logical page references, never physical link indexes or raw Cell/Bank indexes.
+- Allocation never overlaps another region. Live-frame compaction requires an explicit quiesce/relocation/publish protocol.
+- The allocator metadata/free-space map is mutated only by the designated serialized RTOS memory owner. This is distinct from task frame-section ownership.
+- The owning task instance is the only writer of its frame sections. Scheduler reads header/directory for compatibility and dispatch decisions but does not mutate task sections.
+- Recycled pages are zeroed before reallocation; owner/generation checks reject stale writes.
 
-## Effects manifest consumption — PROPOSED
+Frame allocation is separate from dispatch-slot ownership: master owns dispatch records/queues, each task instance owns its frame sections, and each worker owns its telemetry/result mailbox.
 
-The active block-family manifest and `effects.join.table` version are included in build identity. L1 resolves primitive effects; Yield Inserter consumes safePointAfter and CFG/liveness; failover reconciliation uses replayPolicy. Runtime does not infer replay safety from operation names. Single-writer dispatch/mailbox ownership remains unchanged.
+## Effect manifest and effect join consumption — PROPOSED
+
+Each build pins the IDE block registry version, blockManifestVersion and effectSchemaVersion. L1 maps primitive block effects from family manifests. Composite effects use the canonical [effects.join.table.json](../compiler/effects.join.table.json). Yield Inserter consumes effect sets, safePointAfter, CFG/liveness and exception-region constraints. Task Splitter consumes the same effects for boundary/replay/cost decisions. Failover reconciliation consumes replayPolicy. Runtime never infers an effect from an operation name or UI label.

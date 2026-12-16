@@ -71,12 +71,12 @@ MLOG memory is numeric. Native Object references are never stored as pointers.
 
 ## Frame page allocator — PROPOSED
 
-Dynamic task frames are allocated in fixed-size logical pages over the unified shared-memory address space.
+Dynamic task frames use fixed-size logical pages over the unified shared-memory address space.
 
-- Page size is `compiler.conf.framePageSizeSlots` (proposed default: 32 numeric slots).
-- The allocator uses both physical Memory Cells (64 numeric slots each) and Memory Banks (512 numeric slots each), but exposes only stable logical page references.
-- A frame occupies one or more page-aligned logical pages. `frameRef`/`frameBase` is not a physical link index.
-- Page ranges are owned by one frame owner/generation; overlap is forbidden. Freeing a frame zeroes released numeric slots before reuse.
-- Live-frame compaction requires an explicit relocation protocol; the allocator never silently moves an owned frame.
+- `compiler.conf.sharedMemory.pageCells` is the number of Cell-capacity units per logical page. One unit equals one Memory Cell block (64 numeric slots). Suggested initial profile: 32 units/page (2048 numeric slots); this is configurable, not a universal hardware limit.
+- One Memory Bank block contains 512 numeric slots and therefore backs eight Cell-capacity units. The page allocator can back a logical page from Cells, Banks or several physical ranges.
+- Frames occupy one or more page-aligned logical pages. `frameRef`/`frameBase` is an opaque logical page reference, never a physical link index or raw Cell/Bank address.
+- Page ranges are owned by frame owner/generation; overlap is forbidden. Freeing a frame zeroes released numeric slots before reuse.
+- Live-frame compaction requires explicit owner quiescence and relocation/pointer publication; the allocator never silently moves an owned frame.
 
-The sectioned frame schema, sectionVersion, capabilityFlags, compatibility rules and frame access operations are specified in [Frame schema](frame-schema.md). A frame owner is the only writer of frame sections. Scheduler may read a stable header for dispatch decisions, but cannot update frame sections.
+The sectioned schema, independent sectionVersion, capabilityFlags, migration, compression, liveness and frame access operations are specified in [Frame schema](frame-schema.md). The task instance owning a frame is its only writer of frame sections. Scheduler may read a stable header/directory for dispatch decisions but cannot update frame sections. Allocator metadata is mutated only by the serialized RTOS memory owner.
