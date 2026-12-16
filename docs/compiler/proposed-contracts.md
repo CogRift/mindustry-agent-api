@@ -9,8 +9,8 @@
 Три понятия не взаимозаменяемы:
 
 - **wait** — ожидание времени или условия. Все Mlogly wait-конструкции разворачиваются compiler в polling-логику на основе @second; нативная Mindustry-инструкция WaitI в Mlogly не генерируется.
-- **yield** — сохранение состояния текущего Task Instance и передача управления встроенному Worker dispatcher, откуда исполнитель получает следующее назначение от Master Kernel.
-- **safe point / automatic yield** — допустимая граница, которую compiler обнаруживает или вставляет. На ней для любого execution class сохраняются все потенциально изменённые переменные и обязательное control state; static/dynamic различаются splitting и миграционной допустимостью, а не наличием context switch.
+- **yield** — cooperative safe point с передачей управления согласно execution class: dynamic сохраняет изменённый context и может переключиться на другой instance той же Task; static сохраняет processor-resident execution state и остаётся на своём единственном instance.
+- **safe point / automatic yield** — допустимая граница, которую compiler обнаруживает или вставляет. Для dynamic она включает compile-time may-write save set и continuation; для static она не сериализует execution context и не освобождает Worker для другой задачи/instance.
 
 Пути ниже относятся к корню ZIP VFS проекта. IDE, реализация pass'ов, реестр IDE и browser runtime в ZIP проекта не помещаются.
 
@@ -108,7 +108,7 @@ Block Environment как минимум агрегирует:
 
 ### 1.7. Полный план Worker/Task Instance execution
 
-Результат компиляции должен включать машиночитаемый manifest Task, Task Instance plan, Worker allocation и segment plan. Это не список копий программы: Task Instance создаются отдельно операциями start/spawn, Worker — исполнительные ресурсы, а сегменты создаёт compiler.
+Результат компиляции должен включать машиночитаемый manifest Task, Task Instance, Worker pool и segment plan. Worker закреплён за одной Task definition; dynamic Worker может последовательно исполнять её разные instances, static Worker — ровно один static instance.
 
 Предлагаемое место: **build/execution-threads.json**. Это build manifest, а не замена MLOG и не часть out/.
 
@@ -116,16 +116,16 @@ Block Environment как минимум агрегирует:
 
 - build/project/pipeline/registry/IR/target идентификаторы и schema versions;
 - `tasks[]`: taskId, executionClass, requested threadCount (Worker count), allocation mode, allocated Worker IDs;
-- `instances[]`: taskId, instanceId, initial context descriptor, lifecycle policy, initial continuation;
-- `workers[]`: workerId, processorIds[], capacity/load profile, capability/link profile, assigned task IDs;
-- `assignments[]`: Master-owned dispatch identity, workerId, taskId, instanceId, segmentId/segment chain position, resumeContinuationId, frame/context reference, lease/epoch binding;
-- `segments[]`: segment IDs and their strictly sequential ordering within each Task Instance;
-- continuation table/frame schema references, save write-set and restore read-set descriptors, yield points and wait states;
+- `instances[]`: taskId, instanceId, executionClass, initial state/continuation, static/dynamic memory descriptor and lifecycle policy;
+- `workers[]`: workerId, boundTaskId, processorIds[], capacity/load profile, capability/link profile, dedicatedInstanceId for static Worker;
+- `assignments[]`: Master-owned dispatch identity, workerId, taskId, instanceId, segmentId/segment chain position when dynamic, resumeContinuationId/contextRef when dynamic, lease/epoch binding;
+- `segments[]`: dynamic segment IDs and their strictly sequential ordering within each Task Instance;
+- dynamic context frame/save-write-set/restore-read-set descriptors; static Task memory allocation descriptors for fixed-size arrays;
 - required capabilities, link bindings, Worker-group topology and dependencies;
 - generated Master/Worker/scheduler/firmware module references;
 - diagnostics, including rejected/unplaced Worker allocations and Task Instances.
 
-`threadCount`, Task Instance count and segment count are three independent quantities. `threadCount` requests Worker resources. Task Instances are created by start/spawn. Segment count is determined by compiler splitting. A Worker executes one Task Instance context at a time; multiple instances assigned to one Worker are multiplexed sequentially. One Task Instance is never duplicated across Workers.
+`threadCount` requests Worker resources. Task Instance count is created by start/spawn and is independent of Worker count for dynamic Tasks. For static Tasks, each active copy requires exactly one dedicated Worker, so allocated Worker count bounds the concurrently active static copies. Segment count is determined by compiler splitting and applies only to dynamic Tasks. A Worker never executes a different Task definition.
 
 **Accepted allocation policy:** all-or-nothing and explicit partial allocation are supported; default is partial. Automatic allocation growth is `no-auto`: additional capacity does not silently increase Worker count later.
 
@@ -190,7 +190,10 @@ MVP может физически объединить L0+L1 и L5+L6+L7. Стр
 
 ### 3.1. Нативный WaitI запрещён
 
-Все конструкции Mlogly wait разворачиваются compiler в polling state machine. Backend никогда не генерирует native Mindustry `WaitI`. Каждый polling pass завершается scheduler-visible Yield. Yield сохраняет изменённую часть контекста Task Instance и передаёт управление Worker dispatcher. Это правило одинаково для static и dynamic tasks.
+Все конструкции Mlogly wait разворачиваются compiler в polling state machine. Backend никогда не генерирует native Mindustry `WaitI`. Каждый polling loop имеет Yield/safe point на обязательном backedge, но сохранение execution state зависит от execution class:
+
+- **Static:** сохраняет processor-resident execution state и продолжает тот же dedicated Task Instance. На Yield нет сериализации контекста в shared-memory frame, смены instance или освобождения Worker для другой задачи.
+- **Dynamic:** сохраняет compiler-derived may-write set, continuation/control state, публикует outbox result и возвращается в dispatcher. Master может назначить этому Worker другой instance только той же Task.
 
 ### 3.2. Lowering wait(duration)
 
@@ -201,10 +204,17 @@ deadline = @second + durationExpr
 L_check:
   if @second < deadline: goto L_yield
   goto L_after
+
 L_yield:
-  save_modified_context()
-  publish_yield_result()
-  jump worker_dispatcher
+  if executionClass == dynamic:
+    persist_compiler_may_write_set()
+    persist_resume_continuation_and_control_state()
+    publish_worker_result()
+    jump worker_dispatcher
+  else:
+    // keep the same static Task Instance and processor-resident state
+    continue_same_static_worker_path
+
 L_after:
   // продолжение после wait
 ```
@@ -219,7 +229,7 @@ L_after:
 6. L8 выдаёт `WAIT_EXCEEDS_PRACTICAL_HORIZON`, если duration превышает `maxPracticalWait` в `compiler.conf`. Само значение остаётся допустимым при конечном deadline.
 7. Конечность deadline после сложения также проверяется, если диапазон исходного выражения допускает overflow.
 8. Каждый syntactic wait site получает отдельный стабильный слот deadline, идентифицируемый через `stableNodeId`. Вложенные wait не разделяют слоты.
-9. Polling pass завершается Yield и передаёт управление Worker dispatcher; он не должен крутить polling loop внутри одного execution slice до исчерпания всего доступного бюджета.
+9. Polling pass завершается execution-class-specific Yield и не должен крутить polling loop внутри одного execution slice до исчерпания всего доступного бюджета.
 
 ### 3.3. wait until(condition)
 
@@ -229,35 +239,53 @@ L_after:
 - Разрешены как pure, так и effectful conditions. Pure condition может оптимизироваться в пределах контракта; effectful condition повторно выполняется на каждом poll, результат не кэшируется между polls.
 - Подписки sensor subscribe/unsubscribe остаются расширением v2; MVP использует polling.
 - Базовый poll period — один simulation tick. Конфигурация: per-pass config → project `compiler.conf` → built-in default. Единицы задаются согласно simulation-clock target profile.
-- После каждого незавершённого poll текущий экземпляр сохраняет изменённые значения, публикует Yield и возвращается в Worker dispatcher. Master может назначить Worker другую Task Instance до следующего poll этой.
+- После каждого незавершённого poll static Task остаётся на своём dedicated Worker/instance без context snapshot; dynamic Task сохраняет свой may-write set/control state и возвращается к dispatcher. Master может назначить этому dynamic Worker другую Task Instance только той же Task.
 
-### 3.4. Общий Yield-контракт для static и dynamic
+### 3.4. Execution-class-specific Yield contract
 
-Execution class не определяет, будет ли контекст сохраняться при Yield. **Оба класса участвуют в одном Worker context-switch protocol.**
+Static and dynamic use compiler-generated safe points, but the context behavior is deliberately different.
 
-На каждом scheduler-visible Yield:
+#### Static Task Yield
 
-1. Worker выполняет compile-generated save plan. Он записывает все переменные, которые могли быть изменены с момента последней загрузки контекста этого Task Instance.
-2. Затем фиксируются `resumeContinuationId`, loop/call/exception/wait state и остальные данные, необходимые для точного восстановления.
-3. Worker публикует YIELDED/WAITING/DONE/FAILED в собственный outbox с текущими assignment sequence и Master epoch/lease identity.
-4. Worker переходит обычным MLOG control flow на встроенный dispatcher entry.
-5. Dispatcher принимает только назначение, опубликованное Master Kernel в inbox этого Worker. При получении следующего назначения загружается restore/read set выбранного continuation и выполнение продолжается.
+- Worker remains permanently bound to one static Task Instance.
+- Native processor execution position (`@counter`) and scalar local execution state remain processor-resident.
+- Yield does not serialize/snapshot the execution context into a shared-memory frame.
+- Yield/dispatcher control must resume this same Task Instance. It must not load another static instance or another Task definition.
+- Static fixed-size arrays are backed by the Task Instance's separate Task-owned data-memory allocation. Their contents are ordinary task data, not a context snapshot, and are not rewritten wholesale at Yield.
+- A static Worker is never returned to a general pool after Yield.
 
-Компилятор вычисляет save write-set во время сборки по CFG, assignments и транзитивным write/effect summaries вызовов. Это conservative may-write set: если переменная может быть изменена на любом пути между load и Yield, она включается. Runtime dirty-variable scan не нужен. Restore/read set вычисляется отдельно и может быть уже write-set, но persistent context не теряет сохранённые значения только потому, что они не нужны в ближайшей инструкции после resume.
+#### Dynamic Task Yield
 
-Native processor `@counter` не является continuation Task Instance и не сериализуется вместо `resumeContinuationId`. Static Task Instance остаётся привязанным к совместимому Worker/processor context; dynamic может быть перемещён в другой совместимый Worker только после полного контекстного handoff и проверки сериализуемости.
+At each scheduler-visible Yield:
 
-Worker может состоять из одного processor либо группы processors в зависимости от splitting/placement. Группа — один назначаемый ресурс; её наличие само по себе не означает параллельное исполнение сегментов одного instance. Сегменты одного Task Instance выполняются строго последовательно.
+1. Worker executes the compile-generated save plan for every variable that may have been modified since the dynamic Task Instance context was loaded.
+2. It persists `resumeContinuationId` and required loop/call/exception/finally/wait control state.
+3. It commits the instance context and publishes YIELDED/WAITING/DONE/FAILED to its own outbox with assignment sequence and Master lease/epoch identity.
+4. It transfers control to its embedded dispatcher.
+5. The Master may assign another READY instance of the same Task to this Worker. On later resumption, the Worker loads the restore/read set for that continuation.
+
+Compiler computes the dynamic save write-set at build time from CFG paths, assignments and transitive write/effect summaries. It is a conservative may-write set, not runtime dirty-variable scanning. Conditional writes are included. Restore/read set is separate; liveness may narrow restoration but cannot discard modified persistent values.
+
+A dynamic Worker is bound to one Task definition and may multiplex only instances of that Task. It never accepts a Task B assignment when bound to Task A. One instance remains active on at most one Worker.
+
+#### Processor grouping
+
+A Worker consists of one processor or a processor group according to the splitting/placement plan. Static Tasks are unsplit and normally use one processor per Worker. A split dynamic Task may require a Worker group. Segments of one Task Instance remain sequential.
+
+Native processor `@counter` is never serialized as a dynamic continuation; dynamic continuation uses `resumeContinuationId`.
 
 ### 3.5. Vanilla MLOG dispatcher lowering
 
-Mlogly не требует mod-provided Processor Yield opcode/capability. Backend генерирует ordinary MLOG control flow: после завершения context save и публикации mailbox результата код переходит на embedded Worker dispatcher entry. Dispatcher читает только Master-owned inbox данного Worker.
+Mlogly не требует mod-provided Processor Yield opcode/capability. Backend генерирует ordinary MLOG control flow.
 
-Обычный бесконечный jump без сохранения контекста, публикации результата и проверки назначения не считается Yield. Native `WaitI`, `wait 0` и mod-only yield opcodes не являются fallback.
+- Dynamic Yield: context save/commit и outbox publication выполняются до перехода на dispatcher; dispatcher принимает только Master-published assignment для той же Task.
+- Static Yield: execution state остаётся resident; control path продолжает тот же dedicated Task Instance и не принимает другое назначение.
+
+Обычный бесконечный jump без соответствующего execution-class safe-point behavior не считается Yield. Native `WaitI`, `wait 0` и mod-only yield opcodes не являются fallback.
 
 ### 3.6. Инварианты L3
 
-После L3 wait представлены явными CFG/state-machine переходами. Для каждого polling backedge существует safe point с Yield. Для каждого Task Instance существует независимый контекст; число Worker ресурсов, Task Instances и segment count не выводится одно из другого.
+После L3 wait представлены явными CFG/state-machine переходами. Для каждого polling backedge существует execution-class-specific safe point. Dynamic Task Instance имеет независимый persistent context; static Task Instance имеет processor-resident execution state и dedicated Worker. Worker count, Task Instance count и segment count остаются различными измерениями с static one-Worker-per-instance rule.
 
 ## 4. Task Instance context и continuation
 
@@ -270,9 +298,10 @@ Mlogly не требует mod-provided Processor Yield opcode/capability. Backe
 - обязательные секции: `header` и `locals`; locals может быть пустой только если у instance нет сериализуемых переменных;
 - опциональные секции: `temps`, `control`, `clock`, namespace-keyed `extensions`;
 - header включает `taskId`, `instanceId`, `workerId` текущего владельца/assignment при необходимости, `segmentId`, `resumeContinuationId`, `schemaVersion`, `capabilityFlags` и logical page reference `frameBase`;
-- L4 вычисляет compile-time save write-set и отдельный restore/read set; capabilityFlags отражает фактически присутствующие секции;
-- frame размещается в logical shared-memory pages по `compiler.conf.sharedMemory.pageCells`;
-- текущий Worker — единственный writer context instance до Yield; Master читает идентификаторы/continuation metadata, но не изменяет user variables.
+- L4 вычисляет compile-time save write-set и отдельный restore/read set только для dynamic frames; capabilityFlags отражает фактически присутствующие dynamic context sections;
+- frame используется только dynamic Task Instances и размещается в logical shared-memory pages по `compiler.conf.sharedMemory.pageCells`;
+- static Task Instance не имеет serialized continuation frame на Yield; его fixed-size arrays описываются отдельным static Task memory allocation;
+- текущий dynamic Worker — единственный writer context instance до Yield; Master читает идентификаторы/continuation metadata, но не изменяет user variables.
 
 ### 4.2. Continuation и @counter
 
@@ -280,16 +309,17 @@ Mlogly не требует mod-provided Processor Yield opcode/capability. Backe
 
 ### 4.3. Save write-set, restore read-set и control state
 
-- Save write-set — compile-time conservative union всех переменных, которые могут быть изменены от момента загрузки контекста до safe point, с учётом CFG paths и транзитивных writes функций/library calls.
-- Все члены write-set записываются при Yield, включая conditional writes. Это не runtime dirty tracking.
-- Restore/read set определяется для continuation отдельно: Worker загружает требуемые значения, а persistent context сохраняет остальные.
-- Liveness может минимизировать restore/read set и временные значения, но не может удалить из persistent context переменную, которая ранее была изменена и должна пережить следующие переключения.
-- `control` сохраняет loop state, call stack, exception handlers/pending exception/finally position, wait state и прочее, что нужно для точного возобновления.
+- Для dynamic safe points: Save write-set — compile-time conservative union всех переменных, которые могут быть изменены от момента загрузки контекста до safe point, с учётом CFG paths и транзитивных writes функций/library calls.
+- Все члены dynamic write-set записываются при Yield, включая conditional writes. Это не runtime dirty tracking.
+- Dynamic restore/read set определяется для continuation отдельно: Worker загружает требуемые значения, а persistent context сохраняет остальные.
+- Liveness может минимизировать dynamic restore/read set, но не может удалить из persistent context переменную, которая ранее была изменена и должна пережить следующие переключения.
+- Static Task не имеет serialized may-write/restore frame protocol: scalar local/execution state остаётся processor-resident; fixed-size arrays находятся в separate Task-owned memory allocation.
+- `control` section dynamic frame сохраняет loop state, call stack, exception handlers/pending exception/finally position, wait state и прочее, что нужно для точного возобновления. Static control state remains resident.
 - `schemaVersion` версионирует общий контекст и continuation table; любое несовместимое изменение mapping/semantics continuation требует increment schemaVersion. Старый контекст без совместимой миграции отвергается с `CTX_SCHEMA_MISMATCH`.
 
 ### 4.4. Object affinity
 
-Native Mindustry Object references не сериализуются как raw numeric pointers. Object-bearing tasks остаются static/processor-affine. Хранение нескольких независимых native Object instance contexts на одном Worker должно быть доказано через отдельные processor-local namespaces; до этого такой multiplexing остаётся OPEN и неподдерживаемое размещение должно выдавать диагностическую ошибку.
+Native Mindustry Object references не сериализуются как raw numeric pointers. Object-bearing Tasks остаются static/processor-affine и получают dedicated Worker на каждый static instance. Static Worker не multiplex-ит другие instances, поэтому не требуется хранить несколько Object contexts в одном processor-local namespace.
 
 ### 4.5. Frame-schema source of truth
 
@@ -312,12 +342,12 @@ Yield Inserter — отдельный L4 pass с passId **mly.yield.inserter**. 
 3. **Try/catch/finally:** Yield разрешён на доказанных безопасных границах циклов внутри этих регионов. Произвольные точки внутри try/finally не разрешаются. Active handler, pending exception и finally/cleanup position входят в persisted control state.
 4. **Обязательные точки:** каждый потенциально бесконечный loop и каждый polling loop содержит safe point на соответствующем backedge; wait, join, spawn/cancel имеют согласованные lifecycle boundaries.
 5. **Бюджет:** если `maxInstructionsBetweenYields` превышен, вставить точку на ближайшей допустимой границе; если это невозможно — `NO_SAFEPOINT_WITHIN_BUDGET`.
-6. **Save/dispatch lowering:** для обоих execution classes сгенерировать запись compile-time may-write set, continuation/control state, публикацию Worker outbox и переход к embedded Worker dispatcher. Нет специального target Processor Yield operation.
+6. **Save/dispatch lowering:** для dynamic execution сгенерировать запись compile-time may-write set, continuation/control state, публикацию Worker outbox и переход к embedded Worker dispatcher. Для static execution сгенерировать safe-point path без frame save; он возвращает выполнение тому же dedicated Task Instance. Нет специального target Processor Yield operation.
 7. **Fairness:** loop без доказуемой верхней границы обязан Yield на каждом релевантном backedge.
 
 ### 5.3. Постусловие L4
 
-Каждый polling loop и каждый потенциально бесконечный loop содержит Worker-dispatch Yield. Каждый Yield имеет write-set, restore/read-set, continuation и mailbox transition. Save/restore/dispatch costs учитываются перед Task Splitter; L8 проверяет итоговые MLOG images и ограничения target profile.
+Каждый polling loop и каждый потенциально бесконечный loop содержит execution-class-specific Yield. Dynamic Yield имеет write-set, restore/read-set, continuation и mailbox transition; static Yield сохраняет resident state, не имеет frame write-set и не меняет instance binding. Cost model учитывает dynamic save/restore, static Task data access, dispatcher и RTOS overhead; L8 проверяет итоговые MLOG images и memory allocations.
 
 ## 6. Async-конструкции
 
@@ -327,7 +357,7 @@ Yield Inserter — отдельный L4 pass с passId **mly.yield.inserter**. 
 
 - На L3 создаётся instanceId и header дочернего instance, запись публикуется в shared memory, статус становится READY.
 - Родитель получает childHandle = { instanceId }.
-- Execution class child instance должен быть совместим с доступным Worker/Worker-group allocation; Master Kernel назначает Worker после публикации READY.
+- Static child Task Instance должен получить отдельный dedicated Worker; dynamic child instance может быть добавлен в пул той же Task и затем назначен Master на один из её Workers.
 - `threadCount` задаёт Worker capacity Task, а не число child instances. Количество child instances создаётся вызовами start/spawn и не выводится из Worker count.
 
 **join(handle):**
@@ -342,7 +372,7 @@ Yield Inserter — отдельный L4 pass с passId **mly.yield.inserter**. 
 - L3 вводит явное exceptionState и диапазон continuation IDs для try-региона.
 - raise(err) переходит к handlerContinuationId, если activeTryId установлен; иначе переводит task в FAILED и порождает UNHANDLED_EXCEPTION.
 - finally выполняется всегда; после его тела выполняется re-raise исходного исключения, если оно не подавлено явно.
-- Yield разрешён только на compiler-proven loop safe points внутри try/catch/finally. Произвольное Yield внутри protected region не подразумевается. Active handler, pending exception, cleanup/finally position и re-raise state сохраняются в контексте; finally выполняется при cancellation/unwind, затем pending exception повторно поднимается, если явно не подавлено.
+- Yield разрешён только на compiler-proven loop safe points внутри try/catch/finally. Произвольное Yield внутри protected region не подразумевается. Dynamic Task сохраняет active handler, pending exception, cleanup/finally position и re-raise state в context; static Task сохраняет это состояние processor-resident. Finally выполняется при cancellation/unwind, затем pending exception повторно поднимается, если явно не подавлено.
 
 
 ### 6.3. Effects taxonomy and registry manifests
@@ -380,27 +410,35 @@ ContinuationIR после Yield Inserter, estimates instruction cost, effects, s
 5. Пересчитать saveRestoreOverhead для нового разбиения и повторять до тех пор, пока каждый сегмент помещается.
 6. Окончательную корректность подтверждает L8 по сгенерированному MLOG; оценки не заменяют проверку готового кода.
 
-Static tasks splitter не делит. Для них проверяется, что image, dispatcher, context save/restore и RTOS overhead помещаются в program-size instruction limit. Static affinity ограничивает migration, но не отменяет context save/restore между Task Instances на одном допустимом Worker. При переполнении — STATIC_TASK_OVERFLOW.
+Static tasks splitter не делит. Каждый active static instance получает dedicated Worker и processor-resident execution state. В image budget учитываются программа, static safe-point/dispatcher control и RTOS overhead, но не context snapshot save/restore, поскольку его нет. Отдельно проверяется размер Task-owned data allocation, включая fixed-size local arrays. При переполнении image — STATIC_TASK_OVERFLOW; при нехватке data memory — TASK_MEMORY_EXHAUSTED.
 
 ### 7.3. Размещение Worker resources
 
-`threadCount=N` задаёт запрос N Worker resources для Task. Это не N Task Instances и не N copies of program image.
+`threadCount=N` задаёт запрос N Worker resources для одной Task definition. Каждый Worker имеет стабильный `workerId` и `boundTaskId`; он никогда не исполняет другую Task.
 
-Worker allocation records include workerId и processorIds[], совместимые Task/ExecutionClass profiles, capacity/load, instruction/program-size budget включая dispatcher/context/mailbox overhead, capability/link profile и allocation revision. Для split dynamic Task запись включает ordered segment topology, которую Worker group способен исполнять.
+**Static placement**
+- Each active static Task Instance consumes exactly one dedicated Worker.
+- A static Worker is bound to one `instanceId` for the whole instance lifetime. It never multiplexes another instance, even of the same Task.
+- Static Task copies/replicas are separate Task Instances; three concurrently running copies require three dedicated Workers.
+- Static Worker normally consists of one processor because static Tasks are not split.
+- If no dedicated compatible Worker or static Task memory allocation is available, the instance is not started; no silent sharing or multiplexing.
 
-Worker состоит из одного processor или группы processors согласно compiler splitting/placement. Внутри Worker одновременно исполняется не более одного Task Instance context. Разные instances могут поочерёдно загружаться в один Worker. Один Task Instance назначается максимум одному Worker.
+**Dynamic placement**
+- Dynamic Worker pool is bound to one Task definition.
+- A Worker can sequentially execute multiple Task Instances of that same Task through context save/restore at Yield.
+- If one instance is ready and two Workers are available, Master assigns it to only one compatible Worker; it does not duplicate the instance.
+- If two instances and one Worker are available, that Worker alternates between their contexts at Yield.
+- A split dynamic Task may use a Worker group over multiple processors; segments in one instance remain sequential.
 
-Master Kernel назначает каждый READY instance на наименее загруженный совместимый Worker из ресурсов, выделенных для Task. Если один instance и два Worker, назначается только один Worker. Если два instances и один Worker, они multiplexed последовательно через Yield/save/restore.
+Allocation supports all-or-nothing and explicit partial modes; default is partial. In partial mode manifest/diagnostics report requested and allocated Worker counts. `no-auto`: newly available processors do not silently increase allocation; explicit restart/reallocation is required. Distinct Worker groups cannot overlap in physical processor membership.
 
-Поддерживаются all-or-nothing и explicit partial allocation; default — partial. В partial mode manifest/diagnostics явно сообщают requested и allocated Worker counts. `no-auto`: появившиеся позднее свободные processors не увеличивают allocation без явного restart/reallocation.
-
-Worker groups не должны пересекаться по physical processor membership. Несовместимый или недоступный Worker resource приводит к allocation diagnostic; Task Instance не дублируется ради заполнения всех Worker.
+Worker load balancing occurs only inside a Task's own dynamic Worker pool. The Master never moves a Worker between Task definitions.
 
 ### 7.3A. Разделение program-size budget и runtime throughput
 
 Program-size limit — максимальное число инструкций в загруженном MLOG image. Runtime throughput — число инструкций, которое processor исполняет за simulation tick, задаваемое его @ipt/processor profile. Это разные ресурсы и разные измерения; Task Splitter не должен путать размер MLOG с объёмом исполнения за тик.
 
-Static and dynamic waits both use a bounded polling pass that ends in Worker-dispatch Yield. The context save/outbox/dispatcher instructions consume program-size and per-tick throughput budget for both classes. When an instance is waiting for its next poll/deadline, Master keeps it out of READY until the configured simulation-clock poll point; the Worker can execute another assigned instance. The clock stops while the game is paused.
+Both static and dynamic waits use bounded polling safe points and vanilla MLOG control flow, with no native `WaitI`. Static polling retains the resident execution state and returns to the same dedicated Task Instance; it does not save a context frame or make the Worker available to another instance. Dynamic polling saves its compile-time may-write set, publishes the outbox result and returns to the dispatcher; the Master may schedule another instance of the same Task on that Worker. Simulation-clock deadlines stop advancing while the game is paused.
 
 ### 7.4. Command registry как вход
 
@@ -432,13 +470,18 @@ Version используется для обнаружения устаревш�
 
 ### 8.3. Failover и replay
 
-Используется lease + monotonically increasing masterEpoch + Worker quorum. Lease expiry измеряется через simulation `@tick` и не истекает во время паузы игры. Standby получает право promotion только после expiry и подтверждения требуемого quorum; при неоднозначности lease/quorum dispatch замораживается.
-
-Promotion uses lease + monotonically increasing masterEpoch + Worker quorum. Lease expiry измеряется через simulation `@tick`, поэтому lease не истекает во время паузы игры. Standby получает право promotion только после expiry и подтверждения требуемого quorum; при неоднозначности lease/quorum dispatch замораживается.
+Используется lease + monotonically increasing masterEpoch + Worker quorum. Lease expiry измеряется через simulation `@tick`; при паузе игры lease clock также приостанавливается. Standby получает право promotion только после expiry и подтверждения требуемого quorum; при неоднозначности lease/quorum dispatch замораживается.
 
 Это логическое fencing: все Worker inbox consumers и защищённые state/effect boundaries обязаны проверять актуальные lease/epoch. Shared-memory token не может физически остановить старый processor от произвольной незашищённой MLOG-записи. Ванильный target не требует внешнего watchdog mod или обязательного мода; протокол не обещает защиту для операций, обходящих проверку token.
 
-При recovery RUNNING assignments умершего owner могут быть возвращены в READY только при наличии checkpoint либо replay-safe effects. Предлагаемое replay-safe множество: pure, readOnly, idempotentWrite. nonIdempotentWrite не переигрывается автоматически. Неоднозначный результат non-idempotent операции переводится в FAILED/OUTCOME_UNKNOWN, если checkpoint не доказывает безопасное продолжение.
+Recovery обязана учитывать execution class:
+
+- **Static Worker lost:** его единственный static Task Instance переводится в FAILED. Processor-resident execution position/scalar state не сериализовались, поэтому Master не может восстановить эту же instance на другом Worker. Explicit restart создаёт новый Task Instance с новым ID и новым dedicated Worker; это fresh start, не continuation resume.
+- **Dynamic Worker lost:** dynamic Task Instance может быть восстановлен на другом compatible Worker только после того, как прежний Worker прекратил записи и generation контекста была committed/validated. Новый Worker обязан иметь тот же bound Task ID.
+- Worker никогда не переназначается на другую Task definition при failover.
+
+Replay разрешён только для replay-safe/checkpointed work. Предлагаемое replay-safe множество: `pure`, `readOnly`, `idempotentWrite`. `nonIdempotentWrite` не переигрывается автоматически. Неоднозначный результат non-idempotent операции переводится в FAILED/OUTCOME_UNKNOWN, если checkpoint не доказывает безопасное продолжение.
+
 
 ### 8.4. Wire-level Agent API
 
@@ -507,7 +550,7 @@ The normative v1 request/response/event envelopes, operation namespaces, capabil
 6. Определить измеряемую стоимость draw и иных специальных команд на живой игре.
 7. Уточнить оставшиеся op IDs, permission/capability binding и provider-specific error details Agent API registry.
 8. Определить JSON Schema для build/execution-threads.json и его связь с ModuleSet/VerifiedBundle.
-9. Определить и проверить processor-local per-instance namespace для native Object values при multiplexing Object-bearing static Task Instances на одном Worker; до этого такой allocation остаётся запрещённым/OPEN.
+9. Зафиксировать ABI static Task-owned data memory: array descriptor, bounds-check lowering, initialization/zeroing and lifetime/free protocol.
 10. Проверить, насколько стабилен @counter-delta как telemetry signal; он не является прямым счётчиком реально исполненных инструкций.
 
 До закрытия OPEN-вопросов эти пункты остаются PROPOSED и не должны трактоваться как уже реализованные гарантии.
@@ -526,4 +569,4 @@ The normative v1 request/response/event envelopes, operation namespaces, capabil
 - Block-family manifest and `safePointAfter` policy: [base blocks and libraries](../blocks/base-blocks-and-libraries.md).
 - Transport-neutral Agent API v1: [Debug bridge and Agent API](../debug/agent-api.md).
 
-The Task / Task Instance / Worker cardinality, Master-controlled assignment, compile-time modified-variable save set, shared context switching and vanilla dispatcher Yield are ACCEPTED at the architecture level in ADR-0016. Remaining compiler/RTOS implementation and target validation work stays PROPOSED until its own acceptance gates pass.
+The Task / Task Instance / Worker cardinality, Master assignment, static Worker exclusivity, dynamic same-Task context multiplexing, static Task data-memory separation and vanilla MLOG Yield lowering are ACCEPTED at the architecture-policy level in ADR-0016. Compiler/RTOS implementation and validation remain PROPOSED until their own gates pass.

@@ -1,6 +1,6 @@
-# PROPOSED: Task Instance context frame schema
+# PROPOSED: Dynamic Task Instance continuation frame schema
 
-**Status: PROPOSED.** This is the normative serialization contract for persistent Task Instance contexts across both static and dynamic execution classes. Execution class controls splitting and mobility, not whether modified variables are saved at Yield. The schema defines logical layout, compatibility and ownership; it does not prescribe allocator implementation.
+**Status: PROPOSED.** This frame schema applies only to dynamic Task Instances, whose contexts must survive Worker multiplexing or permitted migration. Static Task Instances do not use a serialized continuation frame at Yield: their execution context remains processor-resident and each static Worker is dedicated to one instance. Static fixed-size arrays use a separate Task-owned data-memory allocation described in [shared-memory.md](shared-memory.md). The schema below does not define that static array ABI.
 
 ## 1. Frame model and envelope
 
@@ -44,13 +44,13 @@ This JSON is a logical description. Runtime serialization uses numeric shared-me
 | Section | Required | Contents | Version |
 |---|---|---|---|
 | `header` | Yes | taskId, instanceId, segmentId, resumeContinuationId, schemaVersion, capabilityFlags, frameBase | Own sectionVersion |
-| `locals` | Yes; may be empty if no serializable variables exist | Persistent serializable Task Instance variables and their validity state; not only values live after the immediate safe point | Own sectionVersion |
+| `locals` | Yes; may be empty if no serializable variables exist | Dynamic Task Instance's persistent serializable local variables and their validity state | Own sectionVersion |
 | `temps` | No | Temporary values live across Yield | Own sectionVersion |
 | `control` | No | loopState[], callStack[], exceptionState, awaitingOp | Own sectionVersion |
 | `clock` | No | wait.deadline slots, poll.next, timerQueueRef | Own sectionVersion |
 | `extensions` | No | Namespace-keyed extension payloads | Own sectionVersion per namespace |
 
-Section presence is determined by Task Instance state requirements and L4's context layout. L4 derives which optional sections are required and sets the corresponding bits in `header.capabilityFlags`. Variable persistence is not pruned by liveness: the context retains all instance variables and Yield writes the compile-time may-write subset. The section directory and bitmask must agree exactly.
+Section presence is determined by dynamic Task Instance state requirements and L4's context layout. L4 derives which optional sections are required and sets the corresponding bits in `header.capabilityFlags`. The context retains its persistent serializable variables; at Yield, the compiler-derived may-write set is written back. The section directory and bitmask must agree exactly.
 
 The mandatory `header` and `locals` sections are implicit and do not require `HAS_HEADER` or `HAS_LOCALS` flags. V1 optional bit assignments:
 
@@ -93,18 +93,17 @@ Page allocator metadata/free-space accounting is separate from task frame sectio
 
 ## 5. Context persistence, compiler write sets and Object affinity
 
-1. The persistent context belongs to a Task Instance, not to the Worker that currently executes it. A Task Instance has a unique owner while RUNNING; that assigned Worker is the only context writer until Yield/handoff.
+1. This frame exists only for a dynamic Task Instance. Its context belongs to the instance, not to the Worker that currently executes it. A dynamic Task Instance has one Worker owner while RUNNING; that Worker is the only context writer until Yield/handoff.
 2. L4 computes a conservative **may-write set** for every safe point. It includes each variable that may have been modified since the most recent load of this Task Instance context, using CFG paths, assignments and transitive call/library effect summaries.
 3. At Yield, every variable in that may-write set is written back to the persistent context, including conditionally written variables. A value may be written even when its conditional branch did not execute; runtime dirty-variable scanning is not required.
 4. The compiler computes a separate **restore/read set** for each continuation. It may use liveness to load only values required for resumption. Liveness must not omit previously modified values from persistent context or shrink the may-write set.
 5. `locals` describes the Task Instance's persistent serializable variables, not merely the locals live immediately after the current Yield. Uninitialized values use schema-defined validity/tag state.
-6. Native Mindustry Object references (Building, Unit or other live Object values) are never serialized as raw pointers or numeric payloads. Object-bearing Tasks remain static and processor-affine. Their Object state must remain in a validated processor-local per-instance namespace.
-7. Exact multiplexing of several Object-bearing Task Instances on one Worker is OPEN. Until per-instance Object namespaces are validated, unsupported allocation must fail explicitly rather than serialize an Object pointer or alias one instance's Object state with another.
-8. Every serialized user/library value has an explicit serializer and storage descriptor. Missing/unsupported serializers are compile-time errors before frame allocation.
+6. Native Mindustry Object references (Building, Unit or other live Object values) are never serialized as raw pointers or numeric payloads. Object-bearing Tasks are static and therefore do not use this dynamic frame; their Object state remains in the dedicated processor-resident execution state of their exclusive Worker.
+7. Every serialized user/library value has an explicit serializer and storage descriptor. Missing/unsupported serializers are compile-time errors before frame allocation.
 9. Every wait node has its own stable slot keyed by `waitNodeId`; nested wait slots do not alias.
 10. Released or unused numeric slots are zeroed before page reassignment. Null-like values use schema-defined validity/tag fields; native null pointers are never stored.
 
-The frame schema's continuation table uses the shared `schemaVersion`. Any continuation-table mapping/semantics change increments `schemaVersion`; old contexts without a compatible migration are rejected with `CTX_SCHEMA_MISMATCH`.
+The dynamic frame's continuation table uses the shared `schemaVersion`. Any continuation-table mapping/semantics change increments `schemaVersion`; old dynamic contexts without a compatible migration are rejected with `CTX_SCHEMA_MISMATCH`.
 
 ## 6. Optional compression
 
@@ -129,9 +128,9 @@ frame.free(frameRef) -> ok | error
 frame.validate(frameRef, expectedSchemaVersion) -> ok | error
 ```
 
-- The Task Instance owns its context logically; the currently assigned Worker is the only physical writer while it is RUNNING.
+- The dynamic Task Instance owns its context logically; the currently assigned Worker is the only physical writer while it is RUNNING.
 - Master/Scheduler may read stable header and section directory for compatibility/dispatch decisions; it does not mutate user variable sections.
-- Worker handoff is sequential: the former Worker must finish save + outbox publication before another Worker may restore/write the context.
+- Worker handoff is sequential: the former Worker must finish save + outbox publication before another Worker may restore/write the context. A static Task Instance never uses this frame handoff.
 - Owner/generation checks reject stale writes into a freed or reallocated frame. A version is not a CAS primitive and does not make concurrent multi-writer writes safe.
 - Allocation, validation or section-write failures are explicit; partial writes must not be reported as a successfully committed frame.
 
@@ -140,9 +139,9 @@ frame.validate(frameRef, expectedSchemaVersion) -> ok | error
 Diagnostics include: `CTX_SCHEMA_TOO_NEW`, `CTX_SCHEMA_MISMATCH`, `CTX_COMPRESSION_UNSUPPORTED`, `FRAME_MEMORY_EXHAUSTED`, `FRAME_OWNER_MISMATCH`, `FRAME_STALE_GENERATION`, `FRAME_SECTION_MISSING`.
 
 Required property tests:
-- Header and locals always exist; locals may be empty.
+- Dynamic frame header and locals always exist; locals may be empty.
 - Capability flags agree with the section directory exactly.
-- Every compiler-derived may-write value has one compatible serializer and is persisted at Yield; no native Object pointer occurs.
+- Every compiler-derived dynamic may-write value has one compatible serializer and is persisted at Yield; no native Object pointer occurs.
 - Page refs are aligned, in-range and resolve to allocated pages.
 - A too-new frame/section/codec is rejected before restore.
 - Additive migration is deterministic; semantic migration is never guessed.

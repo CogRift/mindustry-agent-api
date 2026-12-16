@@ -15,37 +15,41 @@ Mlogly объединяет web IDE, проектную модель, ZIP VFS, B
 7. **RTOS:** scheduler, Master Kernel/mega, Worker/slave, watchdog and shared-memory protocol.
 8. **Game knowledge:** versioned command registry, type descriptors, processor capabilities and validators.
 9. **Debug boundary:** CLI host, Agent API, HTTP/WS transports and game provider.
-10. **Mindustry mod:** deferred game editor modification; last ROADMAP phase.
+10. **Mindustry mod:** editor-facing game modification remains the final integration stage; its testable core/mod harness is developed from the beginning and automatically tested throughout implementation.
 
 ## Execution model
 
 - **Task** is a logical program definition.
-- **Task Instance** is a separately launched execution with its own `instanceId`, continuation and variable context.
-- **Worker** is an execution resource consisting of one processor or a processor group determined by the task-splitting/placement plan.
-- **Master Kernel** creates and controls Task Instances and is the sole authority that assigns each READY instance to a compatible Worker.
+- **Task Instance** is one running copy/activation with its own local state.
+- **Worker** is an executor bound to one Task definition, consisting of one processor or a processor group determined by splitting/placement.
+- **Master Kernel** owns Task lifecycle, Worker allocation and assignment.
 
-The existing Task field `threadCount` is the requested Worker count, not the number of instances or program copies. Instances are created by start/spawn. Segments are compiler-generated sequential parts of an instance. A Worker executes one instance context at a time and may switch to another context at Yield. A single instance is never duplicated across Workers.
+A Worker never executes a different Task definition. For a dynamic Task, one Worker may sequentially load multiple Task Instances of that same Task, saving/restoring their contexts at Yield. For a static Task, one Worker is dedicated to exactly one Task Instance; it never multiplexes another task or instance. Therefore three static copies require three dedicated Workers.
 
-At Yield, compiler-generated code persists every variable that may have been modified since the context was loaded, updates the continuation, and transfers control to the Worker dispatcher. The Master chooses the next assignment; the Worker dispatcher consumes only Master-published work. Context restore loads the values required by the selected continuation.
+`threadCount` is the requested Worker count. For dynamic Tasks it defines the executor pool, while Task Instance count is independent. For static Tasks each active copy requires its own Worker, so Worker count bounds the number of concurrently running copies.
 
-Static tasks are unsplittable and processor-affine; dynamic tasks may be split into sequential segments and may require a multi-processor Worker group. Native Mindustry Object references are not serialized as raw pointers and retain processor affinity. Exact multiplexing of multiple Object-bearing instances on one Worker remains OPEN.
+Static execution retains its processor-resident context and does not serialize it at Yield. Static Task Instances can still allocate Task-owned data memory, including fixed-size local arrays that vanilla MLOG cannot represent natively. That data allocation is not a context frame. Dynamic Task Instances persist compiler-derived modified-variable write sets and continuation/control state at Yield; their restore/read sets are analyzed separately.
+
+Static Tasks are unsplittable and processor-affine. Dynamic Tasks may be divided into sequential segments and may require a multi-processor Worker group. Native Mindustry Object references are not serialized as raw pointers and retain processor affinity.
 
 ## Processor topology
 
-A deployment contains one or more RTOS clusters. Each cluster has one Master Kernel/mega and one or more Worker/slave resources. A Worker may contain multiple processors when the split plan requires a group. The Master owns boot, inventory, dispatch, task lifecycle, lease/failover, watchdog and load decisions. Multiple independent masters are supported; cross-cluster coordination is OPEN.
+A deployment contains one or more RTOS clusters. Each cluster has one Master Kernel/mega and one or more Worker resources. The Master owns boot, inventory, dispatch, task lifecycle, lease/failover, watchdog and load decisions. Worker groups are placement resources for split dynamic Tasks; exact topology and handoff are final-roadmap validation items.
 
 ## Ownership
 
-VFS owns project sources/config/system definitions/libraries/firmware/raw assets. IDE-local settings own tabs, panel geometry, theme and transient selection state. Compiler owns IR, split plans, Worker placement, continuation/save/restore plans, source maps and generated outputs. Game/mod owns authoritative command schemas and live validation. Agent API owns transport requests, responses, operations and debug events. Runtime Master Kernel owns live queues, task lifecycle, Worker assignment, inventory and watchdog state. Each Task Instance owns its logical context; only its currently assigned Worker writes it.
+VFS owns project sources/config/system definitions/libraries/firmware/raw assets. IDE-local settings own tabs, panel geometry, theme and transient selection state. Compiler owns IR, split plans, Worker placement, dynamic continuation/save/restore plans, static Task memory allocation descriptors, source maps and generated outputs. Runtime Master Kernel owns live queues, task lifecycle, Worker allocation/assignment, inventory and watchdog state. Each Task Instance owns its logical local state and Task memory; only its dedicated/static or currently assigned/dynamic Worker may mutate it.
 
 ## Инварианты
 
 - IDE application files never enter project VFS.
 - system, kernel, rtos, tasks, libraries, assets, firmware, build and out remain separate.
 - Scheduler source is under system/rtos, not inside kernel.
-- Task Instance count, `threadCount` Worker count and segment count are independent.
-- One Worker executes at most one Task Instance context at a time; one instance is assigned to at most one Worker.
-- Yield persists all compiler-derived modified-variable write-set members before dispatch handoff.
+- Task Instance count, `threadCount` Worker count and segment count are distinct; for static Tasks one active instance is bound to one Worker.
+- A Worker never executes an unrelated Task definition.
+- A dynamic Worker multiplexes only instances of its own Task, one at a time; a static Worker is dedicated to one instance.
+- Dynamic Yield persists compiler-derived modified-variable write-set members before dispatch handoff; static Yield does not serialize its resident execution context.
+- Static fixed-size local arrays are stored in allocated Task-owned data memory, not in a resumable context frame.
 - Master Kernel is the sole assignment authority; Workers do not claim shared work.
 - Static tasks are unsplittable and processor-affine; dynamic tasks may use sequential segments.
 - Native Object-capable tasks are static; native Object pointers are never written to shared numeric memory.
