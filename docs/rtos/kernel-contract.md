@@ -1,6 +1,6 @@
 # RTOS, Master Kernel, Worker and scheduler contracts
 
-**Status:** Master-controlled assignment and Worker/context cardinality are ACCEPTED high-level architecture. Mailbox timing, lease parameters and target performance remain subject to validation.
+**Status:** Master-controlled assignment, static Worker exclusivity and dynamic context multiplexing are ACCEPTED at the architecture level. Static task-memory layout, mailbox timing, lease parameters and target performance remain subject to validation.
 
 ## 1. Source placement
 
@@ -8,140 +8,168 @@
 - `system/kernel/slave` — Worker/slave source and templates.
 - `system/rtos/scheduler` — scheduler policies, queues, task states and dispatch protocol.
 - `system/rtos/watchdog` — global watchdog policy.
-- `system/rtos/shared-memory` — memory maps, context records and inventory.
+- `system/rtos/shared-memory` — memory maps, Task memory records, dynamic contexts and inventory.
 - Firmware is top-level `/firmware`; it is compiled/ready code and is not kernel source.
 
-Scheduler policy is a separate RTOS component. The Master Kernel is its authoritative dispatch owner and performs the actual Worker assignment.
+Scheduler policy is a separate RTOS component. The Master Kernel is its authoritative dispatch owner.
 
 ## 2. Entities and cardinality
 
 - **Task** is the logical program definition.
-- **Task Instance** is one launched execution, identified by `instanceId`, with an independent context.
-- **Worker** is one execution resource comprising one physical processor or a group of processors selected by the task-splitting/placement plan.
-- **Master Kernel** creates/controls Task Instance lifecycle and assigns instances to Workers.
+- **Task Instance** is one running copy/activation, identified by `instanceId`.
+- **Worker** is the execution resource assigned to one Task definition. It comprises one processor or a processor group determined by compiler splitting/placement.
+- **Master Kernel** creates/controls Task Instance lifecycle and allocates/assigns Workers.
 
-The Task field `threadCount` is the requested number of Worker resources allocated to that Task. It is not the number of Task Instances or program copies. Instances are created by start/spawn. Segments are created by compiler splitting.
+The Task field `threadCount` is the requested number of Worker resources. It is not dynamic Task Instance count or segment count.
 
-A Worker runs at most one Task Instance context at a time. It may serve multiple instances sequentially by saving one context at Yield and loading another. One instance may be assigned to at most one Worker at a time. When a Task has one runnable instance and multiple Workers, the Master assigns it to the least-loaded compatible Worker; the remaining Worker does not receive a duplicate of that instance.
+A Worker never executes a different Task definition. Its instance policy depends on execution class:
+
+- **Static:** one Worker is dedicated to exactly one Task Instance. It cannot execute another Task or another static instance. One active static copy consumes one Worker; three static copies require three Workers.
+- **Dynamic:** one Worker is dedicated to one Task definition, but may execute multiple Task Instances of that same Task sequentially by saving and restoring their separate contexts. It executes at most one instance context at a time.
+
+Task Instance count is independent of Worker count for dynamic Tasks. For static Tasks, Worker count is the upper bound on active copies and the allocation policy is one instance per Worker.
 
 ## 3. Master Kernel
 
-The Master Kernel is the sole authority for task start/stop/spawn lifecycle and Worker assignment. Responsibilities:
+The Master Kernel is the sole authority for Task lifecycle and Worker allocation/assignment. Responsibilities:
 
 - initialize the RTOS and discover/reconcile the shared-memory inventory;
-- initialize task-instance records, Worker records, queues and mailboxes;
-- allocate/validate Worker processor groups against processor capabilities and link bindings;
+- initialize Task, Task Instance and Worker records, queues and mailboxes;
+- allocate/validate Worker processor resources/groups against capabilities and link bindings;
+- allocate/release Task-owned data memory and dynamic context pages;
 - create, start, stop and cancel Task Instances;
-- select the least-loaded compatible Worker for each READY instance;
-- publish assignments into the selected Worker's master-owned inbox;
+- bind every static instance to a dedicated Worker and preserve that binding for the instance lifetime;
+- select the least-loaded compatible Worker from a dynamic Task's Worker pool for each READY instance;
+- publish dynamic assignments into the selected Worker's Master-owned inbox;
 - validate Worker ACK/YIELDED/DONE/FAILED outbox records;
 - preserve continuation and segment ordering;
 - monitor Worker load, heartbeat, progress and faults;
-- manage master lease/epoch/quorum state and reconciliation.
+- manage Master lease/epoch/quorum state and reconciliation.
 
-The Master Kernel is the only writer of scheduler queues, dispatch records, Worker inboxes and master ownership state. Workers never claim a shared READY slot and never choose an unassigned Task Instance.
+The Master Kernel is the only writer of scheduler queues, dispatch records, Worker inboxes and Master ownership state. Workers never claim a shared READY slot, steal work or select unassigned instances.
+
+A Worker is Task-affine: a Worker allocated to Task A can never be assigned Task B. For static Task A it is additionally instance-affine.
 
 The Master does not execute user Task bodies. Its own MLOG image must fit its processor instruction limit.
 
 ## 4. Worker
 
-A Worker has a stable `workerId` and one or more physical `processorIds`. A non-split task normally uses a single-processor Worker. A split dynamic task may require a Worker group spanning the processors used by the task's sequential segment topology.
+A Worker has a stable `workerId`, a fixed `taskId` binding and one or more physical `processorIds`.
+
+- An unsplit Task normally uses a one-processor Worker.
+- A split dynamic Task may require a Worker group spanning the processors used by its sequential segment topology.
+- Static Tasks are not split; their Worker is normally one compatible physical processor.
 
 Each Worker:
+- accepts only Master-published assignments addressed to its Worker ID and bound Task ID;
+- executes no code belonging to another Task definition;
+- for dynamic execution, loads the assigned Task Instance's required context portion and executes its continuation/segment;
+- for dynamic execution, saves the compiler-derived modified-variable write set and required control state at Yield;
+- for static execution, retains processor-resident execution state and does not serialize/snapshot it to a dynamic context frame at Yield;
+- publishes applicable ACK/RUNNING/YIELDED/DONE/FAILED data only to its own result/telemetry outbox;
+- returns to its generated dispatcher/safe point.
 
-- accepts only dispatches published by the active Master for its Worker ID and current lease/epoch;
-- loads the assigned Task Instance's required context portion;
-- executes only the assigned continuation/segment;
-- at Yield, persists every compiler-derived modified-variable write-set member and required control state;
-- publishes ACK/RUNNING/YIELDED/DONE/FAILED only to its own result/telemetry outbox;
-- returns to its generated dispatcher entry and waits for the next Master assignment.
-
-A Worker dispatcher is not a second scheduler. It consumes only its own Master-written inbox and must not race with other Workers to claim work.
+A static Worker's dispatcher/safe-point path must resume the same bound Task Instance. It cannot consume an assignment for a different Task/instance. A dynamic Worker dispatcher may accept a different Task Instance only when it has the same bound Task ID and its previous context handoff is committed.
 
 Worker load is represented as measured/estimated throughput, latency, queue depth and capacity ratio; do not label it CPU utilization unless the target exposes a true utilization counter. Native `@counter` is the next instruction position, not an execution count. `@ipt` is the processor instruction allowance per tick.
 
 ## 5. Scheduler and instance state
 
-The scheduler owns state transitions, but the Master Kernel is the only writer:
+The Master Kernel is the only writer of scheduler state:
 
 `CREATED → READY → ASSIGNED → RUNNING → YIELDED/WAITING → READY → COMPLETED`
 
 with STOPPED/FAILED/CANCELLED branches.
 
-- Each Task Instance has its own context and `resumeContinuationId`.
-- A Worker assignment includes taskId, instanceId, workerId, dispatchSequence, masterEpoch/lease identity, segmentId when applicable, continuation reference and required link/capability profile.
-- A Task Instance cannot be RUNNING on two Workers simultaneously.
-- Multiple instances assigned to one Worker are multiplexed sequentially. Yield saves the current instance context before the Worker loads another.
-- Segments belonging to one dynamic instance are sequential. Worker groups may contain the processors needed by the split plan, but splitting does not create concurrent copies of the same instance.
-- Worker count and Task Instance count are independent dimensions.
+- Each Task Instance has its own identity and local state.
+- Dynamic Task Instances have a resumable context and `resumeContinuationId`.
+- Static Task Instances retain processor-resident execution state; they do not have a serialized continuation frame.
+- Every assignment includes taskId, instanceId, workerId, dispatchSequence, masterEpoch/lease identity, segmentId when applicable, continuation reference and required link/capability profile.
+- A static Task Instance is permanently bound to one Worker for its lifetime; no other instance may run on that Worker.
+- A dynamic Task Instance is RUNNING on at most one Worker. Multiple instances of the same Task may be multiplexed sequentially by a Worker assigned to that Task.
+- Worker count and Task Instance count are independent for dynamic Tasks; for static Tasks active instance count cannot exceed allocated Worker count.
 
-Load balancing occurs at the instance/assignment boundary, not by cloning a Task Instance. The Master selects the least-loaded compatible Worker among the Worker resources allocated to the Task.
+Load balancing occurs only among Workers allocated to the same Task. The Master selects the least-loaded compatible Worker in a dynamic Task's Worker pool. It never moves a Worker between Task definitions.
 
-## 6. Context save, restore and Yield
+## 6. Context, Task memory and Yield
 
-The Task Instance owns the logical context. The Worker currently assigned to that instance is its exclusive context writer until it yields or completes; the Master may inspect stable identity/continuation metadata but must not mutate user variables.
+### Static execution
 
-At each scheduler-visible Yield:
+Static Tasks do not save their execution context to shared memory at Yield. The processor retains execution position and scalar local execution state. The Worker remains dedicated to its single static Task Instance.
 
-1. The compiler-generated safe-point code writes all variables that may have been modified since the most recent context load. This is a compile-time write set, including transitive call/effect writes and conditional paths; runtime scanning for dirty variables is not required.
-2. It updates `resumeContinuationId` and the control state required for exact resumption.
-3. It commits the instance context update and publishes a result to the Worker's outbox.
-4. It transfers control to the Worker-local dispatcher entry.
-5. The Master chooses and publishes the next assignment. The Worker restores the requested read set for that continuation.
+Static Task Instances may still own a Task memory allocation for data structures. Fixed-size local arrays are stored in that allocation because vanilla MLOG has no native array type. This allocation is a task-owned data region, not a resumable context frame, and is not a wholesale context snapshot at Yield. Its owner/lifetime/bounds/layout are tracked by the RTOS memory allocator.
 
-Values not modified since the last load remain in the instance context and need not be rewritten. The compiler must not omit a modified variable merely because it is dead immediately after the next continuation. The compiler may separately minimize the restore/read set.
+### Dynamic execution
 
-A native processor `@counter` is never the serialized continuation. The continuation table resolves `resumeContinuationId` to generated labels.
+At each scheduler-visible dynamic Yield:
 
-### Vanilla MLOG dispatcher lowering
+1. Compiler-generated safe-point code writes all variables that may have been modified since the current Task Instance context was loaded. This conservative may-write set includes conditional paths and transitive call/effect writes; runtime dirty-variable scanning is not required.
+2. It updates `resumeContinuationId` and required loop/call/exception/finally/wait control state.
+3. It commits the instance context and publishes a result to the Worker's outbox.
+4. It transfers control to the Worker-local dispatcher.
+5. The Master chooses another READY instance of the same Task for that Worker or later reassigns this instance to a compatible Worker after a complete handoff.
 
-No mod-provided processor-yield primitive is required. Backend lowering uses ordinary MLOG control flow to transfer to an embedded dispatcher entry after save/commit/publication. The dispatcher accepts only a Master-published assignment. A generic loop/jump without the save, commit and mailbox handoff is not a valid Yield. Mlogly never emits native `WaitI`.
+The compiler may separately minimize the restore/read set. Liveness must not remove modified values from persistent context. Native processor `@counter` is not a serialized dynamic continuation.
 
-## 7. Worker mailboxes and shared-memory ownership
+### Vanilla MLOG dispatcher
+
+No mod-provided processor-yield primitive is required. Backend lowering uses ordinary MLOG control flow. For dynamic Tasks, context save/commit/outbox publication precede the dispatcher handoff. For static Tasks, the safe point preserves the same resident instance; it must not load another task context. Mlogly never emits native `WaitI`.
+
+## 7. Task-owned memory and dynamic context
+
+Task-owned data memory and dynamic continuation context are separate allocation classes.
+
+- Static Task Instance data memory includes fixed-size local arrays and other compiler-described persistent data structures.
+- Dynamic Task Instance context stores serializable locals and control state needed for migration/multiplexing.
+- Shared/global/super regions remain separate.
+- Every allocation records owner Task/instance, logical reference, size/layout, storage class/serializer, schema version and lifetime.
+- Free/reuse requires the owner to be stopped and all Worker access quiesced; stale owner/generation writes are rejected.
+
+## 8. Worker mailboxes and shared-memory ownership
 
 MLOG multi-position reads/writes are not atomic and no CAS is assumed.
 
-- **Master-owned inbox/dispatch record:** only the Master writes it. It carries Worker ID, taskId, instanceId, segment/continuation identity, masterEpoch, lease identity, dispatchSequence and state.
-- **Worker-owned outbox:** only the owning Worker writes its result/telemetry. It carries Worker ID, taskId, instanceId, masterEpoch, lease identity, dispatchSequence, resultSequence, state, timestamps and fault information.
-- **Task Instance context:** only the Worker currently assigned to that instance writes it. The Master does not mutate its variable sections.
-- **Scheduler queues and Worker allocation:** only the active Master mutates ownership and queue state.
+- **Master-owned inbox/dispatch record:** only Master writes it; identifies Worker, Task, instance, segment/continuation, masterEpoch, lease and dispatch sequence.
+- **Worker-owned outbox:** only the owning Worker writes its result/telemetry.
+- **Task Instance context:** only the currently assigned dynamic Worker writes dynamic variable/control sections. Static execution context is processor-resident and is not written as a frame.
+- **Static Task data allocation:** its dedicated static Worker is the only runtime writer while the instance is active; Master/allocator owns allocation metadata, not array contents.
+- **Scheduler queues and Worker allocation:** only active Master mutates assignment/ownership.
 
-A Worker accepts only a matching Worker ID, valid lease/epoch and newer dispatch sequence. Stale or duplicate messages are rejected. Mailboxes are not reused until the Master has consumed the preceding result/sequence. Full queues apply backpressure; no in-flight record is overwritten.
+A Worker accepts only a matching Worker ID, bound Task ID, valid lease/epoch and newer dispatch sequence. Mailboxes are not reused until the Master has consumed the preceding result. Full queues apply backpressure; no in-flight record is overwritten.
 
 Never use multi-worker read/write/reread claiming of one FREE slot. Version fields detect stale records but do not create CAS semantics.
 
-## 8. Wait queues
+## 9. Wait queues
 
-Mlogly `@second` uses the simulation clock with tick granularity. It pauses when the game simulation is paused. Timer and condition-wait records use that same clock domain; a WAITING_TIMER instance is not made READY until its simulation-time deadline is reached. A paused game does not cause the deadline to elapse.
+Mlogly `@second` uses the simulation clock with tick granularity and pauses with the game. Timed/condition wait deadlines do not elapse during game pause.
 
-Condition polling defaults to one simulation tick. Per-pass configuration overrides project `compiler.conf`, which overrides the built-in default. Versioned snapshots provide a consistent read view for `wait until`; effectful conditions are re-evaluated on every poll and their result is not cached across polls.
+Condition polling defaults to one simulation tick. Per-pass configuration overrides project `compiler.conf`, which overrides the built-in default. Versioned snapshots provide a consistent read view for `wait until`; effectful conditions are re-evaluated on every poll and not cached.
 
-## 9. Master lease, epoch and Worker quorum
+Dynamic WAITING instances are not made READY until the next simulation-clock poll/deadline. A static wait remains inside its same dedicated Worker and preserves resident execution state; the safe point must not turn it into a multiplexable context.
+
+## 10. Master lease, epoch and Worker quorum
 
 Failover uses a lease plus monotonically increasing master epoch and Worker quorum. A heartbeat timeout alone does not grant ownership.
 
-- The active Master periodically renews a lease recorded with its epoch and expiry in the simulation-tick domain.
-- Workers validate the current lease/epoch before accepting an assignment and before accepting a completion or other Master-owned state transition.
-- A standby observes lease expiry and obtains the required Worker quorum confirmation before publishing a new epoch and taking dispatch ownership.
-- If lease state or quorum is ambiguous, dispatch fails closed: no promotion and no new assignments.
-- A former Master with an old epoch is stale; its assignments/results are rejected by Workers and the current scheduler protocol.
+- The active Master renews a lease recorded with its epoch and expiry in the simulation-tick domain.
+- Workers validate current lease/epoch before accepting assignments and protected result/state/effect transitions.
+- A standby promotes only after lease expiry and required quorum confirmation.
+- Ambiguous lease/quorum state fails closed: no promotion and no new assignments.
+- A former Master with an old epoch is stale; assignments/results are rejected.
 
-**Safety limitation:** a shared-memory lease is logical fencing, not a physical mechanism that can stop an old processor from executing arbitrary MLOG writes. Every dispatch consumer and every protected state/effect boundary must validate the lease/epoch. The design must not claim protection for an unguarded raw write by a stale processor. No external watchdog mod or non-vanilla game modification is a required component.
+**Safety limitation:** shared-memory lease is logical fencing, not physical fencing. It cannot stop a stale processor from arbitrary unguarded MLOG writes. Every protected operation must validate the current token. No external watchdog mod or non-vanilla game modification is required.
 
-Recovery retries only replay-safe/checkpointed work. An ambiguous non-idempotent operation becomes FAILED/OUTCOME_UNKNOWN rather than being automatically repeated.
+## 11. Global Watchdog and telemetry
 
-## 10. Global Watchdog and telemetry
+Global Watchdog tracks Worker heartbeat age, progress, Master lease renewal, scheduler liveness and quorum observations. Thresholds use simulation ticks and pause with simulation.
 
-Global Watchdog tracks Worker heartbeat sequence/age, progress, Master lease renewal, scheduler liveness and quorum observations. It distinguishes slow, stalled, disconnected and failed. Thresholds are configurable and measured against simulation ticks; paused simulation does not advance these timers.
+Each Worker reports workerId, taskId, processorIds, current instance/segment where applicable, dispatchSequence, masterEpoch/lease identity, heartbeat/progress sequence, invocation/yield/completion ticks, completed/failed counts, pending count, queue depth, estimated load/capacity and fault state.
 
-Each Worker reports at least: workerId, processorIds, taskId/instanceId/segmentId, dispatchSequence, masterEpoch/lease identity, heartbeatSequence, progressSequence, lastInvocationTick, lastYieldTick, lastCompletionTick, completed/failed assignment counts, pending count, queue depth, estimated capacity/load metric and fault state.
+## 12. OPEN / roadmap
 
-## 11. OPEN
-
-- Exact worker-group composition and member-processor handoff for each split plan.
-- Static Object-bearing Task Instance multiplexing: storage of per-instance native Object references on a pinned processor.
-- Exact memory visibility and multi-position record validation under processor interleaving.
+- Exact processor-group composition and handoff for split dynamic tasks.
+- Static Task memory ABI, fixed-array descriptor layout and bounds-check lowering.
 - Lease duration, renewal cadence, quorum size and recovery thresholds for each target profile.
-- Behavior when both active Master and first standby are lost.
-- Cross-cluster Worker/Task Instance coordination.
-- Target-specific throughput/load calibration and maximum Worker-group capacity.
+- Exact multi-position memory visibility validation under processor interleaving.
+- Cross-cluster Task/Worker coordination.
+- Target-specific throughput/load calibration.
