@@ -44,24 +44,21 @@ The old coarse `pipeline.md` remains as an introduction and links to the normati
 | A cold-standby master reserves a processor | One processor is not available for user-task throughput while on standby | Recovery path exists after loss of the active master |
 | Native WaitI is not used | The native wait micro-optimization is unavailable to static tasks | Single Mlogly wait semantics and visible CFG lowering |
 
-The first two rows correct an earlier mistaken description: current upstream @second is derived from simulation state.tick, not JVM Time.time. The game update advances state.tick only while the game is not paused. Verify every supported release before promoting these assumptions from PROPOSED.
+The language contract is now explicitly wall-clock: @second is a monotonic double and continues during game pause. This differs from current stock upstream Mindustry, where GlobalVars derives @second from state.tick / 60f and Logic.update does not advance state.tick while paused. A compatible Mlogly target must provide a clock override/adapter and advertise the capability; without it the target is incompatible. The host implementation is not assumed to exist merely because the contract is documented.
+
 
 ## 4. wait clock and polling contract
 
-- `waitUntilPollSeconds` is a positive finite fractional-seconds value. The field `waitUntilPollTicks` is removed from the proposed schema.
-- A baseline suggested default for a 60-tick/s target is approximately `0.0166666667` seconds; this is a profile default, not a universal constant.
-- `@second` is currently assigned from `state.tick / 60f` in upstream `GlobalVars.update()`. The calculation is float-rounded before being stored as the processor numeric value.
-- `@tick` comes from the floating `state.tick` accumulator, which is advanced by `delta * 60f`; it is not guaranteed to be an integer on every update. `@time` is also calculated from `state.tick` in milliseconds in the current upstream implementation; it is not JVM wall time.
-- `Logic.update()` advances `state.tick` inside the `!state.isPaused()` branch. A paused game therefore freezes this simulation clock in the current source.
-- Nominal 60-tick/s behavior suggests about 1/60 second of simulation time per nominal tick, but state.tick is advanced using frame delta and target update cadence can jump by more than one nominal tick. Target frame cadence and float precision affect actual deadline observation. The desired ±1 tick bound is an acceptance target to measure, not a cross-version guarantee.
-- Current language decision: negative duration is a no-op, zero completes immediately, NaN/Infinity produce `WAIT_DURATION_NOT_FINITE`. L1 also verifies that the duration expression is numeric and that the deadline cannot become non-finite; duration is evaluated once on entry.
-
-Primary upstream source references:
-- [GlobalVars.java — @tick/@second/@time updates](https://github.com/Anuken/Mindustry/blob/master/core/src/mindustry/logic/GlobalVars.java)
-- [Logic.java — simulation tick and pause branch](https://github.com/Anuken/Mindustry/blob/master/core/src/mindustry/core/Logic.java)
-- [LogicBlock.java — instruction execution loop and per-tick accumulator](https://github.com/Anuken/Mindustry/blob/master/core/src/mindustry/world/blocks/logic/LogicBlock.java)
-
-These links point to upstream master and must be replaced or accompanied by commit-pinned source snapshots for each supported game build.
+- `waitUntilPollSeconds` is a positive finite fractional-seconds value. The field `waitUntilPollTicks` is removed.
+- `@second` in the Mlogly language contract is a monotonic double wall-clock and continues while game simulation is paused.
+- Current stock Mindustry does not meet that contract: upstream `GlobalVars.update()` derives `@second` from `state.tick / 60f`; `Logic.update()` advances `state.tick` only when not paused. Therefore the Agent/target integration must override the source exposed to Mlogly `@second` with a monotonic wall-clock value and advertise `clock.second.monotonic-wall`.
+- A target profile without the capability is incompatible; the compiler/deployer must not silently fall back to simulation time.
+- `wait(duration)` captures `deadline = @second + duration` once. Comparison is double floating-point `@second < deadline`.
+- L1 requires duration to be numeric, provably finite and nonnegative. Any violation uses `WAIT_DURATION_NOT_FINITE`; zero is immediate completion.
+- L8 warns `WAIT_EXCEEDS_PRACTICAL_HORIZON` when duration exceeds `maxPracticalWait` in `compiler.conf`.
+- Nested wait sites have distinct frame slots; no cross-site slot reuse.
+- Contract accuracy is ±1 processor tick (≈16.7 ms at 60 ticks/s) on compatible target profiles. During pause the clock advances; if processor execution is also suspended, completion is observed at the first processor slice after resume.
+- These decisions remain PROPOSED until target host clock and per-processor timing are verified on the supported Mindustry builds.
 
 ## 5. Live-game specification validation
 
@@ -78,7 +75,7 @@ These checks are part of specification acceptance, not optional post-implementat
 | Static polling cost | Short/long wait, each @ipt profile | Exactly one Processor Yield per polling backedge, one check per execution slice, measured instruction cost |
 | Dynamic timer wait | Different deadlines and scheduler loads | No spin-dispatch before deadline; correct first dispatch at/after deadline |
 | @second precision | Boundary waits, fractional durations, long sessions, pause/resume | Double source; contract ±1 tick; prove the provider continues while paused and measure overshoot |
-| Wait edge cases | Negative, zero, NaN, +Infinity, huge finite, nested waits | Defined diagnostics/no-op/immediate completion and frame correctness |
+| Wait edge cases | Negative, zero, NaN, +Infinity, huge finite, nested waits | negative/NaN/Infinity rejection, zero completion, horizon warning and nested-slot correctness |
 
 ## 6. Resource accounting rule
 

@@ -62,7 +62,7 @@ If fencing cannot be proved, dispatch remains frozen/degraded. Reconciliation of
 
 ## Timer queue and dynamic wait records — PROPOSED
 
-Dynamic wait uses the @second simulation-clock domain, not host wall time. A timer entry must be versioned and include taskId, instanceId, waitKind, deadline/nextPollDeadline, resumeContinuationId, frame schemaVersion, dispatch identity and cancellation generation. Scheduler must not dispatch WAITING_TIMER before the deadline is reached. WAITING_CONDITION rechecks its condition at waitUntilPollSeconds intervals. Target pause/time behavior must be validated against the supported Mindustry build.
+Dynamic wait uses the Mlogly @second monotonic wall-clock domain. A timer entry must be versioned and include taskId, instanceId, waitKind, deadline/nextPollDeadline, resumeContinuationId, frame schemaVersion, dispatch identity and cancellation generation. Scheduler must not dispatch WAITING_TIMER before the deadline is reached, even while game simulation is paused. WAITING_CONDITION rechecks its condition at waitUntilPollSeconds intervals. Target must provide the wall-clock override capability; stock simulation-time @second is incompatible.
 
 Static wait does not enter the RTOS timer queue: its processor remains pinned and executes the generated polling loop. This can consume the processor's available @ipt throughput while the condition is false.
 
@@ -99,3 +99,14 @@ The accepted single-writer master/worker mailbox rule is not replaced by a multi
 Dynamic frames use the named-section schema in [Frame schema](../runtime/frame-schema.md). The shared-memory allocator works in fixed-size logical pages; page size is configured by `compiler.conf.framePageSizeSlots`. Each frame has one owner instance and a generation. The owner alone writes sections; scheduler reads a stable header and validates schemaVersion/capabilityFlags before dispatch/restore. A too-new frame is CTX_SCHEMA_TOO_NEW; section mismatch is CTX_SCHEMA_MISMATCH.
 
 Frame allocation is separate from dispatch-slot ownership. It must not bypass the established single-writer rule: master owns dispatch records/queues, each instance owns its frame, and workers own their telemetry/result mailboxes.
+
+
+## Dynamic frame page allocator — PROPOSED
+
+Dynamic contexts use the named-section frame schema in [frame-schema.md](../compiler/ir/frame-schema.md). The allocator operates over logical pages configured by `sharedMemory.pageCells`; a suggested starting profile is 32 Cell blocks per page. Cell (64 numeric slots) and bank (512 numeric slots) remain physical backing forms. Scheduler and task code use opaque page-level frameRef/frameAddress values, never physical cell/bank indexes. Frames are page-aligned and can span multiple pages.
+
+The owning task instance is the only writer of its frame sections. Scheduler reads header/directory only for compatibility and dispatch decisions. Page reuse requires zero/null initialization; incompatible schema or codec fails explicitly. Page allocator metadata and free-space accounting are scheduler-owned contracts, but allocator mutation remains serialized by the designated RTOS memory owner.
+
+## Effects manifest consumption — PROPOSED
+
+The active block-family manifest and `effects.join.table` version are included in build identity. L1 resolves primitive effects; Yield Inserter consumes safePointAfter and CFG/liveness; failover reconciliation uses replayPolicy. Runtime does not infer replay safety from operation names. Single-writer dispatch/mailbox ownership remains unchanged.

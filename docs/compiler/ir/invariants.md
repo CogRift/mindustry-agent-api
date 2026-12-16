@@ -45,20 +45,20 @@
 
 **Property tests:** every resume key resolves once; frame contains exactly the required live values; CFG terminators and successor sets agree.
 
-## Wait and simulation clock
 
-1. Mlogly wait never emits native `WaitI`.
-2. A `wait(duration)` deadline is evaluated once on entry: `deadline = @second + duration`; the loop compares `@second < deadline`.
-3. `@second` is a double-valued Mlogly wall-clock source with tick-granularity observation; the documented language accuracy is ±1 tick (≈16.7 ms at 60 ticks/s).
-4. L1 rejects any duration not proven finite and nonnegative with `WAIT_DURATION_NOT_FINITE`; zero is valid and completes immediately. Negative, NaN, Infinity and unproven ranges are compile-time diagnostics.
-5. L8 warns with `WAIT_EXCEEDS_PRACTICAL_HORIZON` when a proven duration exceeds `compiler.conf.maxPracticalWait`.
-6. Each syntactic/nested wait owns a unique deadline slot; slots are never aliased or reused by another wait node.
-7. All wait/poll intervals are expressed in fractional seconds; `waitUntilPollTicks` is forbidden.
-8. Mlogly's `@second` contract is wall-clock and advances during game pause. A target without a conforming provider does not implement the contract and must fail target verification. Stock upstream Mindustry's built-in `@second` currently derives from `state.tick / 60f` and freezes with paused simulation; it requires an adapter/mod capability to conform.
-9. Dynamic timer waits are scheduler-suspended until deadline; static polling uses Processor Yield at every backedge and resumes from resident context. Dynamic waits additionally use RTOS Yield and timer queue.
-10. Program-image size and per-tick runtime throughput are separate budgets.
+## Wait and wall-clock contract
 
-**Property tests:** no timed WaitI reaches backend; mutating a duration source after entry leaves deadline unchanged; double clock comparison follows `@second < deadline`; target clock continues during pause; non-finite/negative/unproven duration is rejected; nested waits retain distinct non-aliased slots; no NaN/Infinity deadline reaches runtime; image-size accounting does not include repeated polling execution as generated code length.
+1. Timed Mlogly wait never uses native `WaitI` as its timer; target-approved zero-duration `wait 0` is permitted only as the separate Processor Yield primitive.
+2. A `wait(duration)` deadline is evaluated once on entry: `deadline = @second + duration`, with double arithmetic/comparison and `@second < deadline`.
+3. L1 rejects negative, non-finite or not-provably-finite duration with `WAIT_DURATION_NOT_FINITE`; zero is immediate completion. L8 warns `WAIT_EXCEEDS_PRACTICAL_HORIZON` when duration exceeds `maxPracticalWait`.
+4. Mlogly `@second` is a monotonic double wall-clock in fractional seconds and continues while the game is paused. Stock vanilla Mindustry does not currently satisfy this; compatible targets must provide the wall-clock override capability.
+5. Language accuracy target is ±1 processor tick (≈16.7 ms at 60 ticks/s). Runtime checks occur on the first processor slice at/after the deadline; if execution was suspended during pause, the expired wait completes on the first slice after resume.
+6. All wait/poll intervals are fractional seconds; `waitUntilPollTicks` is forbidden and `waitUntilPollSeconds` is used.
+7. Every syntactic wait site has a distinct stable deadline/frame slot. Nested wait sites never alias or reuse one another's slots.
+8. Every polling-loop backedge has Processor Yield. Static wait resumes with resident executor/@counter and consumes one bounded execution slice per check; dynamic wait additionally enters scheduler WAITING_TIMER/WAITING_CONDITION.
+9. Program-image size and per-tick runtime throughput are separate budgets.
+
+**Property tests:** no timed WaitI reaches backend; only target-approved zero WaitI can be used as Processor Yield; duration mutation after entry does not change deadline; negative/NaN/Infinity are rejected; the clock continues through game pause on compatible target; wait completes within the configured ±1 tick bound under the supported profile; nested waits have distinct slots; static polling yields each slice.
 
 ## Effects, safe points and splitting preconditions
 
@@ -94,3 +94,40 @@
 7. One instance owns writes to its frame; scheduler may inspect the stable header but cannot mutate frame sections.
 
 **Property tests:** manifest cross-references resolve against generated modules and VerifiedBundle; no segment is orphaned from its instance; no instance count is inferred from segment count.
+
+## Frame schema and page memory
+
+1. Frame `header` and `locals` sections are mandatory; `locals` may be empty.
+2. Optional `temps`, `control`, `clock` and `extensions` are present only when required by the continuation.
+3. Every section has a `sectionVersion`; global `schemaVersion` is monotonic. Runtime rejects a future unsupported frame version with `CTX_SCHEMA_TOO_NEW`.
+4. L4 derives `capabilityFlags` from present sections; flags and section directory must agree exactly.
+5. `frameBase` is a logical page reference; pages are aligned and are not exposed as raw cell/bank indexes.
+6. Additive migration may fill deterministic defaults; semantic changes require an incompatible schema and are never guessed.
+7. Compression is opt-in and indicated by `COMPRESSED`; unsupported codecs fail explicitly.
+8. Only the owning task instance writes its frame; scheduler reads header/directory but does not mutate sections.
+9. Recycled slots/pages are zero/null initialized before reassignment.
+
+**Property tests:** mandatory-section presence, section/flag agreement, compatible schema upgrade, future-schema rejection, page alignment/range checks, compression capability rejection, single-writer identity and no stale data after page reuse.
+
+## Declarative effect manifests and join
+
+1. Each block family supplies a versioned manifest carrying `blockManifestVersion` and `effectSchemaVersion`.
+2. Primitive block effects are declared by manifests; compiler passes do not hardcode concrete block IDs or lowering/effect mappings.
+3. Composite operations carry normalized `effectClasses[]`, computed by `join(A,B)=normalize(A ∪ B)` from the versioned effects.join.table.
+4. `nonIdempotentWrite` dominates `idempotentWrite` for replay classification; `blocking` and `throws` remain orthogonal.
+5. `safePointAfter` is one of `always`, `afterCommit`, `never`, `conditional`; the Yield Inserter still proves CFG/liveness/effect/exception safety.
+6. Unknown or incompatible effect schema is never treated as pure/replay-safe.
+
+**Property tests:** join associativity/commutativity/idempotence, stable normalization, replay classification, manifest version rejection and safe-point placement across sequence/branch/loop/recursive-call/try constructs.
+
+## Agent API v1 wire invariants
+
+1. Every request/response/event carries a compatible `apiVersion`.
+2. Every request has a unique `requestId` and namespace-qualified `op`.
+3. Optional operations are used only after `core.getCapabilities`.
+4. Every mutating request has an `idempotencyKey`; duplicate keys do not execute the mutation twice within the advertised TTL.
+5. Event sequence gaps are explicit and recoverable; backpressure is visible.
+6. Timeout of a write is an ambiguous result and must be resolved through operation status before retry.
+7. Unknown operations/API major versions fail before partial execution.
+
+**Property tests:** unsupported major/op rejection, capability filtering, idempotency duplicate suppression, event-sequence gap handling, timeout ambiguity and backpressure retry hints.

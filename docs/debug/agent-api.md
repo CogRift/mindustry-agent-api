@@ -207,3 +207,78 @@ Major API version for breaking changes; minor for additive optional fields/opera
 - Browser Origin is validated. Mutating operations are capability-authorized and audited.
 - LAN access requires explicit pairing and a scoped token; arbitrary network proxy and unrestricted filesystem access are not exposed.
 - Rate limits are provider-side; excess returns `RATE_LIMITED` with retry metadata.
+
+
+## PROPOSED: namespaced Agent API v1 wire contract
+
+This extends the accepted host API role with a concrete versioned envelope. The full namespace operation inventory is normative for this proposed v1 contract; it does not remove any mandatory MVP operation listed above.
+
+### Request, response and event envelopes
+
+Request:
+
+```json
+{
+  "apiVersion": "1.0",
+  "requestId": "uuid",
+  "op": "commands.validateCommand",
+  "payload": {},
+  "meta": {
+    "timeoutMs": 5000,
+    "idempotencyKey": "optional-for-reads-required-for-writes",
+    "clientVersion": "ide-version",
+    "sessionId": "optional-session-id",
+    "target": "optional-processor-or-runtime-target"
+  }
+}
+```
+
+Response:
+
+```json
+{
+  "apiVersion": "1.0",
+  "requestId": "uuid",
+  "status": "ok",
+  "payload": {},
+  "error": null
+}
+```
+
+Allowed status values are `ok`, `error`, `partial`. An error includes `code`, `message`, optional structured `details` and `retryable`. Events use `apiVersion`, `event`, `payload` and monotonically increasing `sequence`.
+
+### Namespace operation catalog
+
+| Namespace | MVP operations | Extension operations |
+|---|---|---|
+| `core` | `ping`, `getCapabilities`, `getVersion`, `getOperationStatus` | `versionChanged` event, operation cancellation |
+| `processors` | `list`, `getState`, `getVars`, `setVar`, `pause`, `resume`, `restart`, `stop` | `step`, `trace`, `getInstructionCount` |
+| `commands` | `listCommands`, `getCommandArgs`, `validateCommand` | `subscribeCommandChanges`, `unsubscribeCommandChanges` |
+| `memory` | `readCell`, `writeCell`, `readBank`, `writeBank` | `bulkRead`, `bulkWrite`, `watchMemory`, `unwatchMemory` |
+| `objects` | `getState`, `setState` for provider-exposed fields | property discovery and revision inspection |
+| `debug` | `createSession`, `getState`, `getTrace` | `subscribeTrace`, `unsubscribeTrace`, `setBreakpoint` |
+| `build` | `buildBlock` | `destroyBlock`, `buildProgram`, `patchProgram` |
+
+The mandatory MVP inventory above remains binding, including object state, bounded history, processor lifecycle, command metadata and validation, build/upload, session creation, capabilities and operation status. Unknown operations return `UNSUPPORTED_OP` with `retryable=false`.
+
+### Capability discovery
+
+The client calls `core.getCapabilities` before optional operations. The result declares `supportedVersions[]`, supported namespace operations, `limits` (`maxTraceEvents`, `maxBulkRead`, `maxTimeoutMs`, `idempotencyTtlMs`), `gameVersion`, `modVersion`, provider identity and schema revision. A `core.versionChanged` event invalidates cached capabilities.
+
+### Idempotency, timeout and backpressure
+
+- `meta.idempotencyKey` is mandatory for mutations. The server stores completed write outcomes for at least the advertised TTL; duplicate keys return the original result without re-execution.
+- Reads are naturally idempotent; the key is optional.
+- Mutation timeout is ambiguous. The client calls `core.getOperationStatus` before retrying; it never blindly repeats a write.
+- Server returns `TIMEOUT` or `partial` with operation identity/progress when it cannot complete within `meta.timeoutMs`.
+- Push subscriptions return `subscriptionId`; disconnecting a panel requires unsubscribe.
+- Event sequence gaps are recovered from retained history or reported as an explicit retention gap.
+- Backpressure returns `BACKPRESSURE`, `retryable=true` and `details.retryAfterMs`; rate limiting returns `RATE_LIMITED` with a retry hint.
+
+### Command validation and versioning
+
+`commands.validateCommand` reads the active command registry and returns normalized operation/arguments, validity, effect class(es), effectSchemaVersion, estimated cost and required capabilities. Invalid arguments include `argIndex`, expected type and allowed values where available.
+
+`apiVersion` uses major.minor: major versions are incompatible; minor versions are additive. A major mismatch returns `UNSUPPORTED_API_VERSION` before partial mutation. HTTP/JSON is the MVP request/response transport at POST `/api/v1/agent`; WebSocket carries the same versioned event envelope.
+
+The local Agent token is scoped, excluded from VFS/logs, and authorized by namespace/capability. The CLI host binds to loopback by default and validates browser Origin. LAN use requires explicit pairing and transport protection.

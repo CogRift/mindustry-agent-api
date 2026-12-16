@@ -175,3 +175,14 @@ The Yield Inserter needs a machine-readable descriptor for every available block
 | Library function/intrinsic | Expand or call according to export descriptor | Transitive effect union of implementation | Inherit callee safe points and serializer constraints |
 
 Unknown effect classification is conservative: it cannot be treated as pure, replay-safe or freely movable across a safe point. Each concrete registered block descriptor must include its lowering ID, input/output types, effectClass, costModel, requiredCapabilities, serializer requirements and safe-point constraints. See [command registry](../mindustry/command-registry.md) and [IR invariants](../compiler/ir/invariants.md).
+
+
+## Versioned block-family effect manifests — PROPOSED
+
+Every registered block family publishes a manifest from the IDE/block registry. Compiler passes resolve descriptors from that manifest; they do not hardcode concrete block IDs or their lowering/effects.
+
+Each manifest carries `blockFamily`, `blockManifestVersion`, `effectSchemaVersion` and a list of block descriptors. A descriptor declares `blockId`, lowering descriptor/ID, input/output types, `effectClass`, `safePointAfter`, serializability/serializer requirements, `requiredCapabilities[]`, costModel and optional replayPolicy.
+
+Allowed `safePointAfter` values: `always`, `afterCommit`, `never`, `conditional`. Default mapping: pure/readOnly/idempotentWrite → always unless inside an indivisible group; nonIdempotentWrite → afterCommit; blocking → afterCommit; throws → never inside try by default and always after the handler/region boundary.
+
+Composite AST/IR operations use normalized `effectClasses[]` from the versioned [effects.join.table](../compiler/effects.join.table.md). A new effect class requires an `effectSchemaVersion` increment; an incompatible manifest is rejected. Adding a block is a registry-manifest change, not a compiler source-code change.

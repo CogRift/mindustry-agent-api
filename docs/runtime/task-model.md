@@ -95,7 +95,7 @@ Yield отдаёт управление RTOS scheduler и фиксирует т�
 
 ## Timer queue, dispatch ownership and reconciliation — PROPOSED
 
-Dynamic waits use the simulation-clock deadline produced by @second. The scheduler records a versioned timer entry containing at least:
+Dynamic waits use the monotonic wall-clock deadline produced by the Mlogly @second target contract. The scheduler records a versioned timer entry containing at least:
 
 - taskId, instanceId and current segmentId;
 - waitKind (timer or condition polling);
@@ -104,7 +104,7 @@ Dynamic waits use the simulation-clock deadline produced by @second. The schedul
 - dispatch identity/masterEpoch or equivalent generation;
 - entry state and cancellation/version metadata.
 
-The scheduler does not dispatch a WAITING_TIMER instance before @second reaches its deadline. WAITING_CONDITION uses the configured waitUntilPollSeconds and re-evaluates the condition after each scheduled poll. Pausing the game freezes the underlying simulation clock in the currently inspected upstream Mindustry source; target builds must be verified.
+The scheduler does not dispatch a WAITING_TIMER instance before @second reaches its deadline. WAITING_CONDITION uses the configured waitUntilPollSeconds and re-evaluates the condition after each scheduled poll. The deadline continues to elapse during game pause. Stock Mindustry @second is simulation-time and pauses; the Mlogly target must supply a wall-clock override capability before this contract can be used.
 
 Dispatch assignment ownership remains single-writer: active master writes dispatch slots and scheduler ownership; workers publish to their own inbox/result/telemetry mailboxes. Version fields reject stale messages but do not provide CAS or atomic multi-writer claiming.
 
@@ -114,3 +114,10 @@ On reconciliation after worker/master loss, an old RUNNING assignment is replaye
 ## Sectioned dynamic frame — PROPOSED
 
 Dynamic contexts use the sectioned, independently versioned frame defined in [Frame schema](frame-schema.md). The scheduler validates header schemaVersion, capabilityFlags and required sectionVersion values before restore. Page references are logical frameRef values, not processor-local link indices. Frame writes are owned by the instance; the scheduler is a read-only header consumer.
+
+
+## Dynamic frame schema — PROPOSED
+
+Dynamic context is serialized as a named-section frame, not a flat field array. Header and locals are mandatory; temps/control/clock/extensions are conditional and individually versioned. The header includes capabilityFlags and a logical page-level frameBase. Page size is configured by sharedMemory.pageCells; physical Cell/bank mapping is hidden behind frameRef. L4 derives section presence from the continuation. Nested wait sites each have a separate dedicated slot.
+
+The frame is single-writer by owning instance; scheduler reads header metadata but does not mutate frame sections. Schema/section migration and optional compression rules are specified in [frame-schema.md](../compiler/ir/frame-schema.md).

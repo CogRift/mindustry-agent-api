@@ -43,3 +43,14 @@ Measure @second behavior and float quantization, pause/resume behavior, fraction
 ## Acceptance gate
 
 Pin the supported Mindustry source/build, verify every wait boundary in live game, and approve measured accuracy/resource bounds before changing status to ACCEPTED.
+
+
+## Closed duration and nested-wait rules
+
+- The deadline is computed once on entry using double arithmetic.
+- Language accuracy is ±1 processor tick (≈16.7 ms at 60 ticks/s).
+- Negative, non-finite or not-provably-finite duration is rejected by L1 with `WAIT_DURATION_NOT_FINITE`; zero is immediate completion.
+- L8 emits `WAIT_EXCEEDS_PRACTICAL_HORIZON` when the configured `maxPracticalWait` is exceeded.
+- Nested wait sites each receive a dedicated stable frame slot; no cross-site aliasing/reuse is allowed.
+
+These semantics are closed as a PROPOSED language decision. Runtime compatibility with the wall-clock @second contract remains a target implementation/validation requirement.
