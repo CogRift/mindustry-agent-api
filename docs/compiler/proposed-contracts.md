@@ -470,13 +470,18 @@ Version используется для обнаружения устаревш�
 
 ### 8.3. Failover и replay
 
-Используется lease + monotonically increasing masterEpoch + Worker quorum. Lease expiry измеряется через simulation `@tick` и не истекает во время паузы игры. Standby получает право promotion только после expiry и подтверждения требуемого quorum; при неоднозначности lease/quorum dispatch замораживается.
-
-Promotion uses lease + monotonically increasing masterEpoch + Worker quorum. Lease expiry измеряется через simulation `@tick`, поэтому lease не истекает во время паузы игры. Standby получает право promotion только после expiry и подтверждения требуемого quorum; при неоднозначности lease/quorum dispatch замораживается.
+Используется lease + monotonically increasing masterEpoch + Worker quorum. Lease expiry измеряется через simulation `@tick`; при паузе игры lease clock также приостанавливается. Standby получает право promotion только после expiry и подтверждения требуемого quorum; при неоднозначности lease/quorum dispatch замораживается.
 
 Это логическое fencing: все Worker inbox consumers и защищённые state/effect boundaries обязаны проверять актуальные lease/epoch. Shared-memory token не может физически остановить старый processor от произвольной незашищённой MLOG-записи. Ванильный target не требует внешнего watchdog mod или обязательного мода; протокол не обещает защиту для операций, обходящих проверку token.
 
-При recovery RUNNING assignments умершего owner могут быть возвращены в READY только при наличии checkpoint либо replay-safe effects. Предлагаемое replay-safe множество: pure, readOnly, idempotentWrite. nonIdempotentWrite не переигрывается автоматически. Неоднозначный результат non-idempotent операции переводится в FAILED/OUTCOME_UNKNOWN, если checkpoint не доказывает безопасное продолжение.
+Recovery обязана учитывать execution class:
+
+- **Static Worker lost:** его единственный static Task Instance переводится в FAILED. Processor-resident execution position/scalar state не сериализовались, поэтому Master не может восстановить эту же instance на другом Worker. Explicit restart создаёт новый Task Instance с новым ID и новым dedicated Worker; это fresh start, не continuation resume.
+- **Dynamic Worker lost:** dynamic Task Instance может быть восстановлен на другом compatible Worker только после того, как прежний Worker прекратил записи и generation контекста была committed/validated. Новый Worker обязан иметь тот же bound Task ID.
+- Worker никогда не переназначается на другую Task definition при failover.
+
+Replay разрешён только для replay-safe/checkpointed work. Предлагаемое replay-safe множество: `pure`, `readOnly`, `idempotentWrite`. `nonIdempotentWrite` не переигрывается автоматически. Неоднозначный результат non-idempotent операции переводится в FAILED/OUTCOME_UNKNOWN, если checkpoint не доказывает безопасное продолжение.
+
 
 ### 8.4. Wire-level Agent API
 
@@ -545,7 +550,7 @@ The normative v1 request/response/event envelopes, operation namespaces, capabil
 6. Определить измеряемую стоимость draw и иных специальных команд на живой игре.
 7. Уточнить оставшиеся op IDs, permission/capability binding и provider-specific error details Agent API registry.
 8. Определить JSON Schema для build/execution-threads.json и его связь с ModuleSet/VerifiedBundle.
-9. Определить и проверить processor-local per-instance namespace для native Object values при multiplexing Object-bearing static Task Instances на одном Worker; до этого такой allocation остаётся запрещённым/OPEN.
+9. Зафиксировать ABI static Task-owned data memory: array descriptor, bounds-check lowering, initialization/zeroing and lifetime/free protocol.
 10. Проверить, насколько стабилен @counter-delta как telemetry signal; он не является прямым счётчиком реально исполненных инструкций.
 
 До закрытия OPEN-вопросов эти пункты остаются PROPOSED и не должны трактоваться как уже реализованные гарантии.

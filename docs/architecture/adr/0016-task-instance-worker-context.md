@@ -79,6 +79,14 @@ A plain cyclic jump without the appropriate execution-class safe-point behavior 
 
 A static Task is unsplit and normally uses one physical processor per Worker. A split dynamic Task may require a Worker group spanning its sequential segment topology. Segments of one Task Instance remain sequential and are not concurrent copies.
 
+### Failure and restart semantics
+
+- A static Worker failure transitions its bound static Task Instance to FAILED. Because the static execution context is processor-resident and is not serialized, it cannot be restored or migrated to another Worker.
+- An explicit restart creates a fresh Task Instance with a new identity and a newly allocated dedicated Worker. It is not a continuation resume.
+- A dynamic Task Instance may be restored on another compatible Worker only after the previous Worker has stopped writing and its dynamic context generation is committed/validated. The replacement Worker remains bound to the same Task definition.
+- Worker recovery never changes the Worker's Task binding.
+
+
 ## Reason
 
 Task and Worker ownership must remain explicit. Dynamic context switching enables one Task-bound Worker to multiplex independent instances of the same Task. Static execution instead relies on resident processor state and therefore requires exclusive Worker-to-instance binding. Separating static Task data memory from dynamic continuation frames supports fixed arrays without falsely introducing static context snapshots.
