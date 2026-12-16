@@ -8,7 +8,7 @@
 | [0004](0004-variables-and-inference.md) | super/global/local scopes and type inference | ACCEPTED; cross-cluster consistency OPEN |
 | [0005](0005-memory-inventory.md) | Unified cell/bank inventory and startup markers | ACCEPTED; marker location OPEN |
 | [0006](0006-command-registry.md) | Game-sourced command registry and validation | ACCEPTED |
-| [0007](0007-agent-api.md) | CLI host API over HTTP and WebSocket | ACCEPTED; host security/binding details OPEN |
+| [0007](0007-agent-api.md) | CLI host API over HTTP and WebSocket | ACCEPTED transport; detailed wire contract PROPOSED in docs/debug/agent-api.md |
 | [0008](0008-md3.md) | MD3 Expressive adapter | ACCEPTED; concrete component library OPEN |
 | [0009](0009-mod-last.md) | Mindustry editor-modification mod is the last phase | ACCEPTED |
 | [0010](0010-compiler-pipeline-contracts.md) | Data-driven pass graph and L0–L8 stage contracts | PROPOSED |

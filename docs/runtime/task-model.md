@@ -109,3 +109,8 @@ The scheduler does not dispatch a WAITING_TIMER instance before @second reaches 
 Dispatch assignment ownership remains single-writer: active master writes dispatch slots and scheduler ownership; workers publish to their own inbox/result/telemetry mailboxes. Version fields reject stale messages but do not provide CAS or atomic multi-writer claiming.
 
 On reconciliation after worker/master loss, an old RUNNING assignment is replayed only when its effect set is replay-safe or a checkpoint proves the last committed point. Otherwise the outcome is FAILED/OUTCOME_UNKNOWN; non-idempotent effects must not be duplicated automatically. See [proposed runtime contracts](../compiler/proposed-contracts.md#8-runtime-integration) and [readiness checks](../compiler/architecture-readiness.md#5-live-game-specification-validation).
+
+
+## Sectioned dynamic frame — PROPOSED
+
+Dynamic contexts use the sectioned, independently versioned frame defined in [Frame schema](frame-schema.md). The scheduler validates header schemaVersion, capabilityFlags and required sectionVersion values before restore. Page references are logical frameRef values, not processor-local link indices. Frame writes are owned by the instance; the scheduler is a read-only header consumer.

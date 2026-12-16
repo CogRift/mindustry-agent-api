@@ -37,8 +37,8 @@ The old coarse `pipeline.md` remains as an introduction and links to the normati
 
 | Decision | Cost / what is lost | Benefit / what is gained |
 |---|---|---|
-| All Mlogly wait lowers to @second polling; native WaitI is never emitted | Static tasks can busy-loop and consume their per-tick execution allowance; dynamic tasks need timer-queue state | One explicit serializable wait model for every task class |
-| wait clock follows @second simulation time, not host wall-clock | Waiting pauses when the game simulation tick is paused; it does not measure real elapsed time | Wait remains aligned with simulation/game time and is independent of host system clock |
+| All Mlogly timed wait lowers to @second polling; native timed WaitI is not used | Static tasks require a Processor Yield on every poll backedge; dynamic tasks store the deadline in the timer queue | One explicit serializable wait model for every task class |
+| Mlogly @second is a double wall-clock source with tick-granularity observation and advances during game pause | A conforming provider/adapter is required; stock upstream Mindustry @second does not itself satisfy the pause behavior | Deadline semantics stay stable and do not depend on pause state |
 | waitSeconds is captured once on entry | An in-flight wait cannot have its duration changed by mutating the source variable | Deterministic deadline and serializable continuation |
 | Yield inside try is disabled by default | A task cannot cooperatively yield inside that protected region unless opt-in alternate semantics are specified | Default control-flow and exception-region behavior remains explicit |
 | A cold-standby master reserves a processor | One processor is not available for user-task throughput while on standby | Recovery path exists after loss of the active master |
@@ -75,9 +75,9 @@ These checks are part of specification acceptance, not optional post-implementat
 | T_master_lost | Active/standby master | False-positive/false-negative rates under tick stalls, pause, lag and disconnect |
 | Static resident capacity | Every processor profile | Maximum placeable instance count after full image, RTOS/dispatch and resident-state overhead |
 | Dispatch race safety | Several workers, full inboxes and delayed/stale messages | Confirm single-writer dispatch and mailbox ownership; do not reintroduce a multi-worker CAS-less claim |
-| Static polling cost | Short/long wait, each @ipt profile | Actual instruction-throughput consumed per simulation update and interference with other tasks |
+| Static polling cost | Short/long wait, each @ipt profile | Exactly one Processor Yield per polling backedge, one check per execution slice, measured instruction cost |
 | Dynamic timer wait | Different deadlines and scheduler loads | No spin-dispatch before deadline; correct first dispatch at/after deadline |
-| @second precision | Boundary waits, fractional durations, long sessions, pause/resume | Measured overshoot distribution; target ±1 tick only where empirically supported |
+| @second precision | Boundary waits, fractional durations, long sessions, pause/resume | Double source; contract ±1 tick; prove the provider continues while paused and measure overshoot |
 | Wait edge cases | Negative, zero, NaN, +Infinity, huge finite, nested waits | Defined diagnostics/no-op/immediate completion and frame correctness |
 
 ## 6. Resource accounting rule
@@ -88,7 +88,7 @@ Three quantities must remain separate:
 2. **Per-tick execution throughput:** instructions executable in one simulation update, based on processor `@ipt` and processor behavior.
 3. **RTOS overhead:** dispatch, save/restore, mailbox and scheduler work, which consumes generated program size and/or runtime throughput according to the actual emitted code.
 
-A static polling wait is a short MLOG image but may continuously consume the processor's per-tick execution allowance because its loop does not call executor yield. A dynamic timer wait should save its state, enter WAITING_TIMER and not be dispatched until its deadline is reached. The Splitter must not model polling's repeated runtime execution as extra generated image length; it must account for it as throughput/utilization cost.
+A static polling wait is a short MLOG image. Yield Inserter must place Processor Yield on the polling backedge so each execution slice performs one check and returns to the processor scheduler; it does not save a frame or invoke RTOS dispatch. A dynamic timer wait additionally saves its state, enters WAITING_TIMER and is not dispatched until its deadline is reached. The Splitter must not model polling's repeated runtime execution as extra generated image length; it must account for it as throughput/utilization cost.
 
 ## 7. Anti-patterns
 
@@ -96,11 +96,12 @@ A static polling wait is a short MLOG image but may continuously consume the pro
 - Do not begin Scheduler before the single-writer dispatch/mailbox and timer-queue contracts are defined.
 - Do not introduce temporary IR structures without a typed boundary and migration/version policy.
 - Do not hardcode commands, costs or effects in compiler passes; use the versioned command registry.
-- Do not mix native WaitI and Mlogly RTOS wait semantics.
+- Do not use timed native WaitI as the implementation of Mlogly `wait(duration)`; a target-approved zero-duration Processor Yield primitive is a separate operation.
 - Do not convert an Object-bearing static task into dynamic merely because no resident slot is available.
 - Do not treat version checking as CAS or claim atomicity in MLOG shared memory.
 - Do not call @counter-delta an exact executed-instruction counter or CPU utilization.
-- Do not assume @second is host wall time or binary64-precision seconds without checking the target source.
+- Do not assume the stock Mindustry built-in @second implements Mlogly wall-clock semantics: upstream currently derives it from state.tick and pauses it with simulation. A target provider must explicitly conform.
+- Do not let a cyclic jump stand in for Processor Yield; the yield operation must be present in the generated IR/backend.
 
 ## 8. Required scope of the next architecture PR
 
@@ -117,4 +118,4 @@ Only after this contract PR is merged should implementation PRs for Task Splitte
 
 ## 9. Acceptance status
 
-All entries in this document remain PROPOSED. Live-game validation results and a separate explicit owner decision are required before any contract is changed to ACCEPTED.
+The language-level wait contract is resolved but remains PROPOSED until the overall architecture is accepted. Frame schema, effect manifests and Agent API wire format are now specified as PROPOSED contracts. Target clock-provider conformance and real-game validation remain required; no entry is ACCEPTED by this PR.

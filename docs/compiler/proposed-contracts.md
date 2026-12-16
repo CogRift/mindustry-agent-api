@@ -258,17 +258,48 @@ Scheduler помещает instance в `WAITING_TIMER(deadline)` и не дис�
 
 ## 4. Контекст динамической задачи
 
+
 ### 4.1. Frame layout
 
-Frame динамической задачи состоит из секций:
+Dynamic frame — a versioned, serializable, section-composed structure. Sections are independently addressable by name and independently versioned.
 
-| Секция | Содержимое | Правило |
-|---|---|---|
-| header | taskId, instanceId, segmentId, resumeContinuationId, schemaVersion | Фиксированные версионируемые поля |
-| locals | live local variables | Определяются liveness-анализом L4 |
-| temps | временные значения, пересекающие Yield | Только live-across-yield |
-| control | loopState[], callStack[], exceptionState, awaitingOp | Только при наличии соответствующих конструкций |
-| clock | wait.deadline, poll.next | Только если есть активное ожидание |
+| Section | Required | Contents | Presence/version rule |
+|---|---|---|---|
+| header | yes | taskId, instanceId, segmentId, resumeContinuationId, schemaVersion, capabilityFlags, frameBase | Fixed header; its own section version |
+| locals | yes | live local variables at safe point | Present even when empty; own sectionVersion |
+| temps | no | temporaries live across Yield | Present only when required; own sectionVersion |
+| control | no | loopState[], callStack[], exceptionState, awaitingOp | Present only when required; own sectionVersion |
+| clock | no | wait.deadline slots, poll.next, timerQueueRef | Present only when required; own sectionVersion |
+| extensions | no | namespace-keyed extension payloads | Present only when required; per-namespace version |
+
+Presence is computed by L4 from the continuation's constructs and liveness. L4 records section-presence capability bits in `header.capabilityFlags`; runtime/scheduler reads only the sections required by the continuation. A missing required section is `CTX_SCHEMA_MISMATCH`, not an empty default.
+
+### 4.1.1. Schema evolution
+
+- `header.schemaVersion` is a monotonically increasing integer identifying the frame schema revision.
+- A runtime supporting version N accepts compatible frames with `schemaVersion <= N). A frame with a higher version is rejected with `CTX_SCHEMA_TOO_NEW`.
+- Additive evolution may add optional sections/fields. New runtimes must continue to read older compatible frames; optional unknown extension sections may be ignored only when not required by the frame's capabilityFlags/continuation.
+- Removing a field, changing its meaning, changing numeric encoding or making an optional section mandatory requires a new incompatible schema revision and an explicit migration path.
+- Each section carries its own `sectionVersion`; a mismatch reports `CTX_SCHEMA_MISMATCH` with the section name and expected/actual versions.
+- Automatic migration is restricted to additive changes (supply zero/default for absent optional fields/sections). A semantic migration is never guessed; runtime rejects with a section-specific mismatch.
+- Runtime never reads a frame with a schema version newer than it supports, even if the producer claims the new fields are optional.
+
+### 4.1.2. Page-based shared-memory layout
+
+Frame storage is allocated in fixed-size logical pages over the unified shared-memory address space, not as one flat contiguous Cell record.
+
+- `compiler.conf.framePageSizeSlots` defines the number of numeric shared-memory slots per page; proposed default is 32 slots.
+- One physical Memory Cell provides 64 numeric positions; one Memory Bank provides 512. The page allocator abstracts both, and may place pages across either physical kind.
+- A frame consumes one or more pages and is aligned to a page boundary. `header.frameBase` is an opaque reference to the first logical page, not a physical link index or raw processor-local address.
+- `frameRef` remains stable at the logical allocator layer while page-to-physical bindings are resolved through the per-processor memory inventory.
+- Exhaustion returns `FRAME_MEMORY_EXHAUSTED`; the allocator never silently overlaps regions or compacts a live frame without an explicit relocation protocol.
+
+### 4.1.3. Liveness, compression and zeroing
+
+- Backward liveness analysis puts into locals/temps only values defined before a safe point and used after it.
+- Native Building/Unit/Object references are never serialized. A live native Object promotes the task to static under the existing task model.
+- Optional compression runs through `mly.frame.compress`, configured at `passes/mly.frame.compress.conf.json`. It is disabled by default. A compressed frame sets `COMPRESSED` in capabilityFlags; a runtime without that capability returns `CTX_COMPRESSION_UNSUPPORTED`.
+- Unused/released slots are zeroed before page reuse. Numeric shared memory does not contain native null pointers; null-like values must use a schema-defined validity tag plus zeroed payload.
 
 ### 4.2. Continuation и @counter
 
@@ -283,7 +314,7 @@ Frame динамической задачи состоит из секций:
 ### 4.3. Liveness, schema и call stack
 
 - Liveness определяет размер frame. Значение, не живое после safe point, в frame не включается.
-- schemaVersion обязателен и относится к точной раскладке frame. Scheduler проверяет совместимость до dispatch/restore; несовпадение выдаёт CTX_SCHEMA_MISMATCH, а не тихо интерпретирует данные по другой схеме.
+- schemaVersion обязателен; каждый секционный layout имеет sectionVersion. Scheduler проверяет schemaVersion, capabilityFlags и версии требуемых секций до dispatch/restore. Слишком новая схема даёт CTX_SCHEMA_TOO_NEW, несовпадение секции — CTX_SCHEMA_MISMATCH.
 - Для функций callStack[] хранит записи вида { returnContinuationId, frameBase }.
 - Рекурсия ограничивается maxCallDepth из compiler.conf. Статически определяемое превышение диагностируется как CALL_DEPTH_EXCEEDED на L8; для динамически неизвестной глубины используется runtime guard. Неограниченная рекурсия запрещена по умолчанию.
 - exceptionState имеет вид { activeTryId, handlerContinuationId, status }. Try/catch lowering использует явные переходы по status; finally оформляется отдельным handler с обязательным re-raise, если исключение явно не подавлено.
@@ -514,18 +545,15 @@ MVP minimum включает getCommands, validateCommand, readCell, writeCell, 
 ## 10. OPEN: вопросы до перевода в ACCEPTED
 
 1. Уточнить endpoint port representation в edges[]: одна связь должна однозначно называть output-port producer и input-port consumer.
-2. Зафиксировать точную float/number семантику @second и @tick для каждой поддерживаемой версии, включая длительную сессию, паузу и низкий FPS.
-3. Подтвердить границу точности wait: nominal one-tick behavior, фактическое превышение при float quantization и lag.
-4. Уточнить правила доказательства конечности durationExpr и overflow при вычислении deadline.
-5. Определить конкретную сериализацию continuation table и правила совместимости при обновлении MLOG.
-6. Уточнить exception/finally поведение при cancellation и разрешённом yield внутри try.
-7. Зафиксировать timer queue и WAITING_CONDITION protocol с учётом фактических возможностей MLOG.
-8. Согласовать Slot version transitions с действующим single-writer master/worker mailbox contract; не использовать version как замену CAS.
-9. Определить измеряемую стоимость draw и иных специальных команд на живой игре.
-10. Уточнить точные op IDs, capability checks и error schemas расширенного Agent API.
-11. Определить JSON Schema для build/execution-threads.json и его связь с ModuleSet/VerifiedBundle.
-12. Для каждого target processor profile измерить runtime throughput static polling wait; не считать @ipt и generated program-size limit одним бюджетом.
-13. Проверить, насколько стабилен @counter-delta как telemetry signal; он не является прямым счётчиком реально исполненных инструкций.
+2. Определить конкретную сериализацию continuation table и правила совместимости при обновлении MLOG.
+3. Уточнить exception/finally поведение при cancellation и разрешённом yield внутри try.
+4. Зафиксировать timer queue и WAITING_CONDITION protocol с учётом фактических возможностей MLOG.
+5. Согласовать Slot version transitions с действующим single-writer master/worker mailbox contract; не использовать version как замену CAS.
+6. Определить измеряемую стоимость draw и иных специальных команд на живой игре.
+7. Уточнить оставшиеся op IDs, permission/capability binding и provider-specific error details Agent API registry.
+8. Определить JSON Schema для build/execution-threads.json и его связь с ModuleSet/VerifiedBundle.
+9. Для каждого target processor profile измерить runtime throughput и стоимость Processor Yield; не смешивать @ipt и generated program-size limit.
+10. Проверить, насколько стабилен @counter-delta как telemetry signal; он не является прямым счётчиком реально исполненных инструкций.
 
 До закрытия OPEN-вопросов эти пункты остаются PROPOSED и не должны трактоваться как уже реализованные гарантии.
 
@@ -534,3 +562,10 @@ MVP minimum включает getCommands, validateCommand, readCell, writeCell, 
 Контракты каждого уровня и обязательные переходы вынесены в [L0–L8 contracts](ir/L0-L8.contracts.md). Сквозные инварианты и требования к property-тестам — в [IR invariants](ir/invariants.md). Критерии готовности, trade-offs, проверки на реальной игре, анти-паттерны и scope следующего архитектурного PR — в [architecture readiness](architecture-readiness.md).
 
 Все эти документы остаются PROPOSED. Написанный контракт не означает, что соответствующая стадия уже реализована.
+
+
+## 12. Frame schema, effect manifests and Agent API wire contract
+
+The scalable frame schema is documented in [Frame schema](../runtime/frame-schema.md). The closed effect taxonomy and composition artifact are documented in [effects.join.table](effects.join.table.json). Block-family manifests are defined in [base blocks and libraries](../blocks/base-blocks-and-libraries.md). The transport-neutral Agent API envelope, namespaces, retries, capabilities and events are defined in [Agent API](../debug/agent-api.md).
+
+All additions remain PROPOSED. The wait clock language contract is resolved at the semantic level; target conformance still requires a provider that satisfies the wall-clock-while-paused requirement.

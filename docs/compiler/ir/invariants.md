@@ -27,8 +27,8 @@
 1. L1 resolves all symbols or reports diagnostics; it never silently defaults unresolved values.
 2. Every operation has a known effectClass or a conservative explicit unknown-effect diagnostic.
 3. Effects are preserved through L4; a pass may refine an effect only with a proof/rule recorded in its contract.
-4. Unknown effects are neither safe for speculative replay nor safe to move across a yield boundary by default.
-5. Every Object-capable assignment path promotes the entire task to static; a dynamic continuation never serializes native Object references.
+6. Unknown effects are neither safe for speculative replay nor safe to move across a yield boundary by default.
+7. Every Object-capable assignment path promotes the entire task to static; a dynamic continuation never serializes native Object references.
 
 **Property tests:** adding an Object-producing path promotes static; unknown effect cannot be assigned pure; effect preservation holds across async lowering.
 
@@ -48,20 +48,22 @@
 ## Wait and simulation clock
 
 1. Mlogly wait never emits native `WaitI`.
-2. A `wait(duration)` deadline is evaluated once on entry: `deadline = @second + duration`.
-3. Duration must be numeric and finite; negative values are specified as immediate no-op, zero is immediate completion, and NaN/Infinity diagnose `WAIT_DURATION_NOT_FINITE`.
-4. All wait/poll intervals are expressed in fractional seconds; a field named `waitUntilPollTicks` is forbidden in the compiler config contract.
-5. Wait uses the Mindustry simulation clock exposed by `@second`, not host wall-clock. If the underlying simulation tick is paused, the deadline does not advance.
-6. Time precision is target-dependent: nominal cadence, float quantization and game-update scheduling are validated for each supported build.
-7. Dynamic timer waits are scheduler-suspended until deadline; static polling can consume the processor's available per-tick execution allowance.
-8. Program-image size and per-tick runtime throughput are separate budgets.
+2. A `wait(duration)` deadline is evaluated once on entry: `deadline = @second + duration`; the loop compares `@second < deadline`.
+3. `@second` is a double-valued Mlogly wall-clock source with tick-granularity observation; the documented language accuracy is ±1 tick (≈16.7 ms at 60 ticks/s).
+4. L1 rejects any duration not proven finite and nonnegative with `WAIT_DURATION_NOT_FINITE`; zero is valid and completes immediately. Negative, NaN, Infinity and unproven ranges are compile-time diagnostics.
+5. L8 warns with `WAIT_EXCEEDS_PRACTICAL_HORIZON` when a proven duration exceeds `compiler.conf.maxPracticalWait`.
+6. Each syntactic/nested wait owns a unique deadline slot; slots are never aliased or reused by another wait node.
+7. All wait/poll intervals are expressed in fractional seconds; `waitUntilPollTicks` is forbidden.
+8. Mlogly's `@second` contract is wall-clock and advances during game pause. A target without a conforming provider does not implement the contract and must fail target verification. Stock upstream Mindustry's built-in `@second` currently derives from `state.tick / 60f` and freezes with paused simulation; it requires an adapter/mod capability to conform.
+9. Dynamic timer waits are scheduler-suspended until deadline; static polling uses Processor Yield at every backedge and resumes from resident context. Dynamic waits additionally use RTOS Yield and timer queue.
+10. Program-image size and per-tick runtime throughput are separate budgets.
 
-**Property tests:** no WaitI reaches backend; mutating a duration source after entry leaves deadline unchanged; pause freezes the deadline if it freezes state.tick; no NaN/Infinity deadline reaches runtime; image-size accounting does not include expected repeated loop executions as generated code length.
+**Property tests:** no timed WaitI reaches backend; mutating a duration source after entry leaves deadline unchanged; double clock comparison follows `@second < deadline`; target clock continues during pause; non-finite/negative/unproven duration is rejected; nested waits retain distinct non-aliased slots; no NaN/Infinity deadline reaches runtime; image-size accounting does not include repeated polling execution as generated code length.
 
 ## Effects, safe points and splitting preconditions
 
-1. Safe points are selected only at CFG boundaries proven safe for liveness, effect ordering, serializer availability and exception-region policy.
-2. Every potentially unbounded loop has a safe point on each relevant backedge or fails with `UNBOUNDED_LOOP_WITHOUT_SAFEPOINT`.
+1. Safe points are selected from block-manifest `safePointAfter` policies only at CFG boundaries proven safe for liveness, effect ordering, serializer availability and exception-region policy. `always`, `afterCommit`, `never` and `conditional` have the exact semantics declared in the manifest contract.
+2. Every potentially unbounded loop has a safe point/Processor Yield on each relevant backedge or fails with `UNBOUNDED_LOOP_WITHOUT_SAFEPOINT`. A plain jump instruction does not itself yield.
 3. Every wait has an explicit timer/condition continuation transition.
 4. Spawn/join/cancel transitions publish and consume state through the versioned runtime contract.
 5. Splitter is not specified as implementation-ready until cost units distinguish code size, per-tick throughput, RTOS dispatch and save/restore.
@@ -88,5 +90,7 @@
 3. Each dynamic instance references its frame schema and continuation table; each static instance references its resident processor slot.
 4. Scheduler and worker modules refer to matching manifest IDs and dispatch identities.
 5. All runtime records have explicit schema versions and stale-message identity fields.
+6. Frame pages are aligned and allocated from the logical page allocator; frameRef never embeds a physical link index.
+7. One instance owns writes to its frame; scheduler may inspect the stable header but cannot mutate frame sections.
 
 **Property tests:** manifest cross-references resolve against generated modules and VerifiedBundle; no segment is orphaned from its instance; no instance count is inferred from segment count.

@@ -92,3 +92,10 @@ These fields are contract data, not a claim that shared-memory atomic writes exi
 7. Record reconciliation decisions in telemetry and diagnostics.
 
 The accepted single-writer master/worker mailbox rule is not replaced by a multi-worker read/check/write claim. See [proposed claim/reconciliation semantics](../compiler/proposed-contracts.md#8-runtime-integration) and [readiness checks](../compiler/architecture-readiness.md#5-live-game-specification-validation).
+
+
+## Dynamic frame storage — PROPOSED
+
+Dynamic frames use the named-section schema in [Frame schema](../runtime/frame-schema.md). The shared-memory allocator works in fixed-size logical pages; page size is configured by `compiler.conf.framePageSizeSlots`. Each frame has one owner instance and a generation. The owner alone writes sections; scheduler reads a stable header and validates schemaVersion/capabilityFlags before dispatch/restore. A too-new frame is CTX_SCHEMA_TOO_NEW; section mismatch is CTX_SCHEMA_MISMATCH.
+
+Frame allocation is separate from dispatch-slot ownership. It must not bypass the established single-writer rule: master owns dispatch records/queues, each instance owns its frame, and workers own their telemetry/result mailboxes.

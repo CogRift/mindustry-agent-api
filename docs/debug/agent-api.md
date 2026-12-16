@@ -28,13 +28,141 @@ All are MVP requirements, not optional future enhancements.
 
 Processor state and heartbeat; task and task-instance state; segment handoff/Yield; memory/variable watch updates; trace events; watchdog and recovery events; long-running operation progress. Events carry sequence numbers. Reconnect reports the last accepted sequence and the server either replays retained events or declares an explicit gap.
 
-## Envelope
 
-Request: apiVersion, requestId, sessionId, operation, target identity, typed payload and optional idempotencyKey.
+## Wire envelope — PROPOSED
 
-Response: requestId, accepted/completed state, typed result or structured error, operation timestamp, provider/game/mod identity and schema revision.
+Agent API is transport-agnostic. HTTP is used for request/response; WebSocket carries push events and subscriptions. All transports use the same versioned logical message contract.
 
-Mutation timeout is ambiguous, not failure. Client queries operation status using the same operation identity instead of blindly resending a write.
+Request:
+
+```json
+{
+  "apiVersion": "1.0",
+  "requestId": "uuid",
+  "op": "memory.readCell",
+  "payload": {
+    "processorId": "processor-id",
+    "logicalMemoryId": "memory-id",
+    "index": 12
+  },
+  "meta": {
+    "timeoutMs": 5000,
+    "idempotencyKey": "optional-write-key",
+    "clientVersion": "ide-version"
+  }
+}
+```
+
+Response:
+
+```json
+{
+  "apiVersion": "1.0",
+  "requestId": "uuid",
+  "status": "ok",
+  "payload": {},
+  "error": null
+}
+```
+
+Error response:
+
+```json
+{
+  "apiVersion": "1.0",
+  "requestId": "uuid",
+  "status": "error",
+  "payload": null,
+  "error": {
+    "code": "UNSUPPORTED_OP",
+    "message": "Operation is not supported",
+    "details": {},
+    "retryable": false
+  }
+}
+```
+
+Allowed response status values: `ok`, `error`, `partial`. Every response echoes requestId and apiVersion, and carries provider/game/mod identity and schema revision either in payload or standard metadata.
+
+Push event:
+
+```json
+{
+  "apiVersion": "1.0",
+  "event": "debug.trace",
+  "payload": {},
+  "sequence": 123
+}
+```
+
+Every operation has a unique requestId. Unknown op returns `UNSUPPORTED_OP` with `retryable:false`. Unsupported major apiVersion returns `UNSUPPORTED_API_VERSION` before partial execution.
+
+## Namespaces and MVP operations — PROPOSED
+
+| Namespace | MVP operations | Extension operations |
+|---|---|---|
+| core | ping, getCapabilities, getVersion | provider health and versionChanged subscription |
+| commands | listCommands, getCommandArgs, validateCommand | subscribeCommandChanges |
+| memory | readCell, writeCell, readBank, writeBank | bulkRead, bulkWrite, watchMemory |
+| processor | listProcessors, getState, getVars, setVar, pause, resume, restart, stop | step, trace, getInstructionCount |
+| debug | getState, getTrace, createSession, getOperationStatus | subscribeTrace, setBreakpoint |
+| build | buildBlock | destroyBlock, buildProgram, patchProgram |
+
+This namespace list complements, and does not reduce, the mandatory MVP operation inventory at the top of this document. The broader runtime operation catalogue remains in the compiler/runtime contracts.
+
+## Capability discovery
+
+Client calls `core.getCapabilities` before using optional operations. The response includes:
+
+- supported apiVersions;
+- namespaces and operation IDs with request/response schema references;
+- provider/game/mod identity and schema version;
+- processor kinds/capabilities;
+- limits such as maxTraceEvents, maxBulkRead and maxTimeoutMs;
+- operation deprecation metadata.
+
+Client invalidates its cached capabilities when provider/game/mod identity or schema revision changes, including on `core.versionChanged`.
+
+## Idempotency, timeouts and retry policy
+
+- `meta.idempotencyKey` is mandatory for every write/mutation operation (including writeCell, writeBank, setVar, buildBlock and destroyBlock).
+- Provider stores idempotency results for the advertised `idempotencyTtlMs` and returns the cached result for a duplicate key within the TTL.
+- Read operations are naturally idempotent; a key is optional.
+- Server enforces `meta.timeoutMs` as the upper bound. It may return `TIMEOUT` or `partial` with progress/partial result.
+- A mutation timeout is an ambiguous outcome, not proof of failure. Client queries operation status using the same requestId/idempotencyKey before deciding whether to submit another operation; blind write retries are forbidden.
+- `retryable` is advisory for transport/provider errors. Validation and unsupported-operation errors are non-retryable.
+
+## Backpressure, ordering and subscriptions
+
+- Push events carry a monotonically increasing sequence in their stream scope.
+- A sequence gap is explicit. Client requests the missing range via the relevant history operation (e.g. `debug.getTrace(fromSequence)`) or receives an explicit unrecoverable-gap marker.
+- Subscribe operations return a `subscriptionId`; client must call the namespace's unsubscribe operation when the relevant consumer closes.
+- Provider may return `BACKPRESSURE` with `retryable:true` and `details.retryAfterMs`; client must respect retryAfterMs and avoid unbounded buffering.
+
+## Command validation
+
+`commands.validateCommand` is authoritative on provider/mod side. Example response:
+
+```json
+{
+  "valid": true,
+  "normalized": {"op": "ucontrol", "args": ["move", "0", "0", "1", "0", "0"]},
+  "effects": ["nonIdempotentWrite"],
+  "cost": 1,
+  "effectSchemaVersion": 1,
+  "commandRegistryVersion": "game-mod-schema"
+}
+```
+
+IDE does not hardcode command instruction schemas, effect classes or cost. These values come from the active provider's command registry and must be version-consistent with compilation.
+
+## Versioning
+
+- `apiVersion` is major.minor. Major versions are incompatible; minor versions add optional fields or operations.
+- Every request, response and event carries apiVersion.
+- Client and provider negotiate through `core.getCapabilities`; incompatible majors fail before any state mutation.
+- Operations may be marked deprecated in capabilities and remain supported for at least one major-version cycle.
+- gameVersion, modVersion and provider schema revision are always reported; capability cache is invalidated on change.
 
 ## Memory and variables
 
@@ -65,3 +193,17 @@ CLI host binds to loopback by default; session token is scoped and not stored in
 ## Versioning
 
 Major API version for breaking changes; minor for additive optional fields/operations. Every message carries provider/game/mod identity. Unsupported operation returns required version/capability.
+
+
+## Transport adapters and endpoint
+
+- HTTP/JSON MVP endpoint: `POST /api/v1/agent` with the request envelope in the body.
+- WebSocket uses the same logical envelope for requests and push events; it is intended for subscriptions, trace streams and state changes.
+- Core API semantics do not depend on transport. Adapters expose request/response and event subscription primitives.
+
+## Security and token flow
+
+- CLI host binds to loopback by default. The provider creates a scoped session token at startup and delivers it to IDE via an approved local channel (local file or negotiated local port); it is not stored in project VFS.
+- Browser Origin is validated. Mutating operations are capability-authorized and audited.
+- LAN access requires explicit pairing and a scoped token; arbitrary network proxy and unrestricted filesystem access are not exposed.
+- Rate limits are provider-side; excess returns `RATE_LIMITED` with retry metadata.

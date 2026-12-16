@@ -76,6 +76,76 @@ Library-defined types declare storage class: native Number; native Object; or se
 
 ## Lowering, effects and safe-point contract — PROPOSED
 
+Every registered block family supplies a declarative manifest. Compiler passes consume descriptors; they do not hardcode concrete block IDs or per-block effect/safe-point behavior. The manifest is part of the IDE block registry and is versioned by `blockManifestVersion` and `effectSchemaVersion`.
+
+Example family manifest:
+
+```yaml
+blockFamily: "mlog.memory"
+blockManifestVersion: 1
+effectSchemaVersion: 1
+blocks:
+  - blockId: "mlog.memory.read"
+    lowering: "read cell @addr -> @result"
+    effectClass: "readOnly"
+    safePointAfter: "always"
+    serializable: true
+  - blockId: "mlog.memory.write"
+    lowering: "write @value @addr"
+    effectClass: "nonIdempotentWrite"
+    safePointAfter: "afterCommit"
+    serializable: true
+```
+
+A block descriptor additionally declares input/output types, requiredCapabilities, loweringId, costModel, serializer requirements and any indivisible lowering-group identity. A block can use a scalar `effectClass`; a composite block may declare `effectClasses[]`. Compiler normalizes both into an EffectSet using [effects.join.table](../compiler/effects.join.table.json).
+
+### safePointAfter policy
+
+- `always`: a Processor Yield safe point is required immediately after the block, provided the boundary is not inside an indivisible lowering group.
+- `afterCommit`: insert the safe point only after the externally visible effect has completed and its commit/acknowledgement point is reached.
+- `never`: the block has no legal safe point immediately after it; it must remain inside its declared indivisible region.
+- `conditional`: Yield Inserter decides from CFG, liveness, budget, exception and effect constraints.
+
+Default policy by effect:
+- `pure`, `readOnly`, `idempotentWrite` → `always`, unless inside an indivisible lowering group.
+- `nonIdempotentWrite` → `afterCommit`.
+- `blocking` → `afterCommit` (after the suspension has completed or after the operation's scheduler handoff transition).
+- `throws` → `never` inside an active try-region; outside try, only after the exceptional handler/failure transition is committed.
+
+### Block-family lowering / effects / safe-point map
+
+| Block family / operation | Lowering pattern | Effect class baseline | safePointAfter |
+|---|---|---|---|
+| Literals, arithmetic, comparison, boolean and bitwise expressions | Native expression operations / temporary value graph | pure | always (unless grouped) |
+| Local variable read/write | Local symbol load/store | pure for read; write effect follows storage/alias contract | always after completed write |
+| Global/super variable access | Shared-memory read/write protocol | readOnly for read; idempotentWrite or nonIdempotentWrite per descriptor | always for read; afterCommit for write |
+| Cell/bank read | Bounds-checked memory read lowering | readOnly | always |
+| Cell/bank write | Bounds-checked memory write lowering | idempotentWrite only when overwrite semantics prove it; otherwise nonIdempotentWrite | always if idempotent; afterCommit if non-idempotent |
+| If/switch/loop/break/continue | Explicit CFG branches and backedges | pure unless body contains effects | conditional; unbounded loop backedges require Processor Yield |
+| Function call/return | Call frame and continuation lowering | Inherits transitive callee EffectSet | Conditional on live state/serializer; use callee safe points |
+| wait(duration) | Deadline capture + @second comparison loop | blocking | afterCommit after each Processor Yield / scheduler handoff transition |
+| wait until(condition) | ConditionWait + timed re-evaluation policy | blocking plus condition-read effect | afterCommit after each scheduled poll/handoff |
+| yield | Processor Yield for all tasks; dynamic additionally saves continuation + RTOS handoff | blocking | always |
+| spawn | Allocate/publish instance record and enqueue READY | nonIdempotentWrite | afterCommit only after the child record is fully initialized/published |
+| join | WAITING_JOIN state and child completion checks | blocking; throws if child failure is propagated | afterCommit after suspension/completion transition |
+| cancel/stop | Version-validated lifecycle transition and cleanup | idempotentWrite where repeated request is safe; throws if cleanup fails | afterCommit after cleanup/finally completes |
+| try/catch/finally/raise | Explicit exception state and continuation branches | throws; body effects are preserved | never inside active try; outside only after handler/failure transition |
+| Sensor/radar/lookup/fetch/query | Native command descriptor lowering | Usually readOnly; must come from registry | always after completed read |
+| Building control/config/property write | Native control command lowering | idempotentWrite or nonIdempotentWrite according to descriptor | afterCommit for writes |
+| Unit control/locate/bind | Native unit command lowering | Registry-defined; control writes are not assumed pure | Descriptor-defined; respect Object affinity |
+| Spawn bullet/unit/wave, explosion, world mutation | Native world-operation lowering | nonIdempotentWrite unless registry proves otherwise | afterCommit |
+| Draw / marker / flush | Buffer and native draw command lowering | Registry-defined; flush may be externally observable | Preserve buffer order; afterCommit after flush |
+| Print / format / message flush / locale output | Text-buffer and output lowering | Registry-defined; output side effects are not assumed replay-safe | afterCommit after flush |
+| Sound/music | Native audio command lowering | Registry-defined; default conservative nonIdempotentWrite | afterCommit after completed command |
+| Sync/client data | Native sync/client command lowering | Registry-defined | afterCommit at protocol commit boundary |
+| Library function/intrinsic | Expand or call according to export descriptor | Transitive join of implementation effects | Inherit safe points and serializer constraints |
+
+Unknown effect classification is conservative: it cannot be treated as pure, replay-safe or freely movable across a safe point. Each concrete registered block descriptor includes loweringId/lowering, input/output types, effectClass(es), safePointAfter, serializable, costModel, requiredCapabilities and serializer constraints. The registry grows by adding descriptors; the compiler's implementation does not need a new hardcoded branch for every block ID.
+
+See [effects.join.table](../compiler/effects.join.table.json), [IR invariants](../compiler/ir/invariants.md) and [command registry](../mindustry/command-registry.md).
+
+
+
 The Yield Inserter needs a machine-readable descriptor for every available block. The following table defines the minimum mapping by operation family; concrete native commands inherit their exact effect/cost/capability descriptors from the active command registry. An example family must not be treated as an exhaustive list of op IDs.
 
 | Block family / operation | Lowering pattern | Effect class baseline | Safe-point behavior |

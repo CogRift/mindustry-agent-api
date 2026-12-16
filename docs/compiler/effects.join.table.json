@@ -1,0 +1,107 @@
+{
+  "effectSchemaVersion": 1,
+  "classes": [
+    "pure",
+    "readOnly",
+    "idempotentWrite",
+    "nonIdempotentWrite",
+    "blocking",
+    "throws"
+  ],
+  "stateEffectOrder": [
+    "pure",
+    "readOnly",
+    "idempotentWrite",
+    "nonIdempotentWrite"
+  ],
+  "orthogonalModifiers": [
+    "blocking",
+    "throws"
+  ],
+  "composition": {
+    "stateEffect": "maximum rank in stateEffectOrder",
+    "modifiers": "set union",
+    "normalization": [
+      "nonIdempotentWrite removes idempotentWrite, readOnly and pure",
+      "idempotentWrite removes readOnly and pure",
+      "readOnly removes pure",
+      "blocking is retained independently of the state effect",
+      "throws is retained independently of the state effect and blocking",
+      "pure is the identity state effect and is omitted when a stronger state effect is present"
+    ],
+    "examples": [
+      {
+        "left": [
+          "pure"
+        ],
+        "right": [
+          "blocking"
+        ],
+        "result": [
+          "blocking"
+        ]
+      },
+      {
+        "left": [
+          "readOnly"
+        ],
+        "right": [
+          "blocking"
+        ],
+        "result": [
+          "readOnly",
+          "blocking"
+        ]
+      },
+      {
+        "left": [
+          "idempotentWrite"
+        ],
+        "right": [
+          "nonIdempotentWrite"
+        ],
+        "result": [
+          "nonIdempotentWrite"
+        ]
+      },
+      {
+        "left": [
+          "nonIdempotentWrite"
+        ],
+        "right": [
+          "throws"
+        ],
+        "result": [
+          "nonIdempotentWrite",
+          "throws"
+        ]
+      }
+    ]
+  },
+  "replaySafety": {
+    "pure": true,
+    "readOnly": true,
+    "idempotentWrite": true,
+    "nonIdempotentWrite": false,
+    "blocking": "inherits the underlying state-effect class; scheduler suspension itself is replay-safe only when its operation identity is idempotent",
+    "throws": "does not grant replay safety; eligibility inherits the underlying state effect and committed handler/checkpoint state"
+  },
+  "defaultSafePointAfter": {
+    "pure": "always",
+    "readOnly": "always",
+    "idempotentWrite": "always",
+    "nonIdempotentWrite": "afterCommit",
+    "blocking": "afterCommit",
+    "throws": "never inside an active try-region; after handler/failure transition outside try"
+  },
+  "safePointAfterValues": [
+    "always",
+    "afterCommit",
+    "never",
+    "conditional"
+  ],
+  "compatibility": {
+    "rule": "A new class or changed class semantics requires an effectSchemaVersion increment",
+    "unknownClass": "reject manifest; do not treat as pure"
+  }
+}
