@@ -4,7 +4,7 @@
 
 ## Область действия и терминология
 
-Документ фиксирует взаимосвязанные контракты compiler pipeline, промежуточных представлений, lowering асинхронных конструкций, контекста динамической задачи, автоматической вставки Yield, сегментации и runtime-интеграции.
+Документ фиксирует взаимосвязанные контракты compiler pipeline, промежуточных представлений, lowering асинхронных конструкций, persistent context Task Instance, автоматической вставки Yield, сегментации, Worker allocation и runtime-интеграции.
 
 Три понятия не взаимозаменяемы:
 
@@ -432,7 +432,7 @@ Version используется для обнаружения устаревш�
 
 ### 8.3. Failover и replay
 
-Используется cold-standby master. Epoch переносится монотонно и детерминированно из подтверждённого состояния, но сам по себе epoch не fencing-механизм.
+Используется lease + monotonically increasing masterEpoch + Worker quorum. Lease expiry измеряется через simulation `@tick` и не истекает во время паузы игры. Standby получает право promotion только после expiry и подтверждения требуемого quorum; при неоднозначности lease/quorum dispatch замораживается.
 
 Promotion uses lease + monotonically increasing masterEpoch + Worker quorum. Lease expiry измеряется через simulation `@tick`, поэтому lease не истекает во время паузы игры. Standby получает право promotion только после expiry и подтверждения требуемого quorum; при неоднозначности lease/quorum dispatch замораживается.
 
@@ -489,7 +489,7 @@ The normative v1 request/response/event envelopes, operation namespaces, capabil
 2. Async lowering: wait→@second polling с float/clock semantics и duration validation, затем yield/spawn/join/try/cancel.
 3. Context model: frame layout, liveness, schema version и resumeContinuationId.
 4. Yield Inserter: CFG safe-point analysis, обязательные точки и budget control.
-5. Task Splitter: greedy partition с feedback и static slot allocation.
+5. Task Splitter: greedy partition с feedback и Worker/Worker-group allocation.
 6. MLOG backend + Verify: codegen, relocation, labels/layout и статическая проверка лимитов.
 7. Runtime integration: assignment protocol, telemetry, failover и timer queue.
 8. Agent API: wire contract, command registry, validation, debug/runtime operation catalog.
@@ -501,13 +501,13 @@ The normative v1 request/response/event envelopes, operation namespaces, capabil
 
 1. Уточнить endpoint port representation в edges[]: одна связь должна однозначно называть output-port producer и input-port consumer.
 2. Определить конкретную сериализацию continuation table и правила совместимости при обновлении MLOG.
-3. Уточнить exception/finally поведение при cancellation и разрешённом yield внутри try.
-4. Зафиксировать timer queue и WAITING_CONDITION protocol с учётом фактических возможностей MLOG.
-5. Согласовать Slot version transitions с действующим single-writer master/worker mailbox contract; не использовать version как замену CAS.
+3. Проверить exception/finally поведение при cancellation/unwind и loop-safe Yield в живом runtime.
+4. Зафиксировать физический layout/versioning timer queue и WAITING_CONDITION records для simulation-clock polling.
+5. Согласовать точный формат Slot/assignment transitions с действующим single-writer Master/Worker mailbox contract; не использовать version как замену CAS.
 6. Определить измеряемую стоимость draw и иных специальных команд на живой игре.
 7. Уточнить оставшиеся op IDs, permission/capability binding и provider-specific error details Agent API registry.
 8. Определить JSON Schema для build/execution-threads.json и его связь с ModuleSet/VerifiedBundle.
-9. Каждый target processor profile должен объявить capability `processor.yield`; измерить её стоимость и runtime throughput, не смешивая @ipt и generated program-size limit.
+9. Определить и проверить processor-local per-instance namespace для native Object values при multiplexing Object-bearing static Task Instances на одном Worker; до этого такой allocation остаётся запрещённым/OPEN.
 10. Проверить, насколько стабилен @counter-delta как telemetry signal; он не является прямым счётчиком реально исполненных инструкций.
 
 До закрытия OPEN-вопросов эти пункты остаются PROPOSED и не должны трактоваться как уже реализованные гарантии.

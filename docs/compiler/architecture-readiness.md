@@ -29,7 +29,8 @@ Documentation volume is not the readiness criterion. A detailed narrative or ord
 | `docs/rtos/kernel-contract.md` | Master-controlled Worker assignment, mailbox/context ownership, lease and telemetry |
 | `docs/architecture/adr/0010-compiler-pipeline-contracts.md` | Pipeline/pass/IR architecture trade-offs |
 | `docs/architecture/adr/0011-wait-clock-and-lowering.md` | wait clock, polling and no-WaitI trade-offs |
-| `docs/architecture/adr/0012-async-and-failover-tradeoffs.md` | yield-in-try and standby-master trade-offs |
+| `docs/architecture/adr/0012-async-and-failover-tradeoffs.md` | loop-safe Yield in try/finally and lease/epoch/quorum failover policy |
+| `docs/architecture/adr/0016-task-instance-worker-context.md` | accepted Task / Task Instance / Worker cardinality, Master assignment and context switching |
 
 The old coarse `pipeline.md` remains as an introduction and links to the normative contracts. It is not the source of truth for stage semantics.
 
@@ -99,19 +100,20 @@ Both static and dynamic polling waits execute a bounded check, persist the compi
 - Do not assume `@second` advances during pause; its accepted Mlogly contract is simulation-time and pauses with vanilla game simulation.
 - Do not treat a cyclic jump alone as Yield. The generated sequence must save modified context, publish the Worker result and transfer to the inbox-checking dispatcher.
 
-## 8. Required scope of the next architecture PR
+## 8. Remaining implementation-readiness gates
 
-The next architecture PR must contain the following contract work before implementation PRs for Task Splitter or Scheduler:
+The architecture decisions are recorded in ADR-0016 and the corresponding accepted policy entries in ADR-0011/0012. Before implementation is called ready, the following contracts still need property tests and target validation:
 
 1. Formal IR L1–L4: types, invariants, source mapping, deterministic names and transition rules.
-2. Async lowering: wait polling with verified @second float/clock semantics; yield, spawn, join, try/catch/finally and cancel canonical forms.
-3. Context model: frame layout, liveness, schema version, resumeContinuationId, call stack and exception state.
-4. Yield Inserter: safe-point analysis, mandatory points, budget control and fairness.
-5. Effects classes: pure, readOnly, idempotentWrite, nonIdempotentWrite, blocking and throws, with mappings from command registry.
-6. Pipeline graph contract: pipeline.graph.json, pass registry, typed ports, graph validation and deterministic order.
+2. Async lowering: simulation-clock wait polling, dispatcher Yield, spawn/join, loop-safe Yield inside try/catch/finally and cancel/unwind behavior.
+3. Task Instance context: persistent frame layout, compile-time may-write set, separate restore/read set, schema version, continuation table and exception/control state.
+4. Yield Inserter: safe-point analysis, mandatory points, budget control, Worker mailbox handoff and fairness for both execution classes.
+5. Worker allocation: threadCount-to-Worker mapping, partial/all-or-nothing behavior, no-auto scale-up, processor-group topology and static Object affinity.
+6. Master/Worker runtime: single-writer assignments, mailbox sequencing, lease/epoch/quorum validation and fail-closed recovery.
+7. Pipeline graph, pass registry, effect manifests, Task Splitter feedback/convergence, Agent API and build execution manifest schemas.
 
-Only after this contract PR is merged should implementation PRs for Task Splitter and Scheduler be opened. That order is a dependency constraint, not a claim that the PR itself implements either component.
+Implementation readiness is not implied by accepted architecture wording alone. Each gate requires executable property/contract tests and pinned-game validation where it depends on target behavior.
 
 ## 9. Acceptance status
 
-The language-level wait contract is resolved but remains PROPOSED until the overall architecture is accepted. Frame schema, effect manifests and Agent API wire format are now specified as PROPOSED contracts. Target clock-provider conformance and real-game validation remain required; no entry is ACCEPTED by this PR.
+Task / Task Instance / Worker semantics, Master assignment, simulation-clock wait semantics and vanilla dispatcher Yield are ACCEPTED at the architecture-policy level. Compiler/RTOS generation, frame schema, effect manifests and Agent API wire format remain PROPOSED until their implementation-readiness and target-validation gates pass. This repository remains documentation-only; no implementation is implied.
