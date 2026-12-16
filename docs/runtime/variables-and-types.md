@@ -6,16 +6,16 @@
 |---|---|---|---|
 | super | вся система, все processors и CodeSpaces | deployment/system | shared memory super region |
 | global | все tasks/instances одного CodeSpace | CodeSpace | shared memory region CodeSpace |
-| local | один task instance/thread | task instance | static resident slot или dynamic context |
+| local | один Task Instance | Task Instance | persistent Task Instance context в shared memory для сериализуемых значений; processor-local storage/affinity для native Object |
 
 ### super
 Переменные уровня системы. Все processors и CodeSpaces обращаются к ним через shared-memory protocol. ID привязаны к project/system, а не к физическому адресу. При нескольких master clusters нужен cross-cluster consistency protocol — OPEN.
 
 ### global
-Общая область одного CodeSpace. Все tasks и instances внутри этого CodeSpace видят одно значение. Это не копия на каждый thread. Параллельные writers требуют определённой политики: single-writer, versioned record, lock или библиотечный atomic protocol. Нельзя предполагать атомарность составной записи.
+Общая область одного CodeSpace. Все tasks и instances внутри этого CodeSpace видят одно значение. Это общая область CodeSpace, не отдельная копия на каждый Task Instance или Worker. Параллельные writers требуют определённой политики: single-writer, versioned record, lock или библиотечный atomic protocol. Нельзя предполагать атомарность составной записи.
 
 ### local
-Локальные значения task instance. При threadCount=N каждый instance получает независимый local context. Dynamic local values включаются в context save/restore; static values остаются в processor-resident slot.
+Локальные значения принадлежат Task Instance, а не Worker. Число Task Instances определяется запусками/start/spawn и не выводится из threadCount: threadCount задаёт количество Worker ресурсов для Task. Каждый Task Instance имеет независимый persistent context. На каждом scheduler-visible Yield compiler-derived may-write set сохраняет все сериализуемые переменные, которые могли быть изменены с момента загрузки контекста, для static и dynamic одинаково. Restore/read set вычисляется отдельно; liveness может ограничивать загрузку значений при Resume, но не удаляет сохранённые значения из контекста. Worker может по очереди загружать контексты разных Task Instances; Master Kernel назначает их Workers.
 
 ## Вывод типов без явных деклараций
 
@@ -50,17 +50,17 @@ MLOG использует две базовые категории runtime value
 
 ## Library-defined types
 
-Library type descriptor обязан объявлять stable type ID/version/namespace, display name и owning library, storage class (native Number, native Object или serializable numeric record), inference/construction rules, compatible block inputs/outputs, conversion/comparison/copy semantics, serializer/deserializer для dynamic contexts и shared memory, native object affinity flag и layout/version numeric record.
+Library type descriptor обязан объявлять stable type ID/version/namespace, display name и owning library, storage class (native Number, native Object или serializable numeric record), inference/construction rules, compatible block inputs/outputs, conversion/comparison/copy semantics, serializer/deserializer для persistent Task Instance context и shared memory, native object affinity flag и layout/version numeric record.
 
-Library type не может притворяться сериализуемым, если он содержит native Building/Unit reference. Numeric struct/locator может быть dynamic-compatible при наличии проверенного serializer.
+Library type не может притворяться сериализуемым, если он содержит native Building/Unit reference. Numeric struct/locator может сохраняться в Task Instance context при наличии проверенного serializer и может использоваться dynamic Task при соблюдении остальных migration/splitting constraints.
 
 ## Object values and task class
 
-Нативные Object references не могут копироваться в cell/bank как pointer. Любой Object-capable путь в локальной переменной task автоматически делает task static. Native Object в super/global запрещён: compile error с предложением использовать serializable locator DTO, не сам объект.
+Нативные Object references не могут копироваться в cell/bank как pointer. Любой Object-capable путь в локальной переменной Task автоматически делает Task static и processor-affine. Native Object в super/global запрещён: compile error с предложением использовать serializable locator DTO, не сам объект. При этом обычные сериализуемые local variables static Task Instance всё равно сохраняются на Yield; Object affinity не отменяет общий контекстный протокол. Точное processor-local per-instance хранение native Object при multiplexing нескольких Object-bearing instances на одном Worker остаётся OPEN.
 
 ## Locator workaround
 
-Library может передать координаты x/y, expected content type и необязательный стабильный game-side discriminator как числовую запись. Получатель ищет подходящий объект среди собственных links и только после совпадения получает локальный Object. Locator сам по себе не static. Task, которая сохраняет настоящий найденный Object, становится static. Ноль/несколько совпадений дают typed failure, не произвольный выбор.
+Library может передать координаты x/y, expected content type и необязательный стабильный game-side discriminator как числовую запись. Получатель ищет подходящий объект среди собственных links и только после совпадения получает локальный Object. Locator сам по себе не static. Task Instance, сохраняющий настоящий найденный Object, исполняется как часть static/processor-affine Task. Ноль/несколько совпадений дают typed failure, не произвольный выбор.
 
 ## Type joins and diagnostics
 

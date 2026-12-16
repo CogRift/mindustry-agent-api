@@ -4,13 +4,13 @@
 
 ## Область действия и терминология
 
-Документ фиксирует взаимосвязанные контракты compiler pipeline, промежуточных представлений, lowering асинхронных конструкций, контекста динамической задачи, автоматической вставки Yield, сегментации и runtime-интеграции.
+Документ фиксирует взаимосвязанные контракты compiler pipeline, промежуточных представлений, lowering асинхронных конструкций, persistent context Task Instance, автоматической вставки Yield, сегментации, Worker allocation и runtime-интеграции.
 
 Три понятия не взаимозаменяемы:
 
 - **wait** — ожидание времени или условия. Все Mlogly wait-конструкции разворачиваются compiler в polling-логику на основе @second; нативная Mindustry-инструкция WaitI в Mlogly не генерируется.
-- **yield** — передача управления RTOS scheduler с фиксацией точки продолжения динамической задачи.
-- **safe point / automatic yield** — допустимая граница, которую compiler обнаруживает или вставляет. Для static-задачи safe point сам по себе не выполняет RTOS context switch.
+- **yield** — сохранение состояния текущего Task Instance и передача управления встроенному Worker dispatcher, откуда исполнитель получает следующее назначение от Master Kernel.
+- **safe point / automatic yield** — допустимая граница, которую compiler обнаруживает или вставляет. На ней для любого execution class сохраняются все потенциально изменённые переменные и обязательное control state; static/dynamic различаются splitting и миграционной допустимостью, а не наличием context switch.
 
 Пути ниже относятся к корню ZIP VFS проекта. IDE, реализация pass'ов, реестр IDE и browser runtime в ZIP проекта не помещаются.
 
@@ -106,23 +106,28 @@ Block Environment как минимум агрегирует:
 
 Выходы стадий должны быть самостоятельными версионируемыми структурами данных. Склеивание нескольких стадий в один физический процесс в MVP допустимо, но не отменяет межстадийные контракты и возможность инспектировать промежуточные артефакты.
 
-### 1.7. Полный план потоков выполнения
+### 1.7. Полный план Worker/Task Instance execution
 
-Результат компиляции должен включать машиночитаемый JSON-объект всех созданных execution threads/instances/segments, а не только набор MLOG-файлов.
+Результат компиляции должен включать машиночитаемый manifest Task, Task Instance plan, Worker allocation и segment plan. Это не список копий программы: Task Instance создаются отдельно операциями start/spawn, Worker — исполнительные ресурсы, а сегменты создаёт compiler.
 
 Предлагаемое место: **build/execution-threads.json**. Это build manifest, а не замена MLOG и не часть out/.
 
 Минимальный состав:
 
-- идентификаторы сборки и ревизии проекта;
-- hash pipeline graph, версии реестра pass'ов, IR и target game/mod schema;
-- target и processor profiles;
-- executionThreads[] — полный список созданных логических потоков/instances;
-- для каждой записи: threadId, taskId, instanceId, cloneOrdinal, executionClass, threadCount, processor assignment, segment chain, entry continuation, continuation table reference, frame schema/version, yield points, wait states, required capabilities, link bindings и зависимости;
-- ссылки на сгенерированные scheduler/master/slave/firmware modules;
-- diagnostics и причины отклонённого/неразмещённого instance.
+- build/project/pipeline/registry/IR/target идентификаторы и schema versions;
+- `tasks[]`: taskId, executionClass, requested threadCount (Worker count), allocation mode, allocated Worker IDs;
+- `instances[]`: taskId, instanceId, initial context descriptor, lifecycle policy, initial continuation;
+- `workers[]`: workerId, processorIds[], capacity/load profile, capability/link profile, assigned task IDs;
+- `assignments[]`: Master-owned dispatch identity, workerId, taskId, instanceId, segmentId/segment chain position, resumeContinuationId, frame/context reference, lease/epoch binding;
+- `segments[]`: segment IDs and their strictly sequential ordering within each Task Instance;
+- continuation table/frame schema references, save write-set and restore read-set descriptors, yield points and wait states;
+- required capabilities, link bindings, Worker-group topology and dependencies;
+- generated Master/Worker/scheduler/firmware module references;
+- diagnostics, including rejected/unplaced Worker allocations and Task Instances.
 
-threadCount и segment count — разные измерения: один instance может иметь последовательную цепочку сегментов; сегменты одного instance не исполняются одновременно. Несколько instances одной задачи независимы друг от друга.
+`threadCount`, Task Instance count and segment count are three independent quantities. `threadCount` requests Worker resources. Task Instances are created by start/spawn. Segment count is determined by compiler splitting. A Worker executes one Task Instance context at a time; multiple instances assigned to one Worker are multiplexed sequentially. One Task Instance is never duplicated across Workers.
+
+**Accepted allocation policy:** all-or-nothing and explicit partial allocation are supported; default is partial. Automatic allocation growth is `no-auto`: additional capacity does not silently increase Worker count later.
 
 ## 2. Формальный IR
 
@@ -183,162 +188,136 @@ MVP может физически объединить L0+L1 и L5+L6+L7. Стр
 
 ## 3. wait и yield
 
-
 ### 3.1. Нативный WaitI запрещён
 
-Все конструкции Mlogly wait разворачиваются compiler в polling-программу на основе `@second`. Backend не генерирует нативный Mindustry `WaitI`.
-
-Это сознательный trade-off: static-задача не использует скрытое timed-wait состояние нативного WaitI. Yield Inserter добавляет Processor Yield на обратном ребре polling-цикла; проверка повторяется на следующем execution slice. Dynamic-задача дополнительно сохраняет deadline и может быть помещена в RTOS timer queue без повторного dispatch до наступления срока.
-
+Все конструкции Mlogly wait разворачиваются compiler в polling state machine. Backend никогда не генерирует native Mindustry `WaitI`. Каждый polling pass завершается scheduler-visible Yield. Yield сохраняет изменённую часть контекста Task Instance и передаёт управление Worker dispatcher. Это правило одинаково для static и dynamic tasks.
 
 ### 3.2. Lowering wait(duration)
 
-Каноническая семантика: вычислить absolute deadline один раз на входе и затем проверять его сравнением числовых значений double:
+Каноническая семантика: вычислить deadline ровно один раз на входе и затем проверять его по simulation clock:
 
 ```text
 deadline = @second + durationExpr
 L_check:
-  if @second < deadline: goto L_resume
+  if @second < deadline: goto L_yield
   goto L_after
-L_resume:
-  ProcessorYield
-  goto L_check
+L_yield:
+  save_modified_context()
+  publish_yield_result()
+  jump worker_dispatcher
 L_after:
   // продолжение после wait
 ```
 
 Обязательные правила:
 
-1. `@second` в Mlogly language contract — double-значение монотонного wall-clock в дробных секундах. Оно продолжает увеличиваться во время паузы игры. Это целевой контракт Mlogly runtime/target profile, а не утверждение о неизменённом vanilla Mindustry.
-2. `deadline` вычисляется ровно один раз при входе: `deadline = @second + durationExpr`. Изменение исходной переменной длительности после входа не меняет уже рассчитанный deadline.
-3. Сравнение — floating-point comparison в double domain: `@second < deadline`. Ожидание заканчивается при первой проверке, где сравнение ложно.
-4. Контрактная точность — не хуже ±1 processor tick; для профиля 60 ticks/s это примерно ±16.7 ms. Это свойство языка для совместимых target profiles. Во время паузы wall-clock deadline продолжает истекать; если processor не исполняется, завершение наблюдается на первом execution slice после возобновления.
-5. L1 отклоняет длительность, если она не числовая, не доказуемо конечная или отрицательная. Диагностический код для отрицательных, NaN и infinite значений — `WAIT_DURATION_NOT_FINITE`; diagnostics.details.reason различает `NEGATIVE`, `NAN`, `POSITIVE_INFINITY`, `NEGATIVE_INFINITY` и `NOT_PROVABLY_FINITE`. Ноль разрешён и завершает wait немедленно.
-6. L8 выдаёт предупреждение `WAIT_EXCEEDS_PRACTICAL_HORIZON`, если `duration > maxPracticalWait` из `compiler.conf`. Само значение остаётся допустимым при конечном deadline.
+1. `@second` — double-valued simulation clock в дробных секундах с tick granularity. Во время паузы игры он не продвигается; длительность wait также приостанавливается.
+2. `deadline` вычисляется ровно один раз при входе: `deadline = @second + durationExpr`. Изменение исходной переменной длительности после входа не меняет рассчитанный deadline.
+3. Сравнение — double floating-point `@second < deadline`. Ожидание заканчивается при первой проверке, где сравнение ложно.
+4. Наблюдение выполняется с точностью ±1 simulation tick (около 16.7 ms при 60 ticks/s). Если processor не исполнялся, завершение наблюдается на первом доступном execution slice после возобновления игры.
+5. L1 отклоняет длительность, если она не числовая, не доказуемо конечная или отрицательная: `WAIT_DURATION_NOT_FINITE`. Ноль разрешён и завершает wait немедленно.
+6. L8 выдаёт `WAIT_EXCEEDS_PRACTICAL_HORIZON`, если duration превышает `maxPracticalWait` в `compiler.conf`. Само значение остаётся допустимым при конечном deadline.
 7. Конечность deadline после сложения также проверяется, если диапазон исходного выражения допускает overflow.
-8. Каждый syntactic wait site получает отдельный стабильный слот deadline, идентифицируемый через `stableNodeId`. Вложенные wait никогда не делят один слот и не переиспользуют слоты друг друга. Повторный запуск того же wait site после завершения предыдущей активации может использовать его собственный слот.
-9. Повторное чтение `@second` в одном processor execution slice может вернуть то же значение. Это не меняет семантику deadline; Processor Yield на обратном ребре обеспечивает следующую проверку на новом slice.
-
-**Target compatibility note.** В текущем upstream Mindustry `GlobalVars.update()` присваивает `@second` из `state.tick / 60f`, а `Logic.update()` увеличивает `state.tick` только внутри ветви `!state.isPaused()`. Поэтому stock upstream не удовлетворяет wall-clock-through-pause контракту. Mlogly target profile обязан предоставить monotonic wall-clock override/adapter для `@second`; без capability `clock.second.monotonic-wall` target несовместим с этой семантикой и сборка/деплой не должны обещать требуемую точность. Источники stock-поведения: [GlobalVars.java](https://github.com/Anuken/Mindustry/blob/master/core/src/mindustry/logic/GlobalVars.java), [Logic.java](https://github.com/Anuken/Mindustry/blob/master/core/src/mindustry/core/Logic.java).
+8. Каждый syntactic wait site получает отдельный стабильный слот deadline, идентифицируемый через `stableNodeId`. Вложенные wait не разделяют слоты.
+9. Polling pass завершается Yield и передаёт управление Worker dispatcher; он не должен крутить polling loop внутри одного execution slice до исчерпания всего доступного бюджета.
 
 ### 3.3. wait until(condition)
 
-`wait until(condition)` — отдельная языковая конструкция.
+`wait until(condition)` — polling-конструкция с явной повторной оценкой условия.
 
-- Если условие состоит только из чистых чтений известных переменных, compiler создаёт `WAITING_CONDITION` и цикл проверки с safe point.
-- Если условие обращается к внешнему sensor/object, MVP не строит подписку на sensor. Ожидание выполняется polling; подписки subscribe/unsubscribe остаются расширением v2 и потребуют RTOS protocol.
-- Конфигурация периода внешнего polling задаётся в дробных секундах через `waitUntilPollSeconds`, а не в тиках. Рекомендуемое исходное значение для 60-tick/s профиля — `0.0166666667` секунды; целевое значение должно быть согласовано с фактическим профилем игры. Единицы параметра обязаны совпадать с единицами `@second`.
-- Для dynamic task scheduler хранит `nextPollDeadline` в wall-clock domain `@second` и не диспатчит instance раньше наступления этой точки; после dispatch условие проверяется повторно. Для static task Processor Yield завершает текущий execution slice; условие и внешний sensor повторно проверяются на следующем slice, не чаще `waitUntilPollSeconds`.
+- Для каждого poll используется versioned snapshot: все чтения условия относятся к одной согласованной опубликованной версии.
+- Разрешены как pure, так и effectful conditions. Pure condition может оптимизироваться в пределах контракта; effectful condition повторно выполняется на каждом poll, результат не кэшируется между polls.
+- Подписки sensor subscribe/unsubscribe остаются расширением v2; MVP использует polling.
+- Базовый poll period — один simulation tick. Конфигурация: per-pass config → project `compiler.conf` → built-in default. Единицы задаются согласно simulation-clock target profile.
+- После каждого незавершённого poll текущий экземпляр сохраняет изменённые значения, публикует Yield и возвращается в Worker dispatcher. Master может назначить Worker другую Task Instance до следующего poll этой.
 
+### 3.4. Общий Yield-контракт для static и dynamic
 
-### 3.4. Safe point внутри wait
+Execution class не определяет, будет ли контекст сохраняться при Yield. **Оба класса участвуют в одном Worker context-switch protocol.**
 
-Для static-задачи safe point внутри wait обязательно выполняет Processor Yield: он завершает текущую порцию исполнения MLOG, но не сохраняет dynamic frame, не мигрирует задачу и не передаёт владение RTOS scheduler. После следующего processor execution slice выполнение продолжается с сохранённого `@counter`, выполняется следующая проверка deadline. Поэтому polling-цикл не прокручивается до исчерпания всего `@ipt` allowance за один update; обычно получается одна проверка за slice. Точное число инструкций зависит от backend lowering и target primitive.
+На каждом scheduler-visible Yield:
 
-Для dynamic-задачи RTOS Yield сохраняет deadline и logical continuation, публикует WAITING_TIMER и завершает worker execution через Processor Yield как последнюю инструкцию handoff:
+1. Worker выполняет compile-generated save plan. Он записывает все переменные, которые могли быть изменены с момента последней загрузки контекста этого Task Instance.
+2. Затем фиксируются `resumeContinuationId`, loop/call/exception/wait state и остальные данные, необходимые для точного восстановления.
+3. Worker публикует YIELDED/WAITING/DONE/FAILED в собственный outbox с текущими assignment sequence и Master epoch/lease identity.
+4. Worker переходит обычным MLOG control flow на встроенный dispatcher entry.
+5. Dispatcher принимает только назначение, опубликованное Master Kernel в inbox этого Worker. При получении следующего назначения загружается restore/read set выбранного continuation и выполнение продолжается.
 
-```text
-L_resume:
-  ctx.wait.deadline = tmpDeadline
-  ctx.resumeContinuationId = continuationId(L_check)
-  frame.write(clock, ctx.wait)
-  publish WAITING_TIMER(deadline)
-  ProcessorYield  // terminal instruction of the RTOS handoff
-```
+Компилятор вычисляет save write-set во время сборки по CFG, assignments и транзитивным write/effect summaries вызовов. Это conservative may-write set: если переменная может быть изменена на любом пути между load и Yield, она включается. Runtime dirty-variable scan не нужен. Restore/read set вычисляется отдельно и может быть уже write-set, но persistent context не теряет сохранённые значения только потому, что они не нужны в ближайшей инструкции после resume.
 
-Scheduler помещает instance в `WAITING_TIMER(deadline)` и не диспатчит его до достижения deadline по wall-clock `@second`, даже если game simulation paused. Для condition polling аналогично используется `WAITING_CONDITION(nextPollDeadline)`. Если во время pause processor не исполняет MLOG, просроченный wait становится READY и завершается на первом доступном execution slice после resume.
+Native processor `@counter` не является continuation Task Instance и не сериализуется вместо `resumeContinuationId`. Static Task Instance остаётся привязанным к совместимому Worker/processor context; dynamic может быть перемещён в другой совместимый Worker только после полного контекстного handoff и проверки сериализуемости.
 
-### 3.5. Инвариант L3
+Worker может состоять из одного processor либо группы processors в зависимости от splitting/placement. Группа — один назначаемый ресурс; её наличие само по себе не означает параллельное исполнение сегментов одного instance. Сегменты одного Task Instance выполняются строго последовательно.
 
-После L3 в IR не остаётся атомарной операции wait. Используются явные TimerWait(deadlineSlot, checkContinuation, afterContinuation) и ConditionWait(condition, pollingPolicy, ...). На L4 и выше они представлены CFG/state transitions и могут сериализоваться.
+### 3.5. Vanilla MLOG dispatcher lowering
 
-## 4. Контекст динамической задачи
+Mlogly не требует mod-provided Processor Yield opcode/capability. Backend генерирует ordinary MLOG control flow: после завершения context save и публикации mailbox результата код переходит на embedded Worker dispatcher entry. Dispatcher читает только Master-owned inbox данного Worker.
 
+Обычный бесконечный jump без сохранения контекста, публикации результата и проверки назначения не считается Yield. Native `WaitI`, `wait 0` и mod-only yield opcodes не являются fallback.
+
+### 3.6. Инварианты L3
+
+После L3 wait представлены явными CFG/state-machine переходами. Для каждого polling backedge существует safe point с Yield. Для каждого Task Instance существует независимый контекст; число Worker ресурсов, Task Instances и segment count не выводится одно из другого.
+
+## 4. Task Instance context и continuation
 
 ### 4.1. Frame layout
 
-Dynamic frame — секционная, независимо версионируемая структура. Нормативный контракт размещён в [Dynamic task frame schema](../runtime/frame-schema.md).
+Нормативный контракт размещён в [Task Instance context frame schema](../runtime/frame-schema.md). Он используется для сериализуемого состояния Task Instances обоих execution classes; native Object affinity остаётся отдельным processor-local state.
 
 Краткая модель для L4:
-- обязательные секции: `header` и `locals` (locals может быть пустой);
-- опциональные секции: `temps`, `control`, `clock`, namespace-keyed `extensions`;
-- каждая секция имеет собственный `sectionVersion`; общий `header.schemaVersion` версионирует frame envelope;
-- header включает `taskId`, `instanceId`, `segmentId`, `resumeContinuationId`, `schemaVersion`, `capabilityFlags` и логический page reference `frameBase`;
-- L4 выводит presence опциональных секций из constructs/liveness и устанавливает capabilityFlags;
-- frame размещается в logical shared-memory pages, размер задаётся `compiler.conf.sharedMemory.pageCells` в Cell-capacity units (одна единица = 64 numeric slots);
-- scheduler читает header/section directory для dispatch/compatibility, но секции frame пишет только владеющий instance.
 
-Unknown required sections, несовместимая секция или schema требуют явной ошибки; автоматическая миграция разрешена только для аддитивных изменений с детерминированными defaults. Подробные правила migration, page allocator, compression, zeroing и access API — в canonical frame schema.
+- обязательные секции: `header` и `locals`; locals может быть пустой только если у instance нет сериализуемых переменных;
+- опциональные секции: `temps`, `control`, `clock`, namespace-keyed `extensions`;
+- header включает `taskId`, `instanceId`, `workerId` текущего владельца/assignment при необходимости, `segmentId`, `resumeContinuationId`, `schemaVersion`, `capabilityFlags` и logical page reference `frameBase`;
+- L4 вычисляет compile-time save write-set и отдельный restore/read set; capabilityFlags отражает фактически присутствующие секции;
+- frame размещается в logical shared-memory pages по `compiler.conf.sharedMemory.pageCells`;
+- текущий Worker — единственный writer context instance до Yield; Master читает идентификаторы/continuation metadata, но не изменяет user variables.
 
 ### 4.2. Continuation и @counter
 
-Поле задачи называется **resumeContinuationId**. Названия programCounter, taskCounter и аналогичные имена для сохранённой позиции задачи не используются.
+Поле сохранённой позиции называется **resumeContinuationId**. `@counter` принадлежит нативному processor executor и не сериализуется как Task Instance continuation. Backend на L7 генерирует continuation table, по которой runtime разрешает `resumeContinuationId` в итоговый label/address после relocation.
 
-- **@counter принадлежит нативному processor executor** и обозначает позицию текущей MLOG-инструкции. Это не поле сериализуемого состояния Mlogly task.
-- resumeContinuationId — логический индекс в таблице продолжений, а не MLOG-адрес, не номер инструкции и не значение @counter.
-- Таблица continuation labels генерируется backend на L7 и входит в сгенерированный модуль.
-- При restore runtime разрешает resumeContinuationId через совместимую таблицу и переходит к соответствующей логической точке.
-- Любое поле в frame, API, scheduler record или JSON manifest, которое обозначает сохранённую позицию задачи, использует resumeContinuationId либо явно типизированную ссылку на него.
+### 4.3. Save write-set, restore read-set и control state
 
-### 4.3. Liveness, schema и call stack
+- Save write-set — compile-time conservative union всех переменных, которые могут быть изменены от момента загрузки контекста до safe point, с учётом CFG paths и транзитивных writes функций/library calls.
+- Все члены write-set записываются при Yield, включая conditional writes. Это не runtime dirty tracking.
+- Restore/read set определяется для continuation отдельно: Worker загружает требуемые значения, а persistent context сохраняет остальные.
+- Liveness может минимизировать restore/read set и временные значения, но не может удалить из persistent context переменную, которая ранее была изменена и должна пережить следующие переключения.
+- `control` сохраняет loop state, call stack, exception handlers/pending exception/finally position, wait state и прочее, что нужно для точного возобновления.
+- `schemaVersion` версионирует общий контекст и continuation table; любое несовместимое изменение mapping/semantics continuation требует increment schemaVersion. Старый контекст без совместимой миграции отвергается с `CTX_SCHEMA_MISMATCH`.
 
-- Liveness определяет размер frame. Значение, не живое после safe point, в frame не включается.
-- schemaVersion обязателен; каждый секционный layout имеет sectionVersion. Scheduler проверяет schemaVersion, capabilityFlags и версии требуемых секций до dispatch/restore. Слишком новая схема даёт CTX_SCHEMA_TOO_NEW, несовпадение секции — CTX_SCHEMA_MISMATCH.
-- Для функций callStack[] хранит записи вида { returnContinuationId, frameBase }.
-- Рекурсия ограничивается maxCallDepth из compiler.conf. Статически определяемое превышение диагностируется как CALL_DEPTH_EXCEEDED на L8; для динамически неизвестной глубины используется runtime guard. Неограниченная рекурсия запрещена по умолчанию.
-- exceptionState имеет вид { activeTryId, handlerContinuationId, status }. Try/catch lowering использует явные переходы по status; finally оформляется отдельным handler с обязательным re-raise, если исключение явно не подавлено.
+### 4.4. Object affinity
 
+Native Mindustry Object references не сериализуются как raw numeric pointers. Object-bearing tasks остаются static/processor-affine. Хранение нескольких независимых native Object instance contexts на одном Worker должно быть доказано через отдельные processor-local namespaces; до этого такой multiplexing остаётся OPEN и неподдерживаемое размещение должно выдавать диагностическую ошибку.
 
+### 4.5. Frame-schema source of truth
 
-### 4.4. Frame-schema source of truth
-
-L4 consumes the canonical [Dynamic task frame schema](../runtime/frame-schema.md). This compiler document defines when a frame is needed and what values are live; it does not duplicate section layout, schema evolution or physical page allocation. Nested wait sites retain distinct stable frame slots.
+Разделы, schema evolution, logical pages, owner/generation checks, serializer descriptors и compression описаны в canonical [frame-schema.md](../runtime/frame-schema.md).
 
 ## 5. Automatic Yield Inserter
 
 ### 5.1. Место в pipeline и конфигурация
 
-Yield Inserter — отдельный pass уровня L4 с passId **mly.yield.inserter**. Он работает после построения CFG и вычисления effects, до окончательной сегментации.
+Yield Inserter — отдельный L4 pass с passId **mly.yield.inserter**. Он работает после CFG/effect analysis и до Task Splitter.
 
-Предлагаемый config: passes/mly.yield.inserter.conf.json
+Конфигурация включает: strategy (`loop-backedge` | `budget-aware` | `conservative`), `maxInstructionsBetweenYields`, `waitUntilPollPeriod` в единицах simulation clock target profile и safe-point policy `loop-safe-points` внутри try/catch/finally.
 
-- strategy: loop-backedge | budget-aware | conservative;
-- maxInstructionsBetweenYields: число;
-- allowYieldInsideTry: boolean, default false;
-- waitUntilPollSeconds: положительный конечный дробный интервал polling для WAITING_CONDITION; единица совпадает с @second.
+Политика `allowYieldInsideTry=false` больше не является нормативной.
 
-### 5.2. Алгоритм
+### 5.2. Safe-point analysis и insertion
 
-**Шаг 1 — CFG-анализ.** Найти basic blocks, back edges, циклы, call/return, участки с effects и потенциально блокирующие операции (wait, join, внешние sensor).
-
-**Шаг 2 — кандидаты safe point.** Граница блока допустима, если:
-
-- она не находится внутри неделимого lowering-блока;
-- предшествующая операция с side effect завершена;
-- все live values сериализуемы; нативный @counter и transient-регистры не сериализуются как continuation;
-- восстановление не меняет порядок наблюдаемых effects;
-- граница не находится внутри try-региона, если allowYieldInsideTry=false.
-
-**Шаг 3 — обязательные точки.**
-
-- Каждая back edge потенциально бесконечного цикла должна иметь safe point; отсутствие приводит к UNBOUNDED_LOOP_WITHOUT_SAFEPOINT.
-- Каждый wait имеет safe point по построению.
-- Каждый join имеет safe point для WAITING_JOIN.
-- spawn имеет согласованную safe point/lifecycle boundary для публикации нового instance и передачи управления.
-
-**Шаг 4 — бюджет.** Для budget-aware оценивается стоимость инструкций между соседними safe points. Если превышен maxInstructionsBetweenYields, вставить дополнительный safe point на ближайшей допустимой границе. Если это невозможно, завершить сборку с NO_SAFEPOINT_WITHIN_BUDGET.
-
-**Шаг 5 — инструментация.**
-
-- Static task: perform Processor Yield; preserve resident executor state and processor-local @counter, with no frame save or RTOS migration.
-- Dynamic task: perform Processor Yield, serialize the live frame, record the next resumeContinuationId and perform RTOS Yield/handoff.
-- Стоимость save/restore/dispatch добавляется к модели стоимости до Task Splitter. Splitter пересчитывает бюджет с учётом этой стоимости.
-
-**Шаг 6 — fairness.** Для цикла с доказанной верхней границей итераций дополнительный safe point может быть опущен, если N × cost(body) меньше maxInstructionsBetweenYields. При conservative safe point ставится всегда.
+1. **CFG-анализ:** найти loop backedges, polling loops, call/return, effects и blocking operations.
+2. **Допустимость:** safe point должен быть вне indivisible lowering region; завершать предшествующий side effect; иметь определённый save write-set и continuation; не нарушать effect ordering.
+3. **Try/catch/finally:** Yield разрешён на доказанных безопасных границах циклов внутри этих регионов. Произвольные точки внутри try/finally не разрешаются. Active handler, pending exception и finally/cleanup position входят в persisted control state.
+4. **Обязательные точки:** каждый потенциально бесконечный loop и каждый polling loop содержит safe point на соответствующем backedge; wait, join, spawn/cancel имеют согласованные lifecycle boundaries.
+5. **Бюджет:** если `maxInstructionsBetweenYields` превышен, вставить точку на ближайшей допустимой границе; если это невозможно — `NO_SAFEPOINT_WITHIN_BUDGET`.
+6. **Save/dispatch lowering:** для обоих execution classes сгенерировать запись compile-time may-write set, continuation/control state, публикацию Worker outbox и переход к embedded Worker dispatcher. Нет специального target Processor Yield operation.
+7. **Fairness:** loop без доказуемой верхней границы обязан Yield на каждом релевантном backedge.
 
 ### 5.3. Постусловие L4
 
-Каждый потенциально бесконечный loop и каждый polling loop имеет Processor Yield на обратном ребре. Для dynamic execution segment количество инструкций между соседними safe points не превышает maxInstructionsBetweenYields после учёта save/restore/dispatch overhead. L8 проверяет итоговый MLOG. Для static task safe point завершает execution slice, но не создаёт segment/frame.
+Каждый polling loop и каждый потенциально бесконечный loop содержит Worker-dispatch Yield. Каждый Yield имеет write-set, restore/read-set, continuation и mailbox transition. Save/restore/dispatch costs учитываются перед Task Splitter; L8 проверяет итоговые MLOG images и ограничения target profile.
 
 ## 6. Async-конструкции
 
@@ -348,8 +327,8 @@ Yield Inserter — отдельный pass уровня L4 с passId **mly.yield
 
 - На L3 создаётся instanceId и header дочернего instance, запись публикуется в shared memory, статус становится READY.
 - Родитель получает childHandle = { instanceId }.
-- Для static-задачи spawn допустим только когда child также static и для него заранее зарезервирован resident slot. Иначе SPAWN_REQUIRES_DYNAMIC либо отдельная allocation-диагностика.
-- threadCount задаётся в project config или task annotation. Резервирование static slots выполняется на этапе compile/deployment, а не произвольным runtime-клонированием.
+- Execution class child instance должен быть совместим с доступным Worker/Worker-group allocation; Master Kernel назначает Worker после публикации READY.
+- `threadCount` задаёт Worker capacity Task, а не число child instances. Количество child instances создаётся вызовами start/spawn и не выводится из Worker count.
 
 **join(handle):**
 
@@ -363,7 +342,7 @@ Yield Inserter — отдельный pass уровня L4 с passId **mly.yield
 - L3 вводит явное exceptionState и диапазон continuation IDs для try-региона.
 - raise(err) переходит к handlerContinuationId, если activeTryId установлен; иначе переводит task в FAILED и порождает UNHANDLED_EXCEPTION.
 - finally выполняется всегда; после его тела выполняется re-raise исходного исключения, если оно не подавлено явно.
-- Yield внутри try запрещён по умолчанию через allowYieldInsideTry=false. При разрешении yield внутри try исключение может быть обработано только на следующем safe point; это часть выбранной семантики, а не прозрачное продолжение обычного call stack.
+- Yield разрешён только на compiler-proven loop safe points внутри try/catch/finally. Произвольное Yield внутри protected region не подразумевается. Active handler, pending exception, cleanup/finally position и re-raise state сохраняются в контексте; finally выполняется при cancellation/unwind, затем pending exception повторно поднимается, если явно не подавлено.
 
 
 ### 6.3. Effects taxonomy and registry manifests
@@ -401,31 +380,27 @@ ContinuationIR после Yield Inserter, estimates instruction cost, effects, s
 5. Пересчитать saveRestoreOverhead для нового разбиения и повторять до тех пор, пока каждый сегмент помещается.
 6. Окончательную корректность подтверждает L8 по сгенерированному MLOG; оценки не заменяют проверку готового кода.
 
-Static tasks splitter не делит. Для них проверяется, что полный image вместе с необходимым resident context и RTOS overhead помещается в program-size instruction limit одного допустимого processor. При переполнении — STATIC_TASK_OVERFLOW.
+Static tasks splitter не делит. Для них проверяется, что image, dispatcher, context save/restore и RTOS overhead помещаются в program-size instruction limit. Static affinity ограничивает migration, но не отменяет context save/restore между Task Instances на одном допустимом Worker. При переполнении — STATIC_TASK_OVERFLOW.
 
-### 7.3. Размещение static instances
+### 7.3. Размещение Worker resources
 
-threadCount=N требует N полных program images и N совместимых resident slots.
+`threadCount=N` задаёт запрос N Worker resources для Task. Это не N Task Instances и не N copies of program image.
 
-Предлагаемая форма Slot:
+Worker allocation records include workerId и processorIds[], совместимые Task/ExecutionClass profiles, capacity/load, instruction/program-size budget включая dispatcher/context/mailbox overhead, capability/link profile и allocation revision. Для split dynamic Task запись включает ordered segment topology, которую Worker group способен исполнять.
 
-    {
-      processorId,
-      instructionBudgetRange,
-      linkBindings[]
-    }
+Worker состоит из одного processor или группы processors согласно compiler splitting/placement. Внутри Worker одновременно исполняется не более одного Task Instance context. Разные instances могут поочерёдно загружаться в один Worker. Один Task Instance назначается максимум одному Worker.
 
-Slot allocation — compile/deployment phase. Для каждой копии проверяются processor eligibility, budget, resident storage и link bindings.
+Master Kernel назначает каждый READY instance на наименее загруженный совместимый Worker из ресурсов, выделенных для Task. Если один instance и два Worker, назначается только один Worker. Если два instances и один Worker, они multiplexed последовательно через Yield/save/restore.
 
-Если slots недостаточно, STATIC_SLOT_UNAVAILABLE должен сообщать requested count, available count и причины недоступности. По умолчанию назначение N копий all-or-nothing; запуск меньшего количества требует явной policy пользователя.
+Поддерживаются all-or-nothing и explicit partial allocation; default — partial. В partial mode manifest/diagnostics явно сообщают requested и allocated Worker counts. `no-auto`: появившиеся позднее свободные processors не увеличивают allocation без явного restart/reallocation.
 
-Каждая копия может иметь собственный physicalLink на processor, но общий logicalMemoryId. L8 проверяет, что физическая привязка не используется одновременно для разных logical IDs. Static clone capacity не выводится из количества task segments.
+Worker groups не должны пересекаться по physical processor membership. Несовместимый или недоступный Worker resource приводит к allocation diagnostic; Task Instance не дублируется ради заполнения всех Worker.
 
 ### 7.3A. Разделение program-size budget и runtime throughput
 
 Program-size limit — максимальное число инструкций в загруженном MLOG image. Runtime throughput — число инструкций, которое processor исполняет за simulation tick, задаваемое его @ipt/processor profile. Это разные ресурсы и разные измерения; Task Splitter не должен путать размер MLOG с объёмом исполнения за тик.
 
-Static wait содержит короткий MLOG image и на каждой неистёкшей проверке выполняет ограниченный polling pass, заканчивающийся Processor Yield. Он расходует инструкции только в пределах этого pass/execution slice, а не прокручивает цикл до исчерпания всего @ipt allowance за один update. Cost model учитывает размер generated image отдельно от числа инструкций одного polling pass и частоты этих pass. Dynamic wait в WAITING_TIMER не диспатчится до deadline и не расходует worker execution throughput во время ожидания.
+Static and dynamic waits both use a bounded polling pass that ends in Worker-dispatch Yield. The context save/outbox/dispatcher instructions consume program-size and per-tick throughput budget for both classes. When an instance is waiting for its next poll/deadline, Master keeps it out of READY until the configured simulation-clock poll point; the Worker can execute another assigned instance. The clock stops while the game is paused.
 
 ### 7.4. Command registry как вход
 
@@ -457,9 +432,11 @@ Version используется для обнаружения устаревш�
 
 ### 8.3. Failover и replay
 
-Используется cold-standby master. Epoch переносится монотонно и детерминированно из подтверждённого состояния, но сам по себе epoch не fencing-механизм.
+Используется lease + monotonically increasing masterEpoch + Worker quorum. Lease expiry измеряется через simulation `@tick` и не истекает во время паузы игры. Standby получает право promotion только после expiry и подтверждения требуемого quorum; при неоднозначности lease/quorum dispatch замораживается.
 
-Перед promotion standby обязан доказать, что прежний master fenced/disabled либо authoritative provider подтвердил его отсутствие. Только после этого разрешается стать единственным writer и назначить следующий epoch. При невозможности доказать fencing dispatch остаётся frozen/degraded.
+Promotion uses lease + monotonically increasing masterEpoch + Worker quorum. Lease expiry измеряется через simulation `@tick`, поэтому lease не истекает во время паузы игры. Standby получает право promotion только после expiry и подтверждения требуемого quorum; при неоднозначности lease/quorum dispatch замораживается.
+
+Это логическое fencing: все Worker inbox consumers и защищённые state/effect boundaries обязаны проверять актуальные lease/epoch. Shared-memory token не может физически остановить старый processor от произвольной незашищённой MLOG-записи. Ванильный target не требует внешнего watchdog mod или обязательного мода; протокол не обещает защиту для операций, обходящих проверку token.
 
 При recovery RUNNING assignments умершего owner могут быть возвращены в READY только при наличии checkpoint либо replay-safe effects. Предлагаемое replay-safe множество: pure, readOnly, idempotentWrite. nonIdempotentWrite не переигрывается автоматически. Неоднозначный результат non-idempotent операции переводится в FAILED/OUTCOME_UNKNOWN, если checkpoint не доказывает безопасное продолжение.
 
@@ -512,7 +489,7 @@ The normative v1 request/response/event envelopes, operation namespaces, capabil
 2. Async lowering: wait→@second polling с float/clock semantics и duration validation, затем yield/spawn/join/try/cancel.
 3. Context model: frame layout, liveness, schema version и resumeContinuationId.
 4. Yield Inserter: CFG safe-point analysis, обязательные точки и budget control.
-5. Task Splitter: greedy partition с feedback и static slot allocation.
+5. Task Splitter: greedy partition с feedback и Worker/Worker-group allocation.
 6. MLOG backend + Verify: codegen, relocation, labels/layout и статическая проверка лимитов.
 7. Runtime integration: assignment protocol, telemetry, failover и timer queue.
 8. Agent API: wire contract, command registry, validation, debug/runtime operation catalog.
@@ -524,13 +501,13 @@ The normative v1 request/response/event envelopes, operation namespaces, capabil
 
 1. Уточнить endpoint port representation в edges[]: одна связь должна однозначно называть output-port producer и input-port consumer.
 2. Определить конкретную сериализацию continuation table и правила совместимости при обновлении MLOG.
-3. Уточнить exception/finally поведение при cancellation и разрешённом yield внутри try.
-4. Зафиксировать timer queue и WAITING_CONDITION protocol с учётом фактических возможностей MLOG.
-5. Согласовать Slot version transitions с действующим single-writer master/worker mailbox contract; не использовать version как замену CAS.
+3. Проверить exception/finally поведение при cancellation/unwind и loop-safe Yield в живом runtime.
+4. Зафиксировать физический layout/versioning timer queue и WAITING_CONDITION records для simulation-clock polling.
+5. Согласовать точный формат Slot/assignment transitions с действующим single-writer Master/Worker mailbox contract; не использовать version как замену CAS.
 6. Определить измеряемую стоимость draw и иных специальных команд на живой игре.
 7. Уточнить оставшиеся op IDs, permission/capability binding и provider-specific error details Agent API registry.
 8. Определить JSON Schema для build/execution-threads.json и его связь с ModuleSet/VerifiedBundle.
-9. Каждый target processor profile должен объявить capability `processor.yield`; измерить её стоимость и runtime throughput, не смешивая @ipt и generated program-size limit.
+9. Определить и проверить processor-local per-instance namespace для native Object values при multiplexing Object-bearing static Task Instances на одном Worker; до этого такой allocation остаётся запрещённым/OPEN.
 10. Проверить, насколько стабилен @counter-delta как telemetry signal; он не является прямым счётчиком реально исполненных инструкций.
 
 До закрытия OPEN-вопросов эти пункты остаются PROPOSED и не должны трактоваться как уже реализованные гарантии.
@@ -549,4 +526,4 @@ The normative v1 request/response/event envelopes, operation namespaces, capabil
 - Block-family manifest and `safePointAfter` policy: [base blocks and libraries](../blocks/base-blocks-and-libraries.md).
 - Transport-neutral Agent API v1: [Debug bridge and Agent API](../debug/agent-api.md).
 
-All additions remain PROPOSED. The wait language semantics are resolved; compatible targets must provide the specified monotonic wall-clock `@second` and separate Processor Yield operation.
+The Task / Task Instance / Worker cardinality, Master-controlled assignment, compile-time modified-variable save set, shared context switching and vanilla dispatcher Yield are ACCEPTED at the architecture level in ADR-0016. Remaining compiler/RTOS implementation and target validation work stays PROPOSED until its own acceptance gates pass.

@@ -1,17 +1,22 @@
 # ADR-0003: Static/dynamic task semantics
 
-**Status: ACCEPTED. Static clone capacity OPEN.**
+**Status: SUPERSEDED IN PART by [ADR-0016](0016-task-instance-worker-context.md).**
 
-## Decision
-Static task is pinned, unsplittable and keeps context resident across Yield. Dynamic task saves/restores full context at each Yield and may split into sequential continuation segments. threadCount is independent instance count. Native Object use forces static.
+## Retained decisions
 
-## Reason
-Dynamic context must be serializable through numeric shared memory. Native game Object references are bound to a concrete game/processor context and cannot safely be copied as raw memory values.
+- Static tasks are unsplittable and remain processor-affine.
+- Dynamic tasks may be divided into a sequential continuation-segment chain.
+- Native Mindustry Object use promotes a Task to static because native Object references cannot be copied as raw numeric shared-memory values.
+- Segments of one Task Instance are never concurrent.
 
-## Alternatives
-- Split all tasks — rejected because static tasks cannot be moved/split.
-- Treat segment count as threadCount — rejected because segments are sequential while task copies are independent.
-- Serialize native Object — rejected because pointer/value serialization does not preserve live game object identity.
+## Superseded decisions
 
-## Cost/risk
-Dynamic incurs memory and dispatch overhead. Static consumes resident capacity and cannot load-balance by migration. Static clone semantics need validation on real processors.
+The earlier interpretation of `threadCount` as Task Instance count, one resident program copy per static instance, and static Yield without context switching is no longer normative. The accepted model distinguishes Task, Task Instance and Worker:
+
+- `threadCount` is the requested Worker count for a Task.
+- Task Instances are created independently by start/spawn and each owns a context.
+- A Worker is one processor or a processor group; it can load contexts of different instances at different times.
+- Master Kernel assigns instances to Workers. Workers do not claim work.
+- Every scheduler-visible Yield persists all compiler-derived modified serializable variables and returns to the Worker dispatcher.
+
+See ADR-0016 and `docs/runtime/task-model.md` for the normative model. Native Object state remains processor-affine; per-instance Object-context multiplexing is OPEN.

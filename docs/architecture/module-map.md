@@ -17,18 +17,18 @@
 | Compiler frontend | нормализация и typed IR | Block Environment + graph + contracts | AST / TypedModel |
 | IR and async lowering | HIR, state machines, continuation and frame layout | AST / TypedModel | L0–L8 typed artifacts |
 | Yield Inserter | safe-point analysis and automatic yield lowering | CFG + effects + budget config | ContinuationIR |
-| Task splitter | безопасные границы и fit | ContinuationIR + processor profile | sequential segments + execution manifest |
-| Task splitter | безопасные границы и fit | IR + processor profile | sequential segments |
-| Placement planner | назначение задач/сегментов/instances | split plan + load model | processor allocation |
+| Task splitter | безопасные границы, greedy partition с обратной связью и fit | ContinuationIR + processor/Worker-group profiles | sequential segments + execution manifest |
+
+| Placement planner | формирование Worker/Worker-group pool и назначение READY Task Instances | split plan + processor profiles + load model | Worker allocation + processor groups |
 | Scheduler generator | queues, task states, dispatch | deployment plan | scheduler MLOG units |
-| Master generator | boot, inventory, watchdog, lifecycle | cluster contract | master program |
-| Slave generator | execute segment, report load/heartbeat | worker assignment | slave program |
+| Master generator | boot, inventory, watchdog, Task Instance lifecycle and sole Worker assignment | cluster + lease/dispatch contract | Master Kernel program |
+| Worker generator | load Task Instance context, execute assigned continuation, save may-write set, report outbox and run dispatcher | Master-owned Worker inbox assignment | Worker program / Worker-group members |
 | Firmware pipeline | проверка и упаковка firmware | firmware MLOG | firmware output |
 | Asset pipeline | raw draw source → points/commands | source assets | hashed compiled assets |
 | Diagnostics | stage diagnostics and source mapping | stage outputs | console records |
 | Debug bridge | host/game transport | Agent API requests | responses/events |
 | Agent API | stable debug operations | typed request | typed result/event |
 | Build manager | incremental graph/cache/output commit | hashes and stage outputs | build/out |
-| Execution-thread manifest | полное описание threads/instances/segments/placement | verified build + placement plan | build/execution-threads.json |
+| Execution manifest | Task/Task Instance/Worker allocations, assignments, contexts, segments and continuation links | verified build + placement plan | build/execution-threads.json |
 
 Scheduler, master and slave are separate generators and source directories. Они используют общие протоколы, но не импортируют реализацию друг друга. Firmware pipeline не является частью kernel. Agent API не зависит от compiler UI. Command registry schema используется editor/compiler/debug, но registry core не реализует транспорт.

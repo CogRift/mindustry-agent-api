@@ -1,56 +1,38 @@
 # ADR-0011: Mlogly wait clock and polling lowering
 
-**Status: PROPOSED. Not accepted and not implemented.**
+**Status: ACCEPTED for language semantics and vanilla MLOG lowering. Target timing/performance validation remains OPEN.**
 
 ## Context
 
-Mlogly needs serializable wait semantics that work for both static and dynamic tasks. Native Mindustry WaitI retains hidden executor state and is not suitable as the common Mlogly wait representation.
+Mlogly needs explicit wait semantics that support context switching, compiler-generated safe points and vanilla Mindustry execution. Native Mindustry `WaitI` retains hidden executor state and is not used.
 
-## Proposed decision
+## Decision
 
-- Mlogly never emits native `WaitI` anywhere in generated output. Processor Yield is a separate typed operation requiring its own target-supported primitive.
-- `wait(duration)` captures `deadline = @second + duration` once at entry and completes at the first check where `@second < deadline` becomes false. Comparison is floating-point, operands are double-valued.
-- All polling intervals use fractional seconds; the external condition polling field is `waitUntilPollSeconds`, not `waitUntilPollTicks`.
-- L1 rejects durations not proven finite and nonnegative with `WAIT_DURATION_NOT_FINITE`; zero is valid and completes immediately. L8 warns `WAIT_EXCEEDS_PRACTICAL_HORIZON` when duration exceeds `compiler.conf.maxPracticalWait`.
-- Dynamic task waits save deadline + resumeContinuationId, enter WAITING_TIMER and are not dispatched before the deadline.
-- Static task waits execute explicit Processor Yield at every polling-loop backedge. The task remains resident and resumes from its processor-local `@counter` on the next execution slice; there is no frame save, migration or RTOS scheduling. Dynamic tasks additionally save the frame, perform RTOS Yield and may sleep in the timer queue.
-- The Mlogly language contract defines `@second` as a double-valued wall-clock source with tick-granularity observation and ±1 tick accuracy; it continues while the game is paused. The target must expose a conforming provider under the Mlogly `@second` symbol.
+- Mlogly never emits native `WaitI`.
+- Both timed and condition waits lower to explicit polling state machines.
+- A polling safe point persists the compiler-derived modified-variable write set and control state, publishes the Worker's result, then transfers control to the embedded Worker dispatcher using ordinary MLOG control flow.
+- No mod-provided Processor Yield instruction/capability is required. A plain cyclic jump is not a Yield: the save/commit/dispatch handoff must occur before the dispatcher entry.
+- `@second` is a double-valued simulation clock with tick granularity. It advances with simulation and pauses when the game is paused. Wait deadlines therefore do not elapse while the game is paused.
+- `wait(duration)` captures `deadline = @second + duration` once on entry and completes on the first check for which `@second < deadline` is false. Observation accuracy is ±1 simulation tick (nominally ≈16.7 ms at 60 ticks/s).
+- L1 rejects negative, non-finite or not-provably-finite durations with `WAIT_DURATION_NOT_FINITE`; zero is valid and completes immediately. L8 warns when a statically known duration exceeds `maxPracticalWait`.
+- Long-wait diagnostics cover both per-iteration execution cost and total expected `@ipt` consumption, using thresholds from `compiler.conf`.
+- Nested wait sites have distinct stable deadline slots.
+- `wait until(condition)` reads a versioned snapshot. Effectful conditions are allowed and are re-evaluated on every poll; their results must not be cached across polls.
+- Condition poll period defaults to one simulation tick. Precedence is per-pass configuration → project `compiler.conf` → built-in default.
 
-## Important upstream correction
+## Vanilla dispatcher lowering
 
-Important target compatibility note: current stock Mindustry upstream calculates its built-in `@second` as `state.tick / 60f`; `state.tick` is a double accumulator and is advanced only in the non-paused game-update branch. Therefore the stock built-in has double numeric representation but simulation-clock pause behavior; it does not satisfy the Mlogly wall-clock-while-paused contract by itself. A clock-provider adapter/mod capability must expose the required wall-clock value under the Mlogly `@second` alias. The language decision is resolved; provider conformance is an implementation requirement, not an open semantic choice.
+The generated Worker image contains a dispatcher entry that reads only its Master-owned inbox. A wait loop's safe point saves the instance state, publishes the result/outbox sequence, and jumps to that dispatcher. The Master Kernel later selects the next ready instance/continuation and writes the assignment into the Worker inbox. The dispatcher resumes only the assignment addressed to that Worker and validated against the current epoch/lease.
 
-References:
-- [GlobalVars.java](https://github.com/Anuken/Mindustry/blob/master/core/src/mindustry/logic/GlobalVars.java)
-- [Logic.java](https://github.com/Anuken/Mindustry/blob/master/core/src/mindustry/core/Logic.java)
-- [LogicBlock.java](https://github.com/Anuken/Mindustry/blob/master/core/src/mindustry/world/blocks/logic/LogicBlock.java)
-
-The language contract documents accuracy as ±1 tick (≈16.7 ms at nominal 60 ticks/s). L1 rejects duration not proven finite and nonnegative; L8 warns above maxPracticalWait. Each nested wait has a distinct, non-reused deadline slot. Target adapter conformance and live-game accuracy remain acceptance checks.
+The jump is an internal handoff to the dispatcher, not a hardware yield instruction. Native `WaitI`, `wait 0`, and mod-only processor-yield opcodes are not fallbacks.
 
 ## Trade-offs
 
-- Loss: static tasks execute one deadline check and a Processor Yield per polling slice instead of a native timed wait; generated check/yield instructions consume measured per-slice budget.
-- Gain: wait has an explicit CFG/state-machine representation, deterministic deadline capture and a serializable continuation for dynamic tasks.
-- Loss: a wall-clock deadline may expire while the game is paused; on resume the wait may already be complete.
-- Gain: elapsed real time remains consistent across game pause/resume.
-- Loss: in-flight duration cannot be changed by updating the source variable.
-- Gain: deadline remains deterministic and serializable.
+- Polling and context handoff consume generated instructions and shared-memory bandwidth.
+- Simulation-time semantics mean waits stop progressing during game pause.
+- Persisting all modified variables can write a conservative superset when a conditional branch did not execute; this favors correctness and deterministic context switching over minimum writes.
+- Versioned snapshots provide consistent condition reads at the cost of memory and publication overhead.
 
 ## Required validation
 
-Verify the Mlogly wall-clock provider advances during pause; measure double-valued deadline precision and ±1 tick observation, fractional deadlines, L1 duration rejection, L8 horizon warning, one static polling check per Processor Yield slice, dynamic timer queue dispatch, nested non-aliased wait slots and maximum practical horizon. Verify Processor Yield support for every target profile.
-
-## Acceptance gate
-
-Pin the supported Mindustry source/build, verify every wait boundary in live game, and approve measured accuracy/resource bounds before changing status to ACCEPTED.
-
-
-## Closed duration and nested-wait rules
-
-- The deadline is computed once on entry using double arithmetic.
-- Language accuracy is ±1 processor tick (≈16.7 ms at 60 ticks/s).
-- Negative, non-finite or not-provably-finite duration is rejected by L1 with `WAIT_DURATION_NOT_FINITE`; zero is immediate completion.
-- L8 emits `WAIT_EXCEEDS_PRACTICAL_HORIZON` when the configured `maxPracticalWait` is exceeded.
-- Nested wait sites each receive a dedicated stable frame slot; no cross-site aliasing/reuse is allowed.
-
-These semantics are closed as a PROPOSED language decision. Runtime compatibility with the wall-clock @second contract remains a target implementation/validation requirement.
+Verify double-valued tick observation, pause/resume behavior, deadline capture exactly once, ±1 tick completion bound, nested wait-slot isolation, per-pass poll precedence, effectful condition re-evaluation, versioned snapshot consistency, modified-variable save sets, and Worker dispatcher handoff under multiple queued instances. Verify that generated output contains no native `WaitI` and requires no mod-provided Yield primitive.
