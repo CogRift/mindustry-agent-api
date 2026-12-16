@@ -22,7 +22,7 @@
 | Placement planner | формирование Worker/Worker-group pool и назначение READY Task Instances | split plan + processor profiles + load model | Worker allocation + processor groups |
 | Scheduler generator | queues, task states, dispatch | deployment plan | scheduler MLOG units |
 | Master generator | boot, inventory, watchdog, Task Instance lifecycle and sole Worker assignment | cluster + lease/dispatch contract | Master Kernel program |
-| Worker generator | load Task Instance context, execute assigned continuation, save may-write set, report outbox and run dispatcher | Master-owned Worker inbox assignment | Worker program / Worker-group members |
+| Worker generator | static: retain one resident instance; dynamic: load assigned same-Task context, execute continuation, save may-write set; report outbox | Master-owned Worker inbox assignment + boundTaskId | Worker program / Worker-group members |
 | Firmware pipeline | проверка и упаковка firmware | firmware MLOG | firmware output |
 | Asset pipeline | raw draw source → points/commands | source assets | hashed compiled assets |
 | Diagnostics | stage diagnostics and source mapping | stage outputs | console records |

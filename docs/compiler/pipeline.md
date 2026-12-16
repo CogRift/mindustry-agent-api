@@ -8,7 +8,7 @@ Mlogly uses a project-configured, data-driven pass graph. The project stores the
 
 - [L0–L8 stage contracts](ir/L0-L8.contracts.md) — typed input/output artifacts, preconditions, postconditions and per-stage checks.
 - [Cross-stage invariants](ir/invariants.md) — source mapping, determinism, effects, CFG, continuation, wait, safe-point and graph invariants.
-- [Proposed compiler/runtime contracts](proposed-contracts.md) — project pipeline graph, Block Environment, async lowering, Task Instance context frame, Worker-dispatch Yield Inserter, Task Splitter, execution manifest, runtime and Agent API.
+- [Proposed compiler/runtime contracts](proposed-contracts.md) — project pipeline graph, Block Environment, async lowering, dynamic Task Instance context frame, static Task data allocation, execution-class-specific Yield Inserter, Task Splitter, execution manifest, runtime and Agent API.
 - [Architecture readiness and acceptance plan](architecture-readiness.md) — readiness gate, trade-offs, live-game validation, anti-patterns and implementation-readiness gates.
 
 ## Logical stage map
