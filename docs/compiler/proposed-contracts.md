@@ -235,13 +235,15 @@ L_after:
 
 Для static-задачи safe point внутри wait обязательно выполняет Processor Yield: он завершает текущую порцию исполнения MLOG, но не сохраняет dynamic frame, не мигрирует задачу и не передаёт владение RTOS scheduler. После следующего processor execution slice выполнение продолжается с сохранённого `@counter`, выполняется следующая проверка deadline. Поэтому polling-цикл не прокручивается до исчерпания всего `@ipt` allowance за один update; обычно получается одна проверка за slice. Точное число инструкций зависит от backend lowering и target primitive.
 
-Для dynamic-задачи safe point также выполняет Processor Yield, а затем сохраняет deadline и logical continuation и передаёт владение RTOS:
+Для dynamic-задачи RTOS Yield сохраняет deadline и logical continuation, публикует WAITING_TIMER и завершает worker execution через Processor Yield как последнюю инструкцию handoff:
 
 ```text
 L_resume:
   ctx.wait.deadline = tmpDeadline
   ctx.resumeContinuationId = continuationId(L_check)
-  call rtos_yield
+  frame.write(clock, ctx.wait)
+  publish WAITING_TIMER(deadline)
+  ProcessorYield  // terminal instruction of the RTOS handoff
 ```
 
 Scheduler помещает instance в `WAITING_TIMER(deadline)` и не диспатчит его до достижения deadline по wall-clock `@second`, даже если game simulation paused. Для condition polling аналогично используется `WAITING_CONDITION(nextPollDeadline)`. Если во время pause processor не исполняет MLOG, просроченный wait становится READY и завершается на первом доступном execution slice после resume.
@@ -423,7 +425,7 @@ Slot allocation — compile/deployment phase. Для каждой копии п�
 
 Program-size limit — максимальное число инструкций в загруженном MLOG image. Runtime throughput — число инструкций, которое processor исполняет за simulation tick, задаваемое его @ipt/processor profile. Это разные ресурсы и разные измерения; Task Splitter не должен путать размер MLOG с объёмом исполнения за тик.
 
-Static wait содержит короткий код, поэтому сам по себе почти не увеличивает program-size limit. Но его polling loop может непрерывно расходовать доступный runtime throughput: в актуальном upstream LogicBlock execution loop вызывает executor.runOnce(), пока accumulator позволяет исполнить инструкцию, и останавливается раньше только при executor.yield. Поэтому оценка «две инструкции на тик» неверна как общая модель использования ресурса. Для длительного static wait нужно измерять фактическое количество исполнений и долю доступного @ipt. Dynamic wait, помещённый в timer queue, не должен spin-исполняться на протяжении ожидания.
+Static wait содержит короткий MLOG image и на каждой неистёкшей проверке выполняет ограниченный polling pass, заканчивающийся Processor Yield. Он расходует инструкции только в пределах этого pass/execution slice, а не прокручивает цикл до исчерпания всего @ipt allowance за один update. Cost model учитывает размер generated image отдельно от числа инструкций одного polling pass и частоты этих pass. Dynamic wait в WAITING_TIMER не диспатчится до deadline и не расходует worker execution throughput во время ожидания.
 
 ### 7.4. Command registry как вход
 

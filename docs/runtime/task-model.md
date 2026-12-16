@@ -114,3 +114,8 @@ On reconciliation after worker/master loss, an old RUNNING assignment is replaye
 ## Sectioned dynamic frame — PROPOSED
 
 Dynamic contexts use the sectioned, independently versioned frame defined in [frame-schema.md](frame-schema.md). Page size is configured by `sharedMemory.pageCells` in Cell-capacity units. The scheduler validates header schemaVersion, capabilityFlags and required sectionVersion values before restore. Page references are logical frameRef values, not processor-local link indexes. Frame writes are owned by the instance; the scheduler is a read-only header consumer. Page sizing, migration, compression, liveness and zeroing rules are specified in that canonical document.
+
+
+## Processor Yield inside wait — PROPOSED
+
+Every compiler-generated timed/condition polling backedge ends with an explicit Processor Yield operation. A static task keeps its resident executor and resumes from its processor-local `@counter` on the next execution slice. A dynamic task performs the RTOS frame/queue handoff first and uses Processor Yield as the terminal MLOG instruction of that handoff. A plain `jump` never substitutes for Processor Yield. The target must advertise a supported primitive; otherwise compilation/deployment fails with `PROCESSOR_YIELD_UNSUPPORTED`.

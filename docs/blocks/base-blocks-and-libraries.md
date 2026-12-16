@@ -231,7 +231,7 @@ The manifest declares candidate safe-point boundaries; it cannot force a yield w
 | Spawn bullet/unit/wave, explosion, world mutation | Native world-operation lowering | nonIdempotentWrite unless registry proves otherwise | afterCommit; no replay after ambiguous commit |
 | Draw / marker / flush | Buffer and native draw command lowering | Registry-defined; flush can be externally observable | Preserve buffer order; afterCommit after flush |
 | Print / format / message flush / locale output | Text-buffer and output lowering | Registry-defined; output side effects are not assumed replay-safe | afterCommit after flush |
-| Sound/music | Registry-defined; conservative nonIdempotentWrite default | afterCommit after command completion |
+| Sound/music | Native audio command lowering | Registry-defined; conservative nonIdempotentWrite default | afterCommit after command completion |
 | Sync/client data | Native sync/client command lowering | Registry-defined | afterCommit at the declared protocol commit boundary |
 | Library function/intrinsic | Expand or call according to export descriptor | Transitive join of implementation effects | Inherit safe points and serializer constraints |
 
