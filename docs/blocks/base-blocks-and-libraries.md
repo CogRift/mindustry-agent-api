@@ -117,7 +117,7 @@ blocks:
 
 ### safePointAfter policy
 
-- `always`: a candidate scheduler-visible Worker-dispatch Yield immediately after the block, unless inside an indivisible lowering group.
+- `always`: a candidate execution-class-specific safe point immediately after the block, unless inside an indivisible lowering group; static retains its dedicated instance, dynamic may persist/switch contexts.
 - `afterCommit`: only after an externally visible effect has completed/committed.
 - `never`: no safe point immediately after this block; it remains inside an indivisible/protected region.
 - `conditional`: Yield Inserter decides using CFG, budget, liveness, serializers and exception-region constraints.
@@ -128,7 +128,7 @@ Defaults:
 - `blocking` → `afterCommit`; wait/yield have their own explicit suspension lowering.
 - `throws` → `never` at the throw operation itself unless its effect is committed; loop-safe Yield points remain allowed inside active try/catch/finally when the exception/control state is persisted.
 
-The manifest declares candidate safe-point boundaries; it cannot force a Yield where CFG/effect ordering/context-save/exception-region proof forbids one. Compiler-generated potentially unbounded loops and wait polling loops have mandatory Worker-dispatch Yield on their backedges independently of ordinary post-effect boundaries. Yield persists the compiler-derived may-write set, publishes the Worker outbox result and transfers to the embedded dispatcher using vanilla MLOG control flow.
+The manifest declares candidate safe-point boundaries; it cannot force a Yield where CFG/effect ordering/context/exception-region proof forbids one. Compiler-generated potentially unbounded loops and wait polling loops have mandatory execution-class-specific Yield on their backedges. Static safe points retain the same processor-resident Task Instance and never serialize its context or release its Worker. Dynamic safe points persist the compiler-derived may-write set and control state, publish the Worker outbox result and return to the embedded dispatcher using vanilla MLOG control flow.
 
 ### Block-family lowering / effects / safe-point map
 
@@ -139,15 +139,15 @@ The manifest declares candidate safe-point boundaries; it cannot force a Yield w
 | Global/super variable access | Shared-memory read/write protocol | readOnly for read; idempotentWrite or nonIdempotentWrite per descriptor | always for read; afterCommit for write |
 | Cell/bank read | Bounds-checked memory read lowering | readOnly | always after complete read |
 | Cell/bank write | Bounds-checked memory write lowering | idempotentWrite only if overwrite semantics prove it; otherwise nonIdempotentWrite | always if idempotent; afterCommit otherwise |
-| If/switch/loop/break/continue | Explicit CFG branches and backedges | pure unless body has effects | conditional; every potentially unbounded backedge has mandatory Worker-dispatch Yield |
-| Function call/return | Call frame and continuation lowering | Transitive join of callee effects | Conditional on live state/serializers; inherit callee safe points |
-| wait(duration) | Capture double simulation-clock deadline once; compare `@second < deadline` | blocking | Save modified context and perform Worker-dispatch Yield on every polling-loop backedge for both execution classes |
-| wait until(condition) | Versioned snapshot + explicit condition re-evaluation | blocking + condition-read effects | Save modified context and perform Worker-dispatch Yield on every poll; effectful condition is re-run each poll |
-| yield | Persist compiler-derived may-write set + continuation/control state; publish Worker outbox; jump to embedded dispatcher | blocking | always; same context-switch protocol for both execution classes |
+| If/switch/loop/break/continue | Explicit CFG branches and backedges | pure unless body has effects | conditional; every potentially unbounded backedge has mandatory Yield; static remains on its dedicated instance, dynamic saves context |
+| Function call/return | Static processor-resident call state; dynamic serializable call frame/continuation | Transitive join of callee effects | Conditional; dynamic call state must be serializable across Yield, static remains resident |
+| wait(duration) | Capture double simulation-clock deadline once; compare `@second < deadline` | blocking | Yield on each polling backedge; static retains same resident instance with no context save, dynamic persists may-write set/control and returns to same-Task dispatcher |
+| wait until(condition) | Versioned snapshot + explicit condition re-evaluation | blocking + condition-read effects | Yield on every poll; static remains on its dedicated instance, dynamic saves may-write set/control and may schedule another instance of the same Task |
+| yield | Static: retain processor-resident execution state. Dynamic: persist compiler-derived may-write set + continuation/control state; publish Worker outbox; jump to embedded dispatcher | blocking | always; static never switches instance, dynamic may multiplex only same-Task instances |
 | spawn | Allocate/init/publish instance record and enqueue READY | nonIdempotentWrite | afterCommit only after the child record is completely published |
-| join | WAITING_JOIN state and child completion checks | blocking; throws if child failure is propagated | Mandatory context-save + Worker-dispatch Yield; applies to both execution classes |
+| join | WAITING_JOIN state and child completion checks | blocking; throws if child failure is propagated | Mandatory Yield; static keeps its dedicated instance resident, dynamic saves context and yields to same-Task dispatcher |
 | cancel/stop | Version-validated lifecycle transition and cleanup | idempotentWrite when repeated request is safe; throws if cleanup fails | afterCommit after cleanup/finally completes |
-| try/catch/finally/raise | Explicit exception state and continuation branches | throws; body effects are preserved | raise is not itself a safe point; Yield is allowed only at compiler-proven loop-safe boundaries with handler/pending/finally state persisted |
+| try/catch/finally/raise | Explicit exception state and continuation branches | throws; body effects are preserved | raise is not itself a safe point; loop-safe Yield preserves handler/pending/finally state (resident for static, serialized for dynamic) |
 | Sensor/radar/lookup/fetch/query | Native command descriptor lowering | Registry-defined; commonly readOnly | after completed read; external wait polls at configured interval |
 | Building control/config/property write | Native control command lowering | idempotentWrite or nonIdempotentWrite per command descriptor | afterCommit |
 | Unit control/locate/bind | Native unit command lowering | Registry-defined; control writes are not assumed pure | Descriptor-defined; preserve native Object affinity |
