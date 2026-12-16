@@ -99,7 +99,7 @@ Page allocator metadata/free-space accounting is separate from task frame sectio
 4. The compiler computes a separate **restore/read set** for each continuation. It may use liveness to load only values required for resumption. Liveness must not omit previously modified values from persistent context or shrink the may-write set.
 5. `locals` describes the Task Instance's persistent serializable variables, not merely the locals live immediately after the current Yield. Uninitialized values use schema-defined validity/tag state.
 6. Native Mindustry Object references (Building, Unit or other live Object values) are never serialized as raw pointers or numeric payloads. Object-bearing Tasks are static and therefore do not use this dynamic frame; their Object state remains in the dedicated processor-resident execution state of their exclusive Worker.
-8. Every serialized user/library value has an explicit serializer and storage descriptor. Missing/unsupported serializers are compile-time errors before frame allocation.
+7. Every serialized user/library value has an explicit serializer and storage descriptor. Missing/unsupported serializers are compile-time errors before frame allocation.
 9. Every wait node has its own stable slot keyed by `waitNodeId`; nested wait slots do not alias.
 10. Released or unused numeric slots are zeroed before page reassignment. Null-like values use schema-defined validity/tag fields; native null pointers are never stored.
 

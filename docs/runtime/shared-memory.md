@@ -45,25 +45,28 @@ Canonical address — (logicalMemoryId, physicalKind, index). Bank index 0–511
 
 **Master Kernel — единственный assignment authority и writer:**
 - scheduler queues, dispatch slots, Worker inboxes, Worker allocation records, lease/epoch and assignment generations;
-- выбирает наименее загруженный совместимый Worker для READY Task Instance;
-- публикует assignment только в inbox выбранного Worker.
+- закрепляет каждый Worker за одной Task definition;
+- для static Task назначает ровно один dedicated Worker на каждый активный Task Instance и сохраняет эту привязку на весь срок жизни instance;
+- для dynamic Task выбирает Worker только из пула этой Task и публикует туда assignment для READY instance.
 
 **Worker ownership:**
 - каждый Worker — writer только своего result/telemetry outbox;
 - Worker не claim-ит общую очередь, не делает work stealing и не назначает себе Task Instance;
-- Worker, пока назначен на Task Instance, является единственным writer его контекста;
-- после Yield Worker сохраняет compile-time may-write variable set и control state, публикует результат, переходит к embedded dispatcher. Master затем решает следующее назначение.
+- Worker никогда не исполняет другую Task definition;
+- static Worker закреплён за одним instance и не переключается на другую Task или instance; его execution context остаётся processor-resident и не сохраняется в frame;
+- dynamic Worker может последовательно обслуживать несколько instances только своей Task; после dynamic Yield он сохраняет may-write set/control state и возвращается к dispatcher;
+- static Worker может писать свою Task data allocation (например fixed-size local arrays), но это не context-frame save.
 
-**Task Instance context ownership:**
-- context принадлежит Task Instance, а не Worker;
-- одна Task Instance может быть активна максимум на одном Worker одновременно;
-- один Worker обслуживает максимум одну Task Instance context в один момент, но может переключаться между несколькими instances последовательно;
-- Master читает стабильные identity/continuation metadata, но не пишет пользовательские variable sections;
-- контекст может быть восстановлен другим совместимым Worker только после завершённого handoff и проверки class, serializers, links и affinity.
+**Memory ownership:**
+- static Task data region принадлежит паре `taskId + instanceId`; backing values fixed arrays хранятся непосредственно в этом регионе;
+- dynamic continuation context принадлежит Task Instance и содержит serializable locals/control state для multiplexing/migration;
+- Master читает стабильные identity/continuation metadata, но не пишет пользовательские данные Task или dynamic context sections;
+- статический и динамический виды allocation не alias-ят один и тот же live range.
 
 Version/sequence/epoch отбрасывают stale messages, но сами по себе не создают CAS или атомарность. Mailbox reuse разрешён только после подтверждения потребления предыдущего результата. Queue-full применяет backpressure; in-flight records не перезаписываются.
 
-См. [Task / Task Instance / Worker architecture](../architecture/adr/0016-task-instance-worker-context.md) и [coordination proposals](../architecture/proposals/coordination-and-failover.md).
+См. [Task / Task Instance / Worker architecture](task-model.md), [RTOS kernel contract](../rtos/kernel-contract.md) и [coordination proposals](../architecture/proposals/coordination-and-failover.md).
+
 
 ## Master lease, epoch and quorum
 
