@@ -13,8 +13,9 @@ Mlogly — проектируемая веб-IDE, компилятор и ген
 - Один проект — один ZIP VFS. IDE не хранится внутри проекта.
 - Blockly MIPS — визуальный исходник. CodeSpace объединяет задачи и global-переменные.
 - Library — каталог с несколькими MIPS-модулями, экспортами блоков, функций и типов.
-- Static task не делится; dynamic task может делиться на последовательные сегменты. Обе execution class сохраняют изменённые переменные Task Instance и control state на каждом scheduler-visible Yield.
-- threadCount — число выделяемых Worker ресурсов, а не число Task Instances или сегментов. Task Instances создаются отдельно; Master Kernel назначает их на наименее загруженные совместимые Workers.
+- Static task не делится: один Worker закреплён за одним экземпляром, его execution context остаётся processor-resident и не сохраняется на Yield. Fixed-size local arrays хранятся в выделенной Task memory.
+- Dynamic task сохраняет/восстанавливает изменённый context на Yield и может делиться на последовательные сегменты; один Worker multiplex-ит только instances своей Task.
+- threadCount — число выделяемых Worker ресурсов, а не универсальное число Task Instances или сегментов. Static instance требует dedicated Worker; dynamic instances создаются отдельно.
 - Любая переменная с нативным Mindustry Object-типом автоматически переводит задачу в static.
 - Переменные имеют уровни super, global и local; тип выводится из присваиваний и контрактов блоков.
 - Cell (64) и bank (512) — физические формы общей shared-memory модели.

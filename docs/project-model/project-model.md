@@ -17,7 +17,7 @@ Blockly workspace и namespace, объединяющий несколько task
 Отдельный запущенный экземпляр Task с уникальным `instanceId`, lifecycle state, continuation и независимым context. Context принадлежит Task Instance, а не Worker; разные instances не разделяют local state.
 
 ## Worker
-Исполнительный ресурс, состоящий из одного processor или processor group, определённой compiler splitting/placement. Master Kernel назначает READY Task Instance на совместимый Worker; Worker исполняет один instance context за раз и может переключаться на другой после Yield.
+Исполнительный ресурс, закреплённый за одной Task definition, состоящий из одного processor или processor group согласно splitting/placement. Worker никогда не исполняет другую Task definition. Для static Task Worker закреплён за единственным Task Instance. Для dynamic Task Worker может последовательно обслуживать несколько instances только своей Task, сохраняя/восстанавливая их context на Yield.
 
 ## Library
 Каталог-пакет с одним или несколькими MIPS-модулями, экспортируемыми функциями, block definitions, type descriptors, dependencies и version metadata. Library добавляет Toolbox category, но не изменяет универсальные base blocks.
@@ -37,11 +37,11 @@ Stable symbol ID, lexical name, scope (super/global/local), inferred type set, m
 ## Инварианты
 
 - CodeSpace владеет global namespace.
-- Task Instance владеет local values и persistent context.
+- Task Instance владеет local values и своей памятью.
 - Project/system deployment владеет super namespace.
-- У каждого Task Instance собственный context независимо от execution class.
-- На Yield compiler-derived may-write set сохраняется в context; restore/read set вычисляется отдельно.
-- Worker исполняет один Task Instance context за раз; один instance не назначается двум Worker одновременно.
+- У dynamic Task Instance есть persistent continuation context. Static execution context остаётся processor-resident и не сохраняется в context frame на Yield.
+- На dynamic Yield compiler-derived may-write set сохраняется в context; restore/read set вычисляется отдельно. Static fixed-size local arrays хранятся в отдельной Task-owned data allocation, не являющейся continuation frame.
+- Worker исполняет один Task Instance за раз; dynamic Worker может последовательно переключаться между instances только своей Task; static Worker закреплён за одним instance на весь срок жизни.
 - Master Kernel является единственным assignment authority; Worker не claim-ят общую очередь.
 - Native Object нельзя помещать в shared memory как pointer; Object-bearing Task остаётся static/processor-affine.
 - Display name может меняться; durable ID не меняется.
