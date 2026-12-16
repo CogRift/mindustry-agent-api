@@ -91,3 +91,21 @@ Yield отдаёт управление RTOS scheduler и фиксирует т�
 - Требование user-authored Yield vs безопасные compiler-generated Yield points.
 - Recovery dynamic context при исчезновении processor после save/до restore.
 - Какие global/super operations имеют определённую атомарность/ordering.
+
+
+## Timer queue, dispatch ownership and reconciliation — PROPOSED
+
+Dynamic waits use the simulation-clock deadline produced by @second. The scheduler records a versioned timer entry containing at least:
+
+- taskId, instanceId and current segmentId;
+- waitKind (timer or condition polling);
+- deadline or nextPollDeadline in fractional seconds;
+- resumeContinuationId and frame schemaVersion;
+- dispatch identity/masterEpoch or equivalent generation;
+- entry state and cancellation/version metadata.
+
+The scheduler does not dispatch a WAITING_TIMER instance before @second reaches its deadline. WAITING_CONDITION uses the configured waitUntilPollSeconds and re-evaluates the condition after each scheduled poll. Pausing the game freezes the underlying simulation clock in the currently inspected upstream Mindustry source; target builds must be verified.
+
+Dispatch assignment ownership remains single-writer: active master writes dispatch slots and scheduler ownership; workers publish to their own inbox/result/telemetry mailboxes. Version fields reject stale messages but do not provide CAS or atomic multi-writer claiming.
+
+On reconciliation after worker/master loss, an old RUNNING assignment is replayed only when its effect set is replay-safe or a checkpoint proves the last committed point. Otherwise the outcome is FAILED/OUTCOME_UNKNOWN; non-idempotent effects must not be duplicated automatically. See [proposed runtime contracts](../compiler/proposed-contracts.md#8-runtime-integration) and [readiness checks](../compiler/architecture-readiness.md#5-live-game-specification-validation).
