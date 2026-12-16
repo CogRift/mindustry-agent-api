@@ -87,9 +87,9 @@ The Yield Inserter needs a machine-readable descriptor for every available block
 | Cell/bank write | Bounds-checked memory write lowering | idempotentWrite only when overwrite semantics prove it; otherwise nonIdempotentWrite | Safe only after complete record write/commit protocol |
 | If/switch/loop/break/continue | Explicit CFG branches and backedges | pure unless body contains effects | Potentially unbounded loop backedges require safe point |
 | Function call/return | Call frame and continuation lowering | Inherits transitive callee effects; throws if applicable | Safe only when call state and live values are serializable; never split inside atomic lowering |
-| wait(duration) | Deadline capture from @second + polling loop | blocking | Contains wait safe point; static path busy-polls, dynamic path may enter WAITING_TIMER |
+| wait(duration) | Deadline capture from @second + polling loop; mandatory Processor Yield on loop backedge | blocking | One yielded polling pass per processor execution slice for static; dynamic additionally enters WAITING_TIMER via RTOS Yield |
 | wait until(condition) | ConditionWait + timed re-evaluation policy | blocking plus condition-read effects | Dynamic WAITING_CONDITION uses waitUntilPollSeconds; external subscription is deferred to v2 |
-| yield | Continuation save + RTOS handoff for dynamic; no-op scheduling boundary for static | blocking | Explicit safe point |
+| yield | Processor Yield for all tasks; dynamic additionally saves continuation + RTOS handoff | blocking | Explicit safe point; static remains resident, dynamic transfers scheduling ownership |
 | spawn | Allocate/publish instance record and enqueue READY | nonIdempotentWrite for creation/publication | Safe only after child record is fully initialized and published |
 | join | WAITING_JOIN state and child completion checks | blocking, throws on failed child if propagated | Mandatory safe point before suspension |
 | cancel/stop | Version-validated lifecycle transition and cleanup | idempotentWrite where repeated request is safe; throws if cleanup fails | Cancellation is observed at next safe point; finally/cleanup must run |

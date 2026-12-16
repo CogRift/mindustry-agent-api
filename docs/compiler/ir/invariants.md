@@ -47,21 +47,21 @@
 
 ## Wait and simulation clock
 
-1. Mlogly wait never emits native `WaitI`.
+1. Timed Mlogly wait never uses native `WaitI` as its timer; a target-supported `wait 0` is permitted only as the separate Processor Yield primitive.
 2. A `wait(duration)` deadline is evaluated once on entry: `deadline = @second + duration`.
 3. Duration must be numeric and finite; negative values are specified as immediate no-op, zero is immediate completion, and NaN/Infinity diagnose `WAIT_DURATION_NOT_FINITE`.
 4. All wait/poll intervals are expressed in fractional seconds; a field named `waitUntilPollTicks` is forbidden in the compiler config contract.
 5. Wait uses the Mindustry simulation clock exposed by `@second`, not host wall-clock. If the underlying simulation tick is paused, the deadline does not advance.
 6. Time precision is target-dependent: nominal cadence, float quantization and game-update scheduling are validated for each supported build.
-7. Dynamic timer waits are scheduler-suspended until deadline; static polling can consume the processor's available per-tick execution allowance.
+7. Every polling-loop backedge has Processor Yield. Static wait therefore yields the current processor execution slice and resumes from resident @counter on the next update; it does not spin through the whole @ipt allowance in one update. Dynamic timer waits additionally enter scheduler WAITING_TIMER until deadline.
 8. Program-image size and per-tick runtime throughput are separate budgets.
 
-**Property tests:** no WaitI reaches backend; mutating a duration source after entry leaves deadline unchanged; pause freezes the deadline if it freezes state.tick; no NaN/Infinity deadline reaches runtime; image-size accounting does not include expected repeated loop executions as generated code length.
+**Property tests:** no timed WaitI reaches backend; zero-duration WaitI is emitted only as a target-approved Processor Yield; every generated polling backedge has exactly the required Processor Yield; mutating a duration source after entry leaves deadline unchanged; pause freezes the deadline if it freezes state.tick; no NaN/Infinity deadline reaches runtime; image-size accounting does not include expected repeated loop executions as generated code length.
 
 ## Effects, safe points and splitting preconditions
 
-1. Safe points are selected only at CFG boundaries proven safe for liveness, effect ordering, serializer availability and exception-region policy.
-2. Every potentially unbounded loop has a safe point on each relevant backedge or fails with `UNBOUNDED_LOOP_WITHOUT_SAFEPOINT`.
+1. Safe points are selected only at CFG boundaries proven safe for liveness, effect ordering, serializer availability and exception-region policy. Every safe point ends the current processor execution slice; dynamic tasks additionally perform RTOS handoff.
+2. Every potentially unbounded loop has a Processor Yield safe point on each relevant backedge or fails with `UNBOUNDED_LOOP_WITHOUT_SAFEPOINT`. A plain jump instruction does not itself satisfy this requirement.
 3. Every wait has an explicit timer/condition continuation transition.
 4. Spawn/join/cancel transitions publish and consume state through the versioned runtime contract.
 5. Splitter is not specified as implementation-ready until cost units distinguish code size, per-tick throughput, RTOS dispatch and save/restore.

@@ -33,7 +33,7 @@ Exact microprocessor measurement primitives must come from game registry. Where 
 
 Scheduler owns task states and queues: CREATED → READY → ASSIGNED → RUNNING → YIELDED/WAITING → READY → COMPLETED, plus STOPPED/FAILED. State transitions are versioned and written only by active master.
 
-For dynamic task: Yield writes a complete continuation record; master assigns the next segment only after validating that continuation and its schema. Another processor may claim no shared slot; it executes only the dispatch assigned to its inbox. For static task: Yield changes scheduling state, but resident context stays on the pinned processor.
+For dynamic task: Yield writes a complete continuation record; master assigns the next segment only after validating that continuation and its schema. Another processor may claim no shared slot; it executes only the dispatch assigned to its inbox. For static task: Processor Yield ends the current MLOG execution slice; resident context and @counter stay in the pinned processor executor. No RTOS frame save or migration occurs. Dynamic task additionally performs RTOS Yield and complete continuation save.
 
 ThreadCount instances have unique instance IDs and independent local contexts. Scheduler can distribute runnable dynamic instances (for example 4/6) according to measured capacity. It does not multiply segment count into instance count.
 
@@ -64,7 +64,7 @@ If fencing cannot be proved, dispatch remains frozen/degraded. Reconciliation of
 
 Dynamic wait uses the @second simulation-clock domain, not host wall time. A timer entry must be versioned and include taskId, instanceId, waitKind, deadline/nextPollDeadline, resumeContinuationId, frame schemaVersion, dispatch identity and cancellation generation. Scheduler must not dispatch WAITING_TIMER before the deadline is reached. WAITING_CONDITION rechecks its condition at waitUntilPollSeconds intervals. Target pause/time behavior must be validated against the supported Mindustry build.
 
-Static wait does not enter the RTOS timer queue: its processor remains pinned and executes the generated polling loop. This can consume the processor's available @ipt throughput while the condition is false.
+Static wait does not enter the RTOS timer queue: its processor remains pinned and executes one generated polling pass per processor execution slice. Yield Inserter puts Processor Yield on the loop backedge; the next check resumes from resident @counter on the next update. Dynamic wait uses RTOS timer queue and is not repeatedly dispatched until the deadline/poll time.
 
 ## Mandatory scheduler telemetry memory fields — PROPOSED
 

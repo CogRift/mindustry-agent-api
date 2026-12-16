@@ -37,12 +37,12 @@ The old coarse `pipeline.md` remains as an introduction and links to the normati
 
 | Decision | Cost / what is lost | Benefit / what is gained |
 |---|---|---|
-| All Mlogly wait lowers to @second polling; native WaitI is never emitted | Static tasks can busy-loop and consume their per-tick execution allowance; dynamic tasks need timer-queue state | One explicit serializable wait model for every task class |
+| All Mlogly timed wait lowers to @second polling; native timed WaitI is not used | Static tasks incur one processor-yielded polling pass per execution slice; dynamic tasks use timer-queue state | One explicit serializable wait model for every task class |
 | wait clock follows @second simulation time, not host wall-clock | Waiting pauses when the game simulation tick is paused; it does not measure real elapsed time | Wait remains aligned with simulation/game time and is independent of host system clock |
 | waitSeconds is captured once on entry | An in-flight wait cannot have its duration changed by mutating the source variable | Deterministic deadline and serializable continuation |
 | Yield inside try is disabled by default | A task cannot cooperatively yield inside that protected region unless opt-in alternate semantics are specified | Default control-flow and exception-region behavior remains explicit |
 | A cold-standby master reserves a processor | One processor is not available for user-task throughput while on standby | Recovery path exists after loss of the active master |
-| Native WaitI is not used | The native wait micro-optimization is unavailable to static tasks | Single Mlogly wait semantics and visible CFG lowering |
+| Native timed WaitI is not used; zero-duration WaitI may implement Processor Yield when target capability permits | Static tasks do not use native timed-wait state; backend must validate zero-wait yield support | Separate, explicit timer semantics and cooperative processor yielding |
 
 The first two rows correct an earlier mistaken description: current upstream @second is derived from simulation state.tick, not JVM Time.time. The game update advances state.tick only while the game is not paused. Verify every supported release before promoting these assumptions from PROPOSED.
 
@@ -75,7 +75,7 @@ These checks are part of specification acceptance, not optional post-implementat
 | T_master_lost | Active/standby master | False-positive/false-negative rates under tick stalls, pause, lag and disconnect |
 | Static resident capacity | Every processor profile | Maximum placeable instance count after full image, RTOS/dispatch and resident-state overhead |
 | Dispatch race safety | Several workers, full inboxes and delayed/stale messages | Confirm single-writer dispatch and mailbox ownership; do not reintroduce a multi-worker CAS-less claim |
-| Static polling cost | Short/long wait, each @ipt profile | Actual instruction-throughput consumed per simulation update and interference with other tasks |
+| Static polling cost | Short/long wait, each @ipt profile | Confirm exactly one polling iteration per execution slice, actual instruction-throughput consumed and interference with other tasks |
 | Dynamic timer wait | Different deadlines and scheduler loads | No spin-dispatch before deadline; correct first dispatch at/after deadline |
 | @second precision | Boundary waits, fractional durations, long sessions, pause/resume | Measured overshoot distribution; target ±1 tick only where empirically supported |
 | Wait edge cases | Negative, zero, NaN, +Infinity, huge finite, nested waits | Defined diagnostics/no-op/immediate completion and frame correctness |
@@ -88,7 +88,7 @@ Three quantities must remain separate:
 2. **Per-tick execution throughput:** instructions executable in one simulation update, based on processor `@ipt` and processor behavior.
 3. **RTOS overhead:** dispatch, save/restore, mailbox and scheduler work, which consumes generated program size and/or runtime throughput according to the actual emitted code.
 
-A static polling wait is a short MLOG image but may continuously consume the processor's per-tick execution allowance because its loop does not call executor yield. A dynamic timer wait should save its state, enter WAITING_TIMER and not be dispatched until its deadline is reached. The Splitter must not model polling's repeated runtime execution as extra generated image length; it must account for it as throughput/utilization cost.
+A static polling wait is a short MLOG image. Its compiler-generated loop backedge must include Processor Yield, ending the current execution slice so the processor does not busy-spin through the full @ipt allowance in one update. A dynamic timer wait additionally saves its state, enters WAITING_TIMER and is not dispatched until its deadline is reached. The Splitter must not model polling's repeated runtime execution as extra generated image length; it must account for it as throughput/utilization cost.
 
 ## 7. Anti-patterns
 
@@ -96,11 +96,11 @@ A static polling wait is a short MLOG image but may continuously consume the pro
 - Do not begin Scheduler before the single-writer dispatch/mailbox and timer-queue contracts are defined.
 - Do not introduce temporary IR structures without a typed boundary and migration/version policy.
 - Do not hardcode commands, costs or effects in compiler passes; use the versioned command registry.
-- Do not mix native WaitI and Mlogly RTOS wait semantics.
+- Do not implement Mlogly timed-wait semantics with native WaitI. A target-approved `wait 0` used solely for Processor Yield is a separate operation and must not carry duration semantics.
 - Do not convert an Object-bearing static task into dynamic merely because no resident slot is available.
 - Do not treat version checking as CAS or claim atomicity in MLOG shared memory.
 - Do not call @counter-delta an exact executed-instruction counter or CPU utilization.
-- Do not assume @second is host wall time or binary64-precision seconds without checking the target source.
+- Do not assume @second is host wall time or binary64-precision seconds without checking the target source. Do not assume a `jump` yields; verify the separate Processor Yield primitive and target capability.
 
 ## 8. Required scope of the next architecture PR
 
