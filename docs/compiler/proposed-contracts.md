@@ -188,19 +188,20 @@ MVP может физически объединить L0+L1 и L5+L6+L7. Стр
 
 Все конструкции Mlogly wait разворачиваются compiler в polling-программу на основе `@second`. Backend не генерирует нативный Mindustry `WaitI`.
 
-Это сознательный trade-off: static-задача теряет эффективность нативного ожидания и во время ожидания может расходовать весь доступный ей instruction-throughput на busy loop. Выигрыш — единая, явная и сериализуемая семантика wait; динамическая задача может сохранить deadline и быть помещена в RTOS timer queue без активного polling до наступления срока.
+Это сознательный trade-off: static-задача не использует скрытое timed-wait состояние нативного WaitI. Yield Inserter добавляет Processor Yield на обратном ребре polling-цикла; проверка повторяется на следующем execution slice. Dynamic-задача дополнительно сохраняет deadline и может быть помещена в RTOS timer queue без повторного dispatch до наступления срока.
+
 
 ### 3.2. Lowering wait(duration)
 
-Каноническая семантика: вычислить absolute deadline один раз на входе, затем проверять игровое время.
+Каноническая семантика: вычислить absolute deadline один раз на входе и затем проверять его сравнением числовых значений double:
 
 ```text
-tmpDeadline = @second + durationExpr
+deadline = @second + durationExpr
 L_check:
-  if @second < tmpDeadline: goto L_resume
+  if @second < deadline: goto L_resume
   goto L_after
 L_resume:
-  <yield-safe-point>
+  ProcessorYield
   goto L_check
 L_after:
   // продолжение после wait
@@ -208,24 +209,17 @@ L_after:
 
 Обязательные правила:
 
-1. Deadline и метки являются compiler-generated и принадлежат текущему task instance. В dynamic frame используется отдельный слот `wait.deadline`.
-2. Имена генерируются детерминированно: `_mly_wait_dl<n>`, `_mly_wait_chk<n>`, `_mly_wait_after<n>`. `n` — локальный стабильный ordinal, а не `@counter`.
-3. `durationExpr` вычисляется ровно один раз при входе в wait. Изменение исходной переменной длительности после входа не меняет уже рассчитанный deadline. Для изменяемого во время ожидания условия используется явный `wait until` или пользовательский цикл.
-4. Единица измерения — дробные секунды игрового времени. Целевое поведение — завершение на первой проверке, где `@second >= tmpDeadline`. При штатном целевом cadence около 60 simulation ticks/s номинальный шаг составляет около 1/60 секунды; фактическая погрешность зависит от cadence обновлений, задержки выполнения processor и точности числового значения. Гарантию «не более ±1 tick» нельзя объявлять без измерений на поддерживаемой версии игры.
-5. `@second` не является host wall-clock. В текущем upstream Mindustry оно вычисляется как `state.tick / 60f`; `@tick` также основан на `state.tick`, а `@time` формируется из `state.tick`, а не из JVM `Time.time`. `state.tick` — float-аккумулятор simulation time, увеличиваемый через `delta * 60f` в игровом update; поэтому `@tick` не следует считать гарантированно целым на каждом update. Сам update пропускается при `state.isPaused()`. Следовательно, при паузе deadline на `@second` тоже не продвигается. Реальный шаг изменения clock определяется cadence/delta игрового update и может быть больше номинального 1/60 s. Источники и версия требуют сверки с фактическим target game build: [GlobalVars.java](https://github.com/Anuken/Mindustry/blob/master/core/src/mindustry/logic/GlobalVars.java), [Logic.java](https://github.com/Anuken/Mindustry/blob/master/core/src/mindustry/core/Logic.java).
-6. В upstream реализации выражение `state.tick / 60f` выполняет float-операцию до записи значения в MLOG numeric variable. Поэтому нельзя автоматически приписывать `@second` точность IEEE-754 binary64 только потому, что MLOG numeric storage использует double. Float quantization растёт с длительностью сессии: около 24 часов шаг представления порядка 7.8 ms, около 36.4 часов — порядка 15.6 ms. Это ориентиры для проверки, не гарантии для каждого target build.
-7. Граничные случаи:
-   - `waitSeconds < 0`: no-op, немедленный выход.
-   - `waitSeconds == 0`: немедленный выход.
-   - `NaN` и бесконечные значения запрещены: L1 выдаёт `WAIT_DURATION_NOT_FINITE`, если конечность выражения не доказуема.
-   - Очень большая, но конечная длительность может привести к практически бесконечному ожиданию. L8 может выдать предупреждение `WAIT_EXCEEDS_PRACTICAL_HORIZON`, если длительность превышает `maxPracticalWait` из `compiler.conf`.
-   - Конечность deadline после сложения также должна быть проверена, если диапазон исходного выражения допускает overflow.
-8. Сравнение использует `<`, не `<=`. Ожидание заканчивается при первой проверке, на которой условие `@second < deadline` ложно.
-9. Вложенные wait получают отдельные deadline slots. Liveness-анализ L4 может удалить слот только если значение не живо ни в одной точке продолжения.
-10. Повторное чтение `@second` может возвращать то же значение в течение одного simulation update; polling не подразумевает, что время меняется после каждой MLOG-инструкции.
+1. `@second` в Mlogly language contract — double-значение монотонного wall-clock в дробных секундах. Оно продолжает увеличиваться во время паузы игры. Это целевой контракт Mlogly runtime/target profile, а не утверждение о неизменённом vanilla Mindustry.
+2. `deadline` вычисляется ровно один раз при входе: `deadline = @second + durationExpr`. Изменение исходной переменной длительности после входа не меняет уже рассчитанный deadline.
+3. Сравнение — floating-point comparison в double domain: `@second < deadline`. Ожидание заканчивается при первой проверке, где сравнение ложно.
+4. Контрактная точность — не хуже ±1 processor tick; для профиля 60 ticks/s это примерно ±16.7 ms. Это свойство языка для совместимых target profiles. Во время паузы wall-clock deadline продолжает истекать; если processor не исполняется, завершение наблюдается на первом execution slice после возобновления.
+5. L1 отклоняет длительность, если она не числовая, не доказуемо конечная или отрицательная. Диагностический код для отрицательных, NaN и infinite значений — `WAIT_DURATION_NOT_FINITE`; diagnostics.details.reason различает `NEGATIVE`, `NAN`, `POSITIVE_INFINITY`, `NEGATIVE_INFINITY` и `NOT_PROVABLY_FINITE`. Ноль разрешён и завершает wait немедленно.
+6. L8 выдаёт предупреждение `WAIT_EXCEEDS_PRACTICAL_HORIZON`, если `duration > maxPracticalWait` из `compiler.conf`. Само значение остаётся допустимым при конечном deadline.
+7. Конечность deadline после сложения также проверяется, если диапазон исходного выражения допускает overflow.
+8. Каждый syntactic wait site получает отдельный стабильный слот deadline, идентифицируемый через `stableNodeId`. Вложенные wait никогда не делят один слот и не переиспользуют слоты друг друга. Повторный запуск того же wait site после завершения предыдущей активации может использовать его собственный слот.
+9. Повторное чтение `@second` в одном processor execution slice может вернуть то же значение. Это не меняет семантику deadline; Processor Yield на обратном ребре обеспечивает следующую проверку на новом slice.
 
-Текущая upstream реализация обновляет `@second` из `state.tick / 60f` в [GlobalVars.update](https://github.com/Anuken/Mindustry/blob/master/core/src/mindustry/logic/GlobalVars.java); `state.tick` продвигается внутри неприостановленного игрового update в [Logic.update](https://github.com/Anuken/Mindustry/blob/master/core/src/mindustry/core/Logic.java). Обе ссылки указывают на upstream `master`; при реализации их необходимо сверить с зафиксированной версией игры/мода.
-
+**Target compatibility note.** В текущем upstream Mindustry `GlobalVars.update()` присваивает `@second` из `state.tick / 60f`, а `Logic.update()` увеличивает `state.tick` только внутри ветви `!state.isPaused()`. Поэтому stock upstream не удовлетворяет wall-clock-through-pause контракту. Mlogly target profile обязан предоставить monotonic wall-clock override/adapter для `@second`; без capability `clock.second.monotonic-wall` target несовместим с этой семантикой и сборка/деплой не должны обещать требуемую точность. Источники stock-поведения: [GlobalVars.java](https://github.com/Anuken/Mindustry/blob/master/core/src/mindustry/logic/GlobalVars.java), [Logic.java](https://github.com/Anuken/Mindustry/blob/master/core/src/mindustry/core/Logic.java).
 
 ### 3.3. wait until(condition)
 
@@ -234,23 +228,25 @@ L_after:
 - Если условие состоит только из чистых чтений известных переменных, compiler создаёт `WAITING_CONDITION` и цикл проверки с safe point.
 - Если условие обращается к внешнему sensor/object, MVP не строит подписку на sensor. Ожидание выполняется polling; подписки subscribe/unsubscribe остаются расширением v2 и потребуют RTOS protocol.
 - Конфигурация периода внешнего polling задаётся в дробных секундах через `waitUntilPollSeconds`, а не в тиках. Рекомендуемое исходное значение для 60-tick/s профиля — `0.0166666667` секунды; целевое значение должно быть согласовано с фактическим профилем игры. Единицы параметра обязаны совпадать с единицами `@second`.
-- Для dynamic task scheduler хранит `nextPollDeadline` и не диспатчит instance раньше наступления этой точки; после dispatch условие проверяется повторно. Для static task safe point не переключает RTOS context, поэтому polling остаётся активным и может потреблять instruction-throughput процессора.
+- Для dynamic task scheduler хранит `nextPollDeadline` в wall-clock domain `@second` и не диспатчит instance раньше наступления этой точки; после dispatch условие проверяется повторно. Для static task Processor Yield завершает текущий execution slice; условие и внешний sensor повторно проверяются на следующем slice, не чаще `waitUntilPollSeconds`.
 
 
 ### 3.4. Safe point внутри wait
 
-Для static-задачи yield-safe-point — no-op. Processor продолжает исполнять polling loop. Это не означает фиксированные две инструкции на тик или одну итерацию на тик: Logic processor исполняет инструкции до исчерпания доступного per-tick allowance, если instruction не вызвала yield. Поэтому статический wait может занять практически весь доступный `@ipt` throughput на каждом simulation update в течение ожидания. Реальная стоимость зависит от processor profile и должна измеряться.
+Для static-задачи safe point внутри wait обязательно выполняет Processor Yield: он завершает текущую порцию исполнения MLOG, но не сохраняет dynamic frame, не мигрирует задачу и не передаёт владение RTOS scheduler. После следующего processor execution slice выполнение продолжается с сохранённого `@counter`, выполняется следующая проверка deadline. Поэтому polling-цикл не прокручивается до исчерпания всего `@ipt` allowance за один update; обычно получается одна проверка за slice. Точное число инструкций зависит от backend lowering и target primitive.
 
-Для dynamic-задачи safe point сохраняет deadline и logical continuation, затем передаёт управление RTOS:
+Для dynamic-задачи RTOS Yield сохраняет deadline и logical continuation, публикует WAITING_TIMER и завершает worker execution через Processor Yield как последнюю инструкцию handoff:
 
 ```text
 L_resume:
   ctx.wait.deadline = tmpDeadline
   ctx.resumeContinuationId = continuationId(L_check)
-  call rtos_yield
+  frame.write(clock, ctx.wait)
+  publish WAITING_TIMER(deadline)
+  ProcessorYield  // terminal instruction of the RTOS handoff
 ```
 
-Scheduler помещает instance в `WAITING_TIMER(deadline)` и не диспатчит его до достижения deadline по `@second`. Для condition polling аналогично используется `WAITING_CONDITION(nextPollDeadline)`. Немедленный повторный dispatch с последующим быстрым yield отвергается как лишний расход instruction-throughput и переключений.
+Scheduler помещает instance в `WAITING_TIMER(deadline)` и не диспатчит его до достижения deadline по wall-clock `@second`, даже если game simulation paused. Для condition polling аналогично используется `WAITING_CONDITION(nextPollDeadline)`. Если во время pause processor не исполняет MLOG, просроченный wait становится READY и завершается на первом доступном execution slice после resume.
 
 ### 3.5. Инвариант L3
 
@@ -258,17 +254,21 @@ Scheduler помещает instance в `WAITING_TIMER(deadline)` и не дис�
 
 ## 4. Контекст динамической задачи
 
+
 ### 4.1. Frame layout
 
-Frame динамической задачи состоит из секций:
+Dynamic frame — секционная, независимо версионируемая структура. Нормативный контракт размещён в [Dynamic task frame schema](../runtime/frame-schema.md).
 
-| Секция | Содержимое | Правило |
-|---|---|---|
-| header | taskId, instanceId, segmentId, resumeContinuationId, schemaVersion | Фиксированные версионируемые поля |
-| locals | live local variables | Определяются liveness-анализом L4 |
-| temps | временные значения, пересекающие Yield | Только live-across-yield |
-| control | loopState[], callStack[], exceptionState, awaitingOp | Только при наличии соответствующих конструкций |
-| clock | wait.deadline, poll.next | Только если есть активное ожидание |
+Краткая модель для L4:
+- обязательные секции: `header` и `locals` (locals может быть пустой);
+- опциональные секции: `temps`, `control`, `clock`, namespace-keyed `extensions`;
+- каждая секция имеет собственный `sectionVersion`; общий `header.schemaVersion` версионирует frame envelope;
+- header включает `taskId`, `instanceId`, `segmentId`, `resumeContinuationId`, `schemaVersion`, `capabilityFlags` и логический page reference `frameBase`;
+- L4 выводит presence опциональных секций из constructs/liveness и устанавливает capabilityFlags;
+- frame размещается в logical shared-memory pages, размер задаётся `compiler.conf.sharedMemory.pageCells` в Cell-capacity units (одна единица = 64 numeric slots);
+- scheduler читает header/section directory для dispatch/compatibility, но секции frame пишет только владеющий instance.
+
+Unknown required sections, несовместимая секция или schema требуют явной ошибки; автоматическая миграция разрешена только для аддитивных изменений с детерминированными defaults. Подробные правила migration, page allocator, compression, zeroing и access API — в canonical frame schema.
 
 ### 4.2. Continuation и @counter
 
@@ -283,10 +283,16 @@ Frame динамической задачи состоит из секций:
 ### 4.3. Liveness, schema и call stack
 
 - Liveness определяет размер frame. Значение, не живое после safe point, в frame не включается.
-- schemaVersion обязателен и относится к точной раскладке frame. Scheduler проверяет совместимость до dispatch/restore; несовпадение выдаёт CTX_SCHEMA_MISMATCH, а не тихо интерпретирует данные по другой схеме.
+- schemaVersion обязателен; каждый секционный layout имеет sectionVersion. Scheduler проверяет schemaVersion, capabilityFlags и версии требуемых секций до dispatch/restore. Слишком новая схема даёт CTX_SCHEMA_TOO_NEW, несовпадение секции — CTX_SCHEMA_MISMATCH.
 - Для функций callStack[] хранит записи вида { returnContinuationId, frameBase }.
 - Рекурсия ограничивается maxCallDepth из compiler.conf. Статически определяемое превышение диагностируется как CALL_DEPTH_EXCEEDED на L8; для динамически неизвестной глубины используется runtime guard. Неограниченная рекурсия запрещена по умолчанию.
 - exceptionState имеет вид { activeTryId, handlerContinuationId, status }. Try/catch lowering использует явные переходы по status; finally оформляется отдельным handler с обязательным re-raise, если исключение явно не подавлено.
+
+
+
+### 4.4. Frame-schema source of truth
+
+L4 consumes the canonical [Dynamic task frame schema](../runtime/frame-schema.md). This compiler document defines when a frame is needed and what values are live; it does not duplicate section layout, schema evolution or physical page allocation. Nested wait sites retain distinct stable frame slots.
 
 ## 5. Automatic Yield Inserter
 
@@ -324,15 +330,15 @@ Yield Inserter — отдельный pass уровня L4 с passId **mly.yield
 
 **Шаг 5 — инструментация.**
 
-- Static task: safe point — no-op либо отладочная yield-hint без RTOS-вызова.
-- Dynamic task: сохранить live frame, записать resumeContinuationId следующей точки и вызвать RTOS yield.
+- Static task: perform Processor Yield; preserve resident executor state and processor-local @counter, with no frame save or RTOS migration.
+- Dynamic task: perform Processor Yield, serialize the live frame, record the next resumeContinuationId and perform RTOS Yield/handoff.
 - Стоимость save/restore/dispatch добавляется к модели стоимости до Task Splitter. Splitter пересчитывает бюджет с учётом этой стоимости.
 
 **Шаг 6 — fairness.** Для цикла с доказанной верхней границей итераций дополнительный safe point может быть опущен, если N × cost(body) меньше maxInstructionsBetweenYields. При conservative safe point ставится всегда.
 
 ### 5.3. Постусловие L4
 
-Для каждого dynamic execution segment количество инструкций между любыми двумя соседними safe points не превышает maxInstructionsBetweenYields после учёта save/restore overhead. L8 проверяет это по окончательному MLOG, а не только по предварительной оценке.
+Каждый потенциально бесконечный loop и каждый polling loop имеет Processor Yield на обратном ребре. Для dynamic execution segment количество инструкций между соседними safe points не превышает maxInstructionsBetweenYields после учёта save/restore/dispatch overhead. L8 проверяет итоговый MLOG. Для static task safe point завершает execution slice, но не создаёт segment/frame.
 
 ## 6. Async-конструкции
 
@@ -359,18 +365,16 @@ Yield Inserter — отдельный pass уровня L4 с passId **mly.yield
 - finally выполняется всегда; после его тела выполняется re-raise исходного исключения, если оно не подавлено явно.
 - Yield внутри try запрещён по умолчанию через allowYieldInsideTry=false. При разрешении yield внутри try исключение может быть обработано только на следующем safe point; это часть выбранной семантики, а не прозрачное продолжение обычного call stack.
 
-### 6.3. Effects-классы
 
-Обязательный минимум:
+### 6.3. Effects taxonomy and registry manifests
 
-- pure;
-- readOnly;
-- idempotentWrite;
-- nonIdempotentWrite;
-- blocking;
-- throws.
+The v1 effect taxonomy is closed: `pure`, `readOnly`, `idempotentWrite`, `nonIdempotentWrite`, `blocking`, `throws`. Primitive block effects come from versioned block-family manifests shipped with the IDE registry, not from compiler hardcoding.
 
-Команды из game registry сопоставляются с effectClass через command-registry.effectMap. Yield Inserter использует effects для безопасных границ; runtime recovery использует их для определения возможности replay.
+Each manifest declares `blockManifestVersion`, `effectSchemaVersion` and for each block: `blockId`, lowering descriptor/ID, input/output types, `effectClass`, `safePointAfter`, serializability, serializer requirements, target capabilities, cost model and optional replay policy.
+
+Composite effects are normalized `effectClasses[]` produced by the versioned join algebra in [effects.join.table.json](effects.join.table.json), explained in [effects.join.table.md](effects.join.table.md). `nonIdempotentWrite` dominates `idempotentWrite` for replay classification; `blocking` and `throws` remain orthogonal traits. A new effect class requires a new effectSchemaVersion.
+
+The safe-point policy values are `always`, `afterCommit`, `never` and `conditional`. Yield Inserter combines this metadata with CFG, liveness, atomic lowering regions, effect ordering and try-region rules; a manifest candidate is not an unconditional insertion command.
 
 ### 6.4. cancel и stop
 
@@ -421,7 +425,7 @@ Slot allocation — compile/deployment phase. Для каждой копии п�
 
 Program-size limit — максимальное число инструкций в загруженном MLOG image. Runtime throughput — число инструкций, которое processor исполняет за simulation tick, задаваемое его @ipt/processor profile. Это разные ресурсы и разные измерения; Task Splitter не должен путать размер MLOG с объёмом исполнения за тик.
 
-Static wait содержит короткий код, поэтому сам по себе почти не увеличивает program-size limit. Но его polling loop может непрерывно расходовать доступный runtime throughput: в актуальном upstream LogicBlock execution loop вызывает executor.runOnce(), пока accumulator позволяет исполнить инструкцию, и останавливается раньше только при executor.yield. Поэтому оценка «две инструкции на тик» неверна как общая модель использования ресурса. Для длительного static wait нужно измерять фактическое количество исполнений и долю доступного @ipt. Dynamic wait, помещённый в timer queue, не должен spin-исполняться на протяжении ожидания.
+Static wait содержит короткий MLOG image и на каждой неистёкшей проверке выполняет ограниченный polling pass, заканчивающийся Processor Yield. Он расходует инструкции только в пределах этого pass/execution slice, а не прокручивает цикл до исчерпания всего @ipt allowance за один update. Cost model учитывает размер generated image отдельно от числа инструкций одного polling pass и частоты этих pass. Dynamic wait в WAITING_TIMER не диспатчится до deadline и не расходует worker execution throughput во время ожидания.
 
 ### 7.4. Command registry как вход
 
@@ -477,7 +481,7 @@ Version используется для обнаружения устаревш�
 
 Transport — сменный adapter (HTTP/WS); core API не зависит от транспорта. Несовместимый apiVersion отклоняется как UNSUPPORTED_API_VERSION до частичного выполнения операции.
 
-MVP minimum включает getCommands, validateCommand, readCell, writeCell, readBank, writeBank, getVar, setVar, pause, resume, restart, trace и buildBlock. Это минимальный обязательный baseline, а не полный перечень возможностей Agent API.
+MVP minimum включает processor discovery/state, commands list/argument metadata/validation, cell/bank read/write, variable get/set, supported object state get/set, processor stop/pause/resume/restart, bounded trace/history, build/upload, debug session, capability negotiation и operation status. Namespaced operation IDs и wire envelope определены в §8.5.
 
 Полный API каталог должен охватывать как минимум следующие домены:
 
@@ -495,6 +499,11 @@ MVP minimum включает getCommands, validateCommand, readCell, writeCell, 
 
 Этот перечень задаёт домены проектирования API. Точные op IDs, payload schemas, permissions/capabilities и error codes должны быть объявлены в отдельном versioned API registry; нельзя считать приведённые домены исчерпывающим списком конкретных операций.
 
+
+## 8.5. Namespaced Agent API v1 wire contract
+
+The normative v1 request/response/event envelopes, operation namespaces, capability discovery, idempotency, timeout/retry behavior, backpressure, command validation, versioning, transport and security are specified in [Debug bridge and Agent API](../debug/agent-api.md). This API contract remains PROPOSED and supplements, rather than reduces, the broad operation inventory in §8.4.
+
 ## 9. Порядок реализации
 
 Последовательность закрытия пробелов:
@@ -511,21 +520,18 @@ MVP minimum включает getCommands, validateCommand, readCell, writeCell, 
 Главный риск порядка реализации: начать Task Splitter или Scheduler до фиксации IR, effects, safe points, frame layout и assignment/claim protocol. В таком случае разбиение и runtime начнут опираться на несовместимые предположения, а последующая переделка затронет сразу несколько уровней. Это ограничение реализации подробно зафиксировано в [критериях архитектурной готовности](architecture-readiness.md).
 
 
-## 10. OPEN: вопросы до перевода в ACCEPTED
+## 10. OPEN: оставшиеся вопросы до перевода в ACCEPTED
 
 1. Уточнить endpoint port representation в edges[]: одна связь должна однозначно называть output-port producer и input-port consumer.
-2. Зафиксировать точную float/number семантику @second и @tick для каждой поддерживаемой версии, включая длительную сессию, паузу и низкий FPS.
-3. Подтвердить границу точности wait: nominal one-tick behavior, фактическое превышение при float quantization и lag.
-4. Уточнить правила доказательства конечности durationExpr и overflow при вычислении deadline.
-5. Определить конкретную сериализацию continuation table и правила совместимости при обновлении MLOG.
-6. Уточнить exception/finally поведение при cancellation и разрешённом yield внутри try.
-7. Зафиксировать timer queue и WAITING_CONDITION protocol с учётом фактических возможностей MLOG.
-8. Согласовать Slot version transitions с действующим single-writer master/worker mailbox contract; не использовать version как замену CAS.
-9. Определить измеряемую стоимость draw и иных специальных команд на живой игре.
-10. Уточнить точные op IDs, capability checks и error schemas расширенного Agent API.
-11. Определить JSON Schema для build/execution-threads.json и его связь с ModuleSet/VerifiedBundle.
-12. Для каждого target processor profile измерить runtime throughput static polling wait; не считать @ipt и generated program-size limit одним бюджетом.
-13. Проверить, насколько стабилен @counter-delta как telemetry signal; он не является прямым счётчиком реально исполненных инструкций.
+2. Определить конкретную сериализацию continuation table и правила совместимости при обновлении MLOG.
+3. Уточнить exception/finally поведение при cancellation и разрешённом yield внутри try.
+4. Зафиксировать timer queue и WAITING_CONDITION protocol с учётом фактических возможностей MLOG.
+5. Согласовать Slot version transitions с действующим single-writer master/worker mailbox contract; не использовать version как замену CAS.
+6. Определить измеряемую стоимость draw и иных специальных команд на живой игре.
+7. Уточнить оставшиеся op IDs, permission/capability binding и provider-specific error details Agent API registry.
+8. Определить JSON Schema для build/execution-threads.json и его связь с ModuleSet/VerifiedBundle.
+9. Каждый target processor profile должен объявить capability `processor.yield`; измерить её стоимость и runtime throughput, не смешивая @ipt и generated program-size limit.
+10. Проверить, насколько стабилен @counter-delta как telemetry signal; он не является прямым счётчиком реально исполненных инструкций.
 
 До закрытия OPEN-вопросов эти пункты остаются PROPOSED и не должны трактоваться как уже реализованные гарантии.
 
@@ -534,3 +540,13 @@ MVP minimum включает getCommands, validateCommand, readCell, writeCell, 
 Контракты каждого уровня и обязательные переходы вынесены в [L0–L8 contracts](ir/L0-L8.contracts.md). Сквозные инварианты и требования к property-тестам — в [IR invariants](ir/invariants.md). Критерии готовности, trade-offs, проверки на реальной игре, анти-паттерны и scope следующего архитектурного PR — в [architecture readiness](architecture-readiness.md).
 
 Все эти документы остаются PROPOSED. Написанный контракт не означает, что соответствующая стадия уже реализована.
+
+
+## 12. Related normative contracts
+
+- Dynamic frame layout, section versions, capability flags, migration, page allocation and ownership: [Frame schema](../runtime/frame-schema.md).
+- Closed effect taxonomy and join algebra: [effects.join.table.json](effects.join.table.json) and its explanation [effects.join.table.md](effects.join.table.md).
+- Block-family manifest and `safePointAfter` policy: [base blocks and libraries](../blocks/base-blocks-and-libraries.md).
+- Transport-neutral Agent API v1: [Debug bridge and Agent API](../debug/agent-api.md).
+
+All additions remain PROPOSED. The wait language semantics are resolved; compatible targets must provide the specified monotonic wall-clock `@second` and separate Processor Yield operation.

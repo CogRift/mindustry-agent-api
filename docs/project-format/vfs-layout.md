@@ -31,6 +31,7 @@
           pipeline.graph.json
           passes/
           schemas/
+            pass-registry.version
       system/
         definitions/
         types/
@@ -69,7 +70,7 @@
 - config/memory/: expected logical memory topology and reservation policy.
 - code-spaces/: user workspaces; each CodeSpace owns tasks and global namespace.
 - libraries/: packages with multiple MIPS modules, exports, types and dependencies.
-- rtos/compiler/: PROPOSED project-owned compiler pipeline composition and per-pass configuration. Pass implementations remain in the IDE registry; see [PROPOSED compiler/runtime contracts](../compiler/proposed-contracts.md).
+- rtos/compiler/: PROPOSED project-owned compiler graph and per-pass configuration. `compiler.conf` includes target clock-provider/capability requirements, `maxPracticalWait`, `sharedMemory.pageCells` (Cell-capacity units per page) and `effectSchemaVersion`; per-pass settings include `passes/mly.frame.compress.conf.json`. Pass implementations, block-family manifests, effect schema and join-table implementation remain in the IDE registry; the project only pins compatible registry/schema versions; see [compiler contracts](../compiler/proposed-contracts.md).
 - system/: system-specific source and definitions. Scheduler belongs under system/rtos; compiler pipeline configuration is separate from scheduler/kernel source.
 - firmware/: ready firmware source, separate from system/kernel.
 - assets/: editable drawing sources and derived outputs.

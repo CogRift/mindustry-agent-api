@@ -95,7 +95,7 @@ Yield отдаёт управление RTOS scheduler и фиксирует т�
 
 ## Timer queue, dispatch ownership and reconciliation — PROPOSED
 
-Dynamic waits use the simulation-clock deadline produced by @second. The scheduler records a versioned timer entry containing at least:
+Dynamic waits use the monotonic wall-clock deadline produced by the Mlogly @second target contract. The scheduler records a versioned timer entry containing at least:
 
 - taskId, instanceId and current segmentId;
 - waitKind (timer or condition polling);
@@ -104,8 +104,18 @@ Dynamic waits use the simulation-clock deadline produced by @second. The schedul
 - dispatch identity/masterEpoch or equivalent generation;
 - entry state and cancellation/version metadata.
 
-The scheduler does not dispatch a WAITING_TIMER instance before @second reaches its deadline. WAITING_CONDITION uses the configured waitUntilPollSeconds and re-evaluates the condition after each scheduled poll. Pausing the game freezes the underlying simulation clock in the currently inspected upstream Mindustry source; target builds must be verified.
+The scheduler does not dispatch a WAITING_TIMER instance before @second reaches its deadline. WAITING_CONDITION uses the configured waitUntilPollSeconds and re-evaluates the condition after each scheduled poll. The deadline continues to elapse during game pause. Stock Mindustry @second is simulation-time and pauses; the Mlogly target must supply a wall-clock override capability before this contract can be used.
 
 Dispatch assignment ownership remains single-writer: active master writes dispatch slots and scheduler ownership; workers publish to their own inbox/result/telemetry mailboxes. Version fields reject stale messages but do not provide CAS or atomic multi-writer claiming.
 
 On reconciliation after worker/master loss, an old RUNNING assignment is replayed only when its effect set is replay-safe or a checkpoint proves the last committed point. Otherwise the outcome is FAILED/OUTCOME_UNKNOWN; non-idempotent effects must not be duplicated automatically. See [proposed runtime contracts](../compiler/proposed-contracts.md#8-runtime-integration) and [readiness checks](../compiler/architecture-readiness.md#5-live-game-specification-validation).
+
+
+## Sectioned dynamic frame — PROPOSED
+
+Dynamic contexts use the sectioned, independently versioned frame defined in [frame-schema.md](frame-schema.md). Page size is configured by `sharedMemory.pageCells` in Cell-capacity units. The scheduler validates header schemaVersion, capabilityFlags and required sectionVersion values before restore. Page references are logical frameRef values, not processor-local link indexes. Frame writes are owned by the instance; the scheduler is a read-only header consumer. Page sizing, migration, compression, liveness and zeroing rules are specified in that canonical document.
+
+
+## Processor Yield inside wait — PROPOSED
+
+Every compiler-generated timed/condition polling backedge ends with an explicit Processor Yield operation. A static task keeps its resident executor and resumes from its processor-local `@counter` on the next execution slice. A dynamic task performs the RTOS frame/queue handoff first and uses Processor Yield as the terminal MLOG instruction of that handoff. A plain `jump` never substitutes for Processor Yield. Each supported processor profile must advertise the separate target/mod capability `processor.yield`; Mlogly never falls back to native WaitI or `wait 0`. Missing support fails compilation/deployment with `PROCESSOR_YIELD_UNSUPPORTED`.

@@ -2,66 +2,158 @@
 
 ## Role and transport
 
-Agent API is the stable structured debugging/control contract. The browser communicates through a local CLI shell API. Transport: HTTP for request/response operations; WebSocket for live trace/state/event streams. Compiler and Agent API share domain contracts but remain separate service layers.
+Agent API is the stable structured debugging/control contract. The browser communicates through a local CLI/Agent host API. HTTP is used for request/response; WebSocket is used for live trace/state/event streams. Compiler domain contracts and Agent API transport/service contracts remain separate.
 
-The Mindustry mod that modifies the in-game editor is deferred to the final ROADMAP phase. Protocol contracts are defined before its implementation.
+The Mindustry mod that modifies the in-game editor remains deferred to the final ROADMAP phase. Agent API v1 can be implemented by the game-side Agent/runtime integration before the editor UI modification phase.
 
 ## HTTP operations — mandatory MVP
 
-1. list processors and read processor state;
-2. read/write memory cell;
-3. read/write memory bank;
-4. get/set processor variables;
-5. get/set supported object state;
-6. stop processor;
-7. pause processor;
-8. restart processor;
-9. retrieve execution trace/history with bounded pagination;
-10. build/upload block/program structure to a processor;
-11. list all available commands and argument metadata;
-12. validate a concrete command;
-13. create debug session, negotiate capabilities and inspect operation status.
+The following capabilities remain mandatory in MVP; namespace grouping does not reduce this list:
 
-All are MVP requirements, not optional future enhancements.
+1. List processors and read processor state/capabilities/topology.
+2. Read/write memory Cell and Bank.
+3. Get/set processor variables.
+4. Get/set supported provider-exposed object state.
+5. Stop, pause, resume and restart processors.
+6. Retrieve execution trace/history with bounded pagination.
+7. Build/upload block/program structures to processors and inspect build outcome.
+8. List all available commands and argument metadata.
+9. Validate a concrete command against the active game/mod registry.
+10. Create a debug session, negotiate capabilities and inspect long-running operation status.
 
-## WebSocket event stream
+## PROPOSED: namespaced Agent API v1 wire contract
 
-Processor state and heartbeat; task and task-instance state; segment handoff/Yield; memory/variable watch updates; trace events; watchdog and recovery events; long-running operation progress. Events carry sequence numbers. Reconnect reports the last accepted sequence and the server either replays retained events or declares an explicit gap.
+**Status: PROPOSED.** This is the concrete transport-neutral wire contract. Its presence does not mean the Agent/mod implementation exists.
 
-## Envelope
+### Request envelope
 
-Request: apiVersion, requestId, sessionId, operation, target identity, typed payload and optional idempotencyKey.
+```json
+{
+  "apiVersion": "1.0",
+  "requestId": "uuid",
+  "op": "commands.validateCommand",
+  "payload": {},
+  "meta": {
+    "timeoutMs": 5000,
+    "idempotencyKey": "required-for-mutations",
+    "clientVersion": "ide-version",
+    "sessionId": "optional-session-id",
+    "target": "optional-processor-or-runtime-target"
+  }
+}
+```
 
-Response: requestId, accepted/completed state, typed result or structured error, operation timestamp, provider/game/mod identity and schema revision.
+### Response envelope
 
-Mutation timeout is ambiguous, not failure. Client queries operation status using the same operation identity instead of blindly resending a write.
+```json
+{
+  "apiVersion": "1.0",
+  "requestId": "uuid",
+  "status": "ok",
+  "payload": {},
+  "error": null,
+  "meta": {
+    "providerId": "provider-id",
+    "gameVersion": "game-version",
+    "modVersion": "mod-version",
+    "schemaRevision": "schema-id"
+  }
+}
+```
 
-## Memory and variables
+Allowed `status` values: `ok`, `error`, `partial`. On error, `error` contains `code`, `message`, optional structured `details` and `retryable`. A partial response contains the completed portion plus a structured operation/continuation identity.
 
-Read/write request names processor, logicalMemoryId or concrete link ID, kind and address index. Bounds come from provider schema (cell 0–63, bank 0–511 in current baseline). Writes report observed old/new values where supported.
+### Event envelope (server → client)
 
-Variables use stable symbol or native name and processor target. Native Object results return typed descriptors/session-scoped object IDs, never raw pointers. Get/set must report unsupported variables, non-writable symbols and stale object IDs.
+```json
+{
+  "apiVersion": "1.0",
+  "event": "debug.trace",
+  "payload": {},
+  "sequence": 123,
+  "subscriptionId": "subscription-id"
+}
+```
 
-## Object state
+Event sequence is monotonically increasing within its stream/subscription. A sequence gap is explicit; the client recovers retained events or requests a current snapshot. If retention has expired, the server declares an unrecoverable gap rather than silently pretending the stream is complete.
+
+### Namespaces and operations
+
+| Namespace | MVP operations | Extension operations |
+|---|---|---|
+| `core` | `ping`, `getCapabilities`, `getVersion`, `getOperationStatus` | `versionChanged` event, operation cancellation |
+| `processors` | `list`, `getState`, `getVars`, `setVar`, `pause`, `resume`, `restart`, `stop` | `step`, `trace`, `getInstructionCount` |
+| `commands` | `listCommands`, `getCommandArgs`, `validateCommand` | `subscribeCommandChanges`, `unsubscribeCommandChanges` |
+| `memory` | `readCell`, `writeCell`, `readBank`, `writeBank` | `bulkRead`, `bulkWrite`, `watchMemory`, `unwatchMemory` |
+| `objects` | `getState`, `setState` for provider-exposed fields | property discovery and revision inspection |
+| `debug` | `createSession`, `getState`, `getTrace` | `subscribeTrace`, `unsubscribeTrace`, `setBreakpoint` |
+| `build` | `buildBlock` | `destroyBlock`, `buildProgram`, `patchProgram` |
+
+Namespace-qualified operation IDs use `<namespace>.<operation>`, for example `commands.validateCommand` or `memory.readCell`. The table defines namespaces and operation families; the versioned API registry supplies exact payload schemas and permission requirements.
+
+Unknown operations return `UNSUPPORTED_OP` with `retryable=false`. A major version mismatch returns `UNSUPPORTED_API_VERSION` before partial mutation.
+
+### Capability discovery
+
+The client calls `core.getCapabilities` before using optional operations. The response declares:
+
+- `supportedVersions[]`;
+- `namespaces` mapping each namespace to operation IDs and request/response schema references;
+- `limits`, including `maxTraceEvents`, `maxBulkRead`, `maxTimeoutMs` and `idempotencyTtlMs`;
+- processor kinds/capabilities;
+- `gameVersion`, `modVersion`, provider identity and schema revision;
+- target capabilities such as `clock.second.monotonic-wall` and per-processor `processor.yield`.
+
+A target implementing Mlogly wait semantics must advertise `clock.second.monotonic-wall` and each supported processor profile must advertise `processor.yield`. A target without it is incompatible with the language wait contract and returns/raises `CLOCK_SOURCE_NOT_WALLCLOCK`; the client must not silently substitute vanilla simulation-time `@second`. Cached capabilities are invalidated on provider/game/mod/schema changes, including `core.versionChanged`.
+
+### Idempotency, timeouts and retry
+
+- `meta.idempotencyKey` is mandatory for every mutating operation: memory writes, variable/object writes, processor lifecycle changes, build/destroy/patch and runtime state transitions.
+- Provider stores completed write outcomes for at least the advertised `idempotencyTtlMs`; a duplicate key returns the original outcome and does not execute the mutation twice within that retention period.
+- Read operations are naturally idempotent; a key is optional.
+- A mutation timeout is an ambiguous outcome, not proof of failure. Client calls `core.getOperationStatus` using the same operation identity/requestId/idempotencyKey before deciding whether to submit another operation. Blind write retry is forbidden.
+- `retryable=true` is reserved for explicitly transient failures. Validation, stale identity and unsupported-operation errors are not retryable without changing the request.
+- When the provider cannot complete before `meta.timeoutMs`, it returns `TIMEOUT` or `partial` with an operation identity and progress; it must not silently discard a completed mutation.
+
+### Backpressure and subscriptions
+
+- Push subscriptions return a `subscriptionId`; closing a panel/client subscription requires the matching unsubscribe operation.
+- On a sequence gap, client requests retained trace/event history. If retention has expired, the server reports the exact gap and earliest retained sequence/snapshot.
+- Server backpressure returns `BACKPRESSURE`, `retryable=true` and `details.retryAfterMs`; client respects that delay.
+- Rate limits return `RATE_LIMITED` with a retry hint.
+
+### Command validation
+
+`commands.validateCommand` validates against the active game/mod command registry, not an IDE-hardcoded table. A successful response includes `valid`, normalized operation/arguments, `effectClass` or `effectClasses[]`, `effectSchemaVersion`, estimated cost and required capabilities. Invalid responses identify `argIndex`, expected type and allowed values where applicable.
+
+### Versioning, transport and security
+
+- `apiVersion` uses major.minor. Major versions are incompatible; minor versions add optional fields or operations.
+- Every request, response and event carries `apiVersion`. Provider rejects incompatible major versions before any partial mutation.
+- HTTP/JSON is MVP request/response transport (POST `/api/v1/agent`); WebSocket uses the same logical event envelope for subscriptions.
+- Core API semantics depend only on request/response and event abstractions, not HTTP/WebSocket internals.
+- Local Agent authentication token is scoped, excluded from VFS/logs and authorized by namespace/capability. CLI host binds to loopback by default, validates browser Origin, audits mutations and does not expose arbitrary network proxy or unrestricted filesystem access. LAN use requires explicit pairing and transport protection.
+
+## Existing domain contracts
+
+### Memory and variables
+
+Read/write requests identify processor, logicalMemoryId or concrete link ID, kind and address index. Bounds come from provider schema (Cell 0–63, Bank 0–511 in the current baseline). Writes report observed old/new values where supported.
+
+Variables use stable symbol/native name and processor target. Native Object results return typed descriptors/session-scoped object IDs, never raw pointers. Get/set reports unsupported variables, non-writable symbols and stale object IDs.
+
+### Object state
 
 Object operations declare object identity, field/property and expected revision. Only provider-exposed writable properties may be modified. Stale revision and invalid field return structured errors.
 
-## Processor control
+### Processor control
 
-stop terminates execution but does not imply clearing memory; pause suspends according to game-side capability; restart follows actual game semantics. API reports observed status only after game confirms it.
+Stop terminates execution but does not imply clearing memory. Pause suspends according to game-side capability; restart follows actual game semantics. API reports observed status only after game confirms it.
 
-## Build block
+### Build block/program
 
 Accepts a validated structured block/program representation and target processor. Result includes accepted/rejected, generated/normalized MLOG if available, required links, instruction count and diagnostics. **OPEN:** whether “build block” replaces full processor program or updates a bounded structure; destructive replacement semantics must not be assumed.
 
-## Trace schema
+### Trace schema
 
 sequence, processorId, taskId, taskInstanceId/threadId, segmentId, programCounter/instructionIndex, tick/timestamp, commandId, eventType and optional memory/variable/object refs. Trace storage is bounded by an explicit user retention policy; dropped spans and backpressure are visible.
-
-## Security
-
-CLI host binds to loopback by default; session token is scoped and not stored in VFS. Validate browser Origin, restrict write operations, audit mutating actions, and do not expose arbitrary network proxy or unrestricted filesystem access. LAN access requires explicit pairing and is OPEN.
-
-## Versioning
-
-Major API version for breaking changes; minor for additive optional fields/operations. Every message carries provider/game/mod identity. Unsupported operation returns required version/capability.

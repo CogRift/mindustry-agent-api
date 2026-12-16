@@ -62,9 +62,9 @@ If fencing cannot be proved, dispatch remains frozen/degraded. Reconciliation of
 
 ## Timer queue and dynamic wait records — PROPOSED
 
-Dynamic wait uses the @second simulation-clock domain, not host wall time. A timer entry must be versioned and include taskId, instanceId, waitKind, deadline/nextPollDeadline, resumeContinuationId, frame schemaVersion, dispatch identity and cancellation generation. Scheduler must not dispatch WAITING_TIMER before the deadline is reached. WAITING_CONDITION rechecks its condition at waitUntilPollSeconds intervals. Target pause/time behavior must be validated against the supported Mindustry build.
+Dynamic wait uses the Mlogly @second monotonic wall-clock domain. A timer entry must be versioned and include taskId, instanceId, waitKind, deadline/nextPollDeadline, resumeContinuationId, frame schemaVersion, dispatch identity and cancellation generation. Scheduler must not dispatch WAITING_TIMER before the deadline is reached, even while game simulation is paused. WAITING_CONDITION rechecks its condition at waitUntilPollSeconds intervals. Target must provide the wall-clock override capability; stock simulation-time @second is incompatible.
 
-Static wait does not enter the RTOS timer queue: its processor remains pinned and executes the generated polling loop. This can consume the processor's available @ipt throughput while the condition is false.
+Static wait does not enter the RTOS timer queue: its processor remains pinned and executes one polling pass per execution slice. Yield Inserter inserts Processor Yield on every polling-loop backedge; the next deadline check resumes from resident @counter on the next slice. It must not spin through the whole @ipt allowance in one update.
 
 ## Mandatory scheduler telemetry memory fields — PROPOSED
 
@@ -92,3 +92,21 @@ These fields are contract data, not a claim that shared-memory atomic writes exi
 7. Record reconciliation decisions in telemetry and diagnostics.
 
 The accepted single-writer master/worker mailbox rule is not replaced by a multi-worker read/check/write claim. See [proposed claim/reconciliation semantics](../compiler/proposed-contracts.md#8-runtime-integration) and [readiness checks](../compiler/architecture-readiness.md#5-live-game-specification-validation).
+
+
+## Dynamic frame page allocator — PROPOSED
+
+Dynamic contexts use the canonical named-section schema in [Frame schema](../runtime/frame-schema.md). Page configuration is `compiler.conf.sharedMemory.pageCells`: the count of Cell-capacity units (one unit = 64 numeric slots) in one logical page. The suggested initial profile is 32 units/page (2048 numeric slots). A Memory Bank (512 numeric slots) backs eight such units. Pages may be backed by Cells, Banks or multiple physical ranges.
+
+- Frames are aligned to logical page boundaries and may span multiple pages.
+- `frameRef`, `frameAddress` and header.frameBase are opaque logical page references, never physical link indexes or raw Cell/Bank indexes.
+- Allocation never overlaps another region. Live-frame compaction requires an explicit quiesce/relocation/publish protocol.
+- The allocator metadata/free-space map is mutated only by the designated serialized RTOS memory owner. This is distinct from task frame-section ownership.
+- The owning task instance is the only writer of its frame sections. Scheduler reads header/directory for compatibility and dispatch decisions but does not mutate task sections.
+- Recycled pages are zeroed before reallocation; owner/generation checks reject stale writes.
+
+Frame allocation is separate from dispatch-slot ownership: master owns dispatch records/queues, each task instance owns its frame sections, and each worker owns its telemetry/result mailbox.
+
+## Effect manifest and effect join consumption — PROPOSED
+
+Each build pins the IDE block registry version, blockManifestVersion and effectSchemaVersion. L1 maps primitive block effects from family manifests. Composite effects use the canonical [effects.join.table.json](../compiler/effects.join.table.json). Yield Inserter consumes effect sets, safePointAfter, CFG/liveness and exception-region constraints. Task Splitter consumes the same effects for boundary/replay/cost decisions. Failover reconciliation consumes replayPolicy. Runtime never infers an effect from an operation name or UI label.

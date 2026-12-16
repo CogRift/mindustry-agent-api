@@ -67,3 +67,16 @@ Master heartbeat includes masterEpoch, sequence and @tick. Timeout sets MASTER_S
 Shared records use fixed schemas and explicit owner. Multi-position records include version/sequence and validity marker. Single-writer reduces overlapping writes but does not make an arbitrary multi-position update atomic to readers; use write-in-progress/committed generations and validate reads before acting. Readers must reject incomplete or inconsistent records.
 
 MLOG memory is numeric. Native Object references are never stored as pointers.
+
+
+## Frame page allocator — PROPOSED
+
+Dynamic task frames use fixed-size logical pages over the unified shared-memory address space.
+
+- `compiler.conf.sharedMemory.pageCells` is the number of Cell-capacity units per logical page. One unit equals one Memory Cell block (64 numeric slots). Suggested initial profile: 32 units/page (2048 numeric slots); this is configurable, not a universal hardware limit.
+- One Memory Bank block contains 512 numeric slots and therefore backs eight Cell-capacity units. The page allocator can back a logical page from Cells, Banks or several physical ranges.
+- Frames occupy one or more page-aligned logical pages. `frameRef`/`frameBase` is an opaque logical page reference, never a physical link index or raw Cell/Bank address.
+- Page ranges are owned by frame owner/generation; overlap is forbidden. Freeing a frame zeroes released numeric slots before reuse.
+- Live-frame compaction requires explicit owner quiescence and relocation/pointer publication; the allocator never silently moves an owned frame.
+
+The sectioned schema, independent sectionVersion, capabilityFlags, migration, compression, liveness and frame access operations are specified in [Frame schema](frame-schema.md). The task instance owning a frame is its only writer of frame sections. Scheduler may read a stable header/directory for dispatch decisions but cannot update frame sections. Allocator metadata is mutated only by the serialized RTOS memory owner.
