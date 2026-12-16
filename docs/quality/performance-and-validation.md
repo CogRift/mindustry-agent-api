@@ -6,7 +6,15 @@ Do not invent a fixed maximum project size, processor count, CodeSpace count or 
 
 ## Mindustry instruction budget
 
-Current upstream source snapshot inspected for this specification exposes LExecutor.maxInstructions = 1000. This refers to generated MLOG instruction/program size, not count of Blockly visual blocks. A Blockly block may expand to multiple instructions; scheduler/kernel code consumes budget too. instructionsPerTick is separate throughput data. Query active game/mod profile at runtime.
+Current upstream source snapshot inspected for this specification exposes LExecutor.maxInstructions = 1000. This refers to generated MLOG instruction/program size, not count of Blockly visual blocks. A Blockly block may expand to multiple instructions; scheduler/kernel code consumes budget too. @ipt is a separate per-tick instruction allowance, while @counter is the next instruction address/program counter. Query active game/mod profile at runtime.
+
+Base Logic Wiki currently documents @ipt values Micro=2, Logic=8 and Hyper=25 instructions per tick. Treat these as versioned reference values, not hardcoded constants. @tick is elapsed map ticks at 60 ticks/second. @counter is mutable execution position and cannot be differenced to calculate executed instruction count in general.
+
+## Load telemetry
+
+Report latencyTicks, throughputWorkUnitsPerTick, completedAssignments, pendingAssignments, faultFlags, masterEpoch and reportSequence. Compiler-estimated instruction cost may be accumulated into estimatedInstructionsPerTick and normalized by active @ipt to produce estimatedCapacityRatio.
+
+Do not label estimatedCapacityRatio as measured CPU utilization. Calibration is workload-specific and versioned; recalibrate when processor profile, game/mod build or compiler cost model changes. Accumulate short samples over a tick-safe window to avoid a zero @tick delta. Detailed rules: [coordination proposals](../architecture/proposals/coordination-and-failover.md#2-processor-load-telemetry).
 
 ## Web runtime
 
@@ -34,6 +42,11 @@ Current upstream source snapshot inspected for this specification exposes LExecu
 - Greedy planner respects final generated instruction limits.
 - Processor link quantity + concrete enumeration validation.
 - Memory markers, missing blocks and no address-shift repair.
+- Master/slave dispatch mailbox: single-writer state ownership, stale sequence rejection, completion handshake and queue-full backpressure.
+- Two-worker interleaving tests proving no worker can claim another worker's dispatch slot.
+- Failover tests: heartbeat delay without promotion, active-master disable/read-back, epoch rollover, old-master re-enable, destruction and dual-loss cases.
+- Static clone tests: per-processor instruction budget, link profile, Object persistence, all-or-nothing allocation and explicit partial mode.
+- Load telemetry tests: @counter never used as executed-instruction delta; @ipt matches active processor profile; @tick zero-window behavior; calibration drift.
 - Master/slave, watchdog, queue claim and recovery tests.
 - Command cache invalidation across game/mod/API schema versions.
 - Agent API idempotency, trace gaps, reconnect and permission checks.
@@ -42,7 +55,7 @@ Current upstream source snapshot inspected for this specification exposes LExecu
 
 ## Observability
 
-Record stage duration, cache hit/miss, emitted instruction count, per-processor budget, task queue depth, dynamic context bytes, task instances, split count, segment handoffs, memory inventory state, watchdog age and Agent API latency.
+Record stage duration, cache hit/miss, emitted instruction count, per-processor instruction allowance, queue depth, dynamic context bytes, task instances, split count, segment handoffs, memory inventory state, watchdog age, estimated work throughput, estimated capacity ratio, calibration profile and Agent API latency.
 
 ## Quantitative thresholds — OPEN
 
