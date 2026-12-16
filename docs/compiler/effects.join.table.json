@@ -76,7 +76,10 @@
           "throws"
         ]
       }
-    ]
+    ],
+    "associative": true,
+    "commutative": true,
+    "idempotent": true
   },
   "replaySafety": {
     "pure": true,
@@ -91,7 +94,7 @@
     "readOnly": "always",
     "idempotentWrite": "always",
     "nonIdempotentWrite": "afterCommit",
-    "blocking": "afterCommit",
+    "blocking": "Only at the explicit wait/yield suspension transition; no arbitrary safe point inside the blocking operation",
     "throws": "never inside an active try-region; after handler/failure transition outside try"
   },
   "safePointAfterValues": [

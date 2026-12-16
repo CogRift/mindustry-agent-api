@@ -372,7 +372,7 @@ The v1 effect taxonomy is closed: `pure`, `readOnly`, `idempotentWrite`, `nonIde
 
 Each manifest declares `blockManifestVersion`, `effectSchemaVersion` and for each block: `blockId`, lowering descriptor/ID, input/output types, `effectClass`, `safePointAfter`, serializability, serializer requirements, target capabilities, cost model and optional replay policy.
 
-Composite effects are normalized `effectClasses[]` produced by the versioned join algebra in [effects.join.table](effects.join.table.md). `nonIdempotentWrite` dominates `idempotentWrite` for replay classification; `blocking` and `throws` remain orthogonal traits. A new effect class requires a new effectSchemaVersion.
+Composite effects are normalized `effectClasses[]` produced by the versioned join algebra in [effects.join.table.json](effects.join.table.json), explained in [effects.join.table.md](effects.join.table.md). `nonIdempotentWrite` dominates `idempotentWrite` for replay classification; `blocking` and `throws` remain orthogonal traits. A new effect class requires a new effectSchemaVersion.
 
 The safe-point policy values are `always`, `afterCommit`, `never` and `conditional`. Yield Inserter combines this metadata with CFG, liveness, atomic lowering regions, effect ordering and try-region rules; a manifest candidate is not an unconditional insertion command.
 
@@ -502,110 +502,7 @@ MVP minimum включает processor discovery/state, commands list/argument m
 
 ## 8.5. Namespaced Agent API v1 wire contract
 
-This section formalizes the existing HTTP/WebSocket Agent API as a transport-agnostic, versioned protocol. Compiler domain contracts remain separate from the Agent API transport/service implementation. The API can be implemented by the target Agent/game integration without requiring the in-game editor UI modification phase to move earlier in the roadmap.
-
-### Message envelope
-
-Every request uses:
-
-```json
-{
-  "apiVersion": "1.0",
-  "requestId": "uuid",
-  "op": "commands.validateCommand",
-  "payload": {},
-  "meta": {
-    "timeoutMs": 5000,
-    "idempotencyKey": "optional-for-reads-required-for-writes",
-    "clientVersion": "ide-version",
-    "sessionId": "optional-session-id",
-    "target": "optional-processor-or-runtime-target"
-  }
-}
-```
-
-Every response uses:
-
-```json
-{
-  "apiVersion": "1.0",
-  "requestId": "uuid",
-  "status": "ok",
-  "payload": {},
-  "error": null
-}
-```
-
-Allowed response status values are `ok`, `error` and `partial`. On error, `error` contains `code`, `message`, optional structured `details` and `retryable`. A partial response contains the completed portion plus a structured continuation/operation identity.
-
-Server-to-client events use:
-
-```json
-{
-  "apiVersion": "1.0",
-  "event": "debug.trace",
-  "payload": {},
-  "sequence": 123
-}
-```
-
-Event sequence is monotonically increasing within its event stream/subscription. A sequence gap is explicit; the client must recover retained events or request a snapshot rather than silently pretending the stream is complete.
-
-### Namespaces and operations
-
-| Namespace | MVP operations | Extension operations |
-|---|---|---|
-| `core` | `ping`, `getCapabilities`, `getVersion`, `getOperationStatus` | `versionChanged` event, operation cancellation |
-| `processors` | `list`, `getState`, `getVars`, `setVar`, `pause`, `resume`, `restart`, `stop` | `step`, `trace`, `getInstructionCount` |
-| `commands` | `listCommands`, `getCommandArgs`, `validateCommand` | `subscribeCommandChanges`, `unsubscribeCommandChanges` |
-| `memory` | `readCell`, `writeCell`, `readBank`, `writeBank` | `bulkRead`, `bulkWrite`, `watchMemory`, `unwatchMemory` |
-| `objects` | `getState`, `setState` for provider-exposed fields | property discovery and revision inspection |
-| `debug` | `createSession`, `getState`, `getTrace` | `subscribeTrace`, `unsubscribeTrace`, `setBreakpoint` |
-| `build` | `buildBlock` | `destroyBlock`, `buildProgram`, `patchProgram` |
-
-The previous mandatory MVP inventory remains binding: processor discovery/state; cell/bank read/write; variable get/set; supported object state get/set; stop/pause/restart; bounded trace/history; block/program build/upload; command listing/argument metadata/validation; debug session creation; capability negotiation; and operation-status inspection.
-
-Unknown operations return `UNSUPPORTED_OP` with `retryable=false`. The client must call `core.getCapabilities` before using optional operations.
-
-### Capability discovery
-
-`core.getCapabilities` returns:
-
-- `supportedVersions[]`;
-- `namespaces` mapping each namespace to supported operation names and versions;
-- `limits` such as `maxTraceEvents`, `maxBulkRead`, `maxTimeoutMs` and `idempotencyTtlMs`;
-- `gameVersion`, `modVersion`, provider identity and schema revision.
-
-The IDE caches capabilities and invalidates the cache when a `core.versionChanged` event announces a game/mod/provider schema change.
-
-### Idempotency, timeouts and retry
-
-- `meta.idempotencyKey` is mandatory for every mutating operation, including memory writes, variable/object writes, processor lifecycle changes and build/destroy/patch operations.
-- The server stores completed write responses by idempotency key for at least the advertised `idempotencyTtlMs`; a duplicate key returns the original outcome and does not execute the mutation twice.
-- Read operations are naturally idempotent; a key is optional.
-- A mutation timeout is an ambiguous outcome, not proof of failure. The client queries `core.getOperationStatus` using the operation identity before attempting any retry.
-- `retryable=true` is reserved for explicitly transient failures. Validation errors, stale identity and unsupported operations are not retryable without changing the request.
-- When the server cannot finish before `meta.timeoutMs`, it returns `TIMEOUT` or `partial` with an operation identity and progress; it must not silently discard a completed mutation.
-
-### Backpressure and subscriptions
-
-- Push subscriptions return a `subscriptionId`; closing a panel/client subscription requires the matching unsubscribe operation.
-- On a sequence gap, the client requests trace/event history from the last accepted sequence. If retention has expired, the server declares the gap and supplies the earliest retained sequence/snapshot.
-- Server backpressure returns `BACKPRESSURE`, `retryable=true` and `details.retryAfterMs`; the client respects that delay.
-- Rate limits return `RATE_LIMITED` with a retry hint.
-
-### Command validation
-
-`commands.validateCommand` validates against the active game/mod command registry, not an IDE-hardcoded table. A successful response includes `valid`, normalized operation/arguments, `effectClass` or `effectClasses[]`, `effectSchemaVersion`, estimated cost and required capabilities. Invalid responses identify `argIndex`, expected type and allowed values where applicable.
-
-### Versioning, transport and security
-
-- `apiVersion` uses major.minor. Major versions are incompatible; minor versions add optional fields or operations.
-- Every request/response/event carries apiVersion. A major mismatch returns `UNSUPPORTED_API_VERSION` before any partial mutation.
-- HTTP/JSON is the MVP request/response transport (POST `/api/v1/agent`). WebSocket carries the same versioned event envelope and subscription streams.
-- The core protocol depends on request/response and event abstractions, not HTTP or WebSocket internals.
-- Authentication token is scoped to the paired local Agent. It is not stored in the project VFS or logged. The default CLI host binds to loopback, validates browser Origin, authorizes operations by capability and audits mutations. LAN access requires explicit pairing and transport protection.
-
+The normative v1 request/response/event envelopes, operation namespaces, capability discovery, idempotency, timeout/retry behavior, backpressure, command validation, versioning, transport and security are specified in [Debug bridge and Agent API](../debug/agent-api.md). This API contract remains PROPOSED and supplements, rather than reduces, the broad operation inventory in §8.4.
 
 ## 9. Порядок реализации
 
@@ -645,11 +542,11 @@ The IDE caches capabilities and invalidates the cache when a `core.versionChange
 Все эти документы остаются PROPOSED. Написанный контракт не означает, что соответствующая стадия уже реализована.
 
 
-## 12. Frame schema, effect manifests and Agent API wire contract
+## 12. Related normative contracts
 
-The scalable frame schema is normatively specified in [Frame schema](../runtime/frame-schema.md). The machine-readable closed effect taxonomy and composition artifact is [effects.join.table.json](effects.join.table.json), with its human-readable explanation in [effects.join.table.md](effects.join.table.md). Block-family manifests are defined in [base blocks and libraries](../blocks/base-blocks-and-libraries.md). The transport-neutral Agent API envelope, namespaces, retries, capabilities and events are defined in [Agent API](../debug/agent-api.md).
+- Dynamic frame layout, section versions, capability flags, migration, page allocation and ownership: [Frame schema](../runtime/frame-schema.md).
+- Closed effect taxonomy and join algebra: [effects.join.table.json](effects.join.table.json) and its explanation [effects.join.table.md](effects.join.table.md).
+- Block-family manifest and `safePointAfter` policy: [base blocks and libraries](../blocks/base-blocks-and-libraries.md).
+- Transport-neutral Agent API v1: [Debug bridge and Agent API](../debug/agent-api.md).
 
-All additions remain PROPOSED. The wait clock language contract is resolved at the semantic level; target conformance still requires a provider that satisfies the wall-clock-while-paused requirement.
-
-
-Подробные версии динамического frame и effects join algebra вынесены в [frame schema](../runtime/frame-schema.md) и [effects.join.table](effects.join.table.md). Wire-level Agent API v1 расширяет существующий [Debug bridge and Agent API](../debug/agent-api.md). Эти решения остаются PROPOSED.
+All additions remain PROPOSED. The wait language semantics are resolved; compatible targets must provide the specified monotonic wall-clock `@second` and separate Processor Yield operation.

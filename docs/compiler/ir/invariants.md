@@ -25,12 +25,16 @@
 ## Type and effect preservation
 
 1. L1 resolves all symbols or reports diagnostics; it never silently defaults unresolved values.
-2. Every operation has a known effectClass or a conservative explicit unknown-effect diagnostic.
-3. Effects are preserved through L4; a pass may refine an effect only with a proof/rule recorded in its contract.
-6. Unknown effects are neither safe for speculative replay nor safe to move across a yield boundary by default.
-7. Every Object-capable assignment path promotes the entire task to static; a dynamic continuation never serializes native Object references.
+2. Every primitive block operation receives effect metadata from a versioned block-family manifest. V1 uses the closed taxonomy: `pure`, `readOnly`, `idempotentWrite`, `nonIdempotentWrite`, `blocking` and `throws`.
+3. Compiler normalizes primitive and composite effects to an `EffectSet` using the versioned `effects.join.table.json`. The state-effect axis is ordered `pure < readOnly < idempotentWrite < nonIdempotentWrite`; `blocking` and `throws` are orthogonal modifiers. Therefore `join(pure, blocking) = blocking`, while `join(readOnly, blocking) = {readOnly, blocking}`.
+4. Sequence and branch effects use associative, commutative and idempotent join. Function effects are the transitive join of callee/body effects; recursive call graphs are solved to a fixed point.
+5. The meaning of an existing class is immutable within an `effectSchemaVersion`. Adding a class or changing class semantics requires an `effectSchemaVersion` increment; incompatible manifests are rejected.
+6. Concrete block IDs, lowering patterns and `safePointAfter` policies come from block-family manifests. Compiler implementation does not hardcode the block catalogue.
+7. Effects are preserved through L4; a pass may refine an effect only under a declared proof/rule in its versioned contract.
+8. Unknown effects are neither safe for speculative replay nor safe to move across a Yield boundary by default.
+9. Every Object-capable assignment path promotes the entire task to static; a dynamic continuation never serializes native Object references.
 
-**Property tests:** adding an Object-producing path promotes static; unknown effect cannot be assigned pure; effect preservation holds across async lowering.
+**Property tests:** join associativity/commutativity/idempotence; `join(pure, blocking)=blocking`; nonIdempotentWrite dominance; recursive function fixed-point stability; adding an Object-producing path promotes static; unknown effect cannot be assigned pure; effect preservation holds across async lowering.
 
 ## CFG and continuation
 
@@ -48,7 +52,7 @@
 
 ## Wait and wall-clock contract
 
-1. Timed Mlogly wait never uses native `WaitI` as its timer; target-approved zero-duration `wait 0` is permitted only as the separate Processor Yield primitive.
+1. Mlogly-generated code never emits native `WaitI` for any purpose. Processor Yield is a separate typed operation lowered only through a distinct target-supported primitive; a target without it is rejected with `PROCESSOR_YIELD_UNSUPPORTED`.
 2. A `wait(duration)` deadline is evaluated once on entry: `deadline = @second + duration`, with double arithmetic/comparison and `@second < deadline`.
 3. L1 rejects negative, non-finite or not-provably-finite duration with `WAIT_DURATION_NOT_FINITE`; zero is immediate completion. L8 warns `WAIT_EXCEEDS_PRACTICAL_HORIZON` when duration exceeds `maxPracticalWait`.
 4. Mlogly `@second` is a monotonic double wall-clock in fractional seconds and continues while the game is paused. Stock vanilla Mindustry does not currently satisfy this; compatible targets must provide the wall-clock override capability.
@@ -58,7 +62,7 @@
 8. Every polling-loop backedge has Processor Yield. Static wait resumes with resident executor/@counter and consumes one bounded execution slice per check; dynamic wait additionally enters scheduler WAITING_TIMER/WAITING_CONDITION.
 9. Program-image size and per-tick runtime throughput are separate budgets.
 
-**Property tests:** no timed WaitI reaches backend; only target-approved zero WaitI can be used as Processor Yield; duration mutation after entry does not change deadline; negative/NaN/Infinity are rejected; the clock continues through game pause on compatible target; wait completes within the configured ±1 tick bound under the supported profile; nested waits have distinct slots; static polling yields each slice.
+**Property tests:** no native WaitI reaches any Mlogly-generated module; Processor Yield is emitted only through its separate declared target capability; duration mutation after entry does not change deadline; negative/NaN/Infinity are rejected; the clock continues through game pause on compatible target; wait completes within the configured ±1 tick bound under the supported profile; nested waits have distinct slots; static polling yields each slice.
 
 ## Effects, safe points and splitting preconditions
 

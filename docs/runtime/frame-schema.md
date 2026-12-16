@@ -17,7 +17,7 @@ Logical JSON example:
     "segmentId": "segment-id",
     "resumeContinuationId": "continuation-id",
     "schemaVersion": 1,
-    "capabilityFlags": ["HAS_CLOCK"],
+    "capabilityFlags": 4,
     "frameBase": "logical-page-ref"
   },
   "sections": {
@@ -38,7 +38,7 @@ Logical JSON example:
 }
 ```
 
-This JSON is a logical description. Runtime serialization uses numeric shared-memory slots and schema-defined encodings; strings, host objects and native object pointers are not written as raw memory.
+This JSON is a logical description. Runtime serialization uses numeric shared-memory slots and schema-defined encodings; strings, host objects and native object pointers are not written as raw memory. `capabilityFlags` is an integer bitmask in the wire/schema representation, not an array of names. The sample value `4` sets `HAS_CLOCK`.
 
 ## 2. Sections and presence
 
@@ -51,9 +51,19 @@ This JSON is a logical description. Runtime serialization uses numeric shared-me
 | `clock` | No | wait.deadline slots, poll.next, timerQueueRef | Own sectionVersion |
 | `extensions` | No | Namespace-keyed extension payloads | Own sectionVersion per namespace |
 
-Presence is determined by constructs present in the continuation and the L4 liveness result. L4 derives presence and sets header capability flags for every present optional section. In binary/compact serialized form `capabilityFlags` is a bit mask; the JSON array above is its human-readable notation.
+Presence is determined by constructs present in the continuation and the L4 liveness result. L4 derives presence and sets the corresponding bits in the integer `header.capabilityFlags` bitmask. The section directory and bitmask must agree exactly.
 
-The mandatory `header` and `locals` sections are implicit and do not require `HAS_HEADER` or `HAS_LOCALS` flags. Initial optional flags are `HAS_TEMPS`, `HAS_CONTROL`, `HAS_CLOCK`, `HAS_EXTENSIONS` and `COMPRESSED`. Reserved unknown bits are rejected. The section directory is authoritative for offsets and lengths; the capability flags declare which optional sections/encodings are present. A flag without a corresponding section, or a required section absent from the directory, is `CTX_SCHEMA_MISMATCH`.
+The mandatory `header` and `locals` sections are implicit and do not require `HAS_HEADER` or `HAS_LOCALS` flags. V1 optional bit assignments:
+
+| Bit | Mask | Flag | Meaning |
+|---:|---:|---|---|
+| 0 | 1 | HAS_TEMPS | `temps` section is present |
+| 1 | 2 | HAS_CONTROL | `control` section is present |
+| 2 | 4 | HAS_CLOCK | `clock` section is present |
+| 3 | 8 | HAS_EXTENSIONS | one or more extension namespaces are present |
+| 4 | 16 | COMPRESSED | frame payload uses the declared compression codec |
+
+All other bits are reserved and must be zero in schema v1. A newer schema may define additional bits only through a schema-versioned compatibility change. Reserved unknown bits are rejected. The section directory is authoritative for offsets and lengths; the capability flags declare which optional sections/encodings are present. A flag without a corresponding section, or a required section absent from the directory, is `CTX_SCHEMA_MISMATCH`.
 
 Every wait node has its own stable slot keyed by `waitNodeId`. Nested waits never alias or reuse one another's deadline slots. The same wait site may reuse its own slot after that site's previous activation is complete.
 

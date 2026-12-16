@@ -42,7 +42,7 @@ The old coarse `pipeline.md` remains as an introduction and links to the normati
 | waitSeconds is captured once on entry | An in-flight wait cannot have its duration changed by mutating the source variable | Deterministic deadline and serializable continuation |
 | Yield inside try is disabled by default | A task cannot cooperatively yield inside that protected region unless opt-in alternate semantics are specified | Default control-flow and exception-region behavior remains explicit |
 | A cold-standby master reserves a processor | One processor is not available for user-task throughput while on standby | Recovery path exists after loss of the active master |
-| Native WaitI is not used | The native wait micro-optimization is unavailable to static tasks | Single Mlogly wait semantics and visible CFG lowering |
+| Native WaitI is never emitted | A separate target Processor Yield primitive is required | No hidden timed-wait state and uniform explicit suspension semantics |
 
 The language contract is now explicitly wall-clock: @second is a monotonic double and continues during game pause. This differs from current stock upstream Mindustry, where GlobalVars derives @second from state.tick / 60f and Logic.update does not advance state.tick while paused. A compatible Mlogly target must provide a clock override/adapter and advertise the capability; without it the target is incompatible. The host implementation is not assumed to exist merely because the contract is documented.
 
@@ -93,7 +93,7 @@ A static polling wait is a short MLOG image. Yield Inserter must place Processor
 - Do not begin Scheduler before the single-writer dispatch/mailbox and timer-queue contracts are defined.
 - Do not introduce temporary IR structures without a typed boundary and migration/version policy.
 - Do not hardcode commands, costs or effects in compiler passes; use the versioned command registry.
-- Do not use timed native WaitI as the implementation of Mlogly `wait(duration)`; a target-approved zero-duration Processor Yield primitive is a separate operation.
+- Never emit native `WaitI`, including as Processor Yield. Processor Yield must use its own declared target-supported operation; targets without it are incompatible.
 - Do not convert an Object-bearing static task into dynamic merely because no resident slot is available.
 - Do not treat version checking as CAS or claim atomicity in MLOG shared memory.
 - Do not call @counter-delta an exact executed-instruction counter or CPU utilization.
