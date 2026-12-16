@@ -38,10 +38,10 @@ The old coarse `pipeline.md` remains as an introduction and links to the normati
 
 | Decision | Cost / what is lost | Benefit / what is gained |
 |---|---|---|
-| `threadCount` is Worker count; Task Instance and segment counts are independent | Worker allocation and instance lifecycle need separate manifests | One Worker can multiplex contexts; extra Workers do not create duplicate instances |
+| `threadCount` is Worker count, but static/dynamic allocation differs | Static copy consumes one dedicated Worker; dynamic instances may multiplex only within their Task's Worker pool | Static isolation and dynamic throughput are explicit; no Worker executes an unrelated Task |
 | Master Kernel assigns Workers | Master owns all dispatch policy and can become a bottleneck | No unsafe multi-worker claim protocol; one authority for lifecycle and assignment |
-| Every Yield persists compiler-derived modified-variable write sets | Conservative may-write sets can write values that were not changed on a particular runtime branch | No runtime dirty scan; Task Instance state survives Worker switching |
-| Worker group may contain one or multiple processors according to splitting/placement | Group compatibility and membership need static validation | Task can be assigned as one execution resource even when its split topology spans processors |
+| Dynamic Yield persists compiler-derived modified-variable write sets; static Yield retains resident state | Dynamic may-write sets can conservatively write values that were not changed on a particular runtime branch; static copies consume dedicated Workers | Dynamic context survives switching; static execution never depends on a frame save |
+| Static Task memory is separate from dynamic context frames | Fixed arrays require allocation metadata, bounds checks and lifetime management | Static execution can use arrays without serializing its processor-resident context |
 | Vanilla MLOG dispatcher implements Yield | Dispatcher, context save and mailbox code consume instruction/throughput budgets | No mod-provided Yield opcode or required gameplay modification |
 | `@second` is simulation time | Waits pause with game pause | Wait semantics work with unmodified vanilla simulation clock |
 | `wait until` uses versioned snapshots and re-evaluates effectful conditions | Snapshot publication consumes memory; effectful polling repeats observable effects | Consistent reads and explicit observable condition semantics |
@@ -55,7 +55,7 @@ The old coarse `pipeline.md` remains as an introduction and links to the normati
 - `wait(duration)` captures `deadline = @second + duration` once; deadline comparison uses `@second < deadline`.
 - L1 rejects negative/non-finite/not-provably-finite durations with `WAIT_DURATION_NOT_FINITE`; zero is immediate. L8 warns above `maxPracticalWait`.
 - Accuracy is ±1 simulation tick (nominally ≈16.7 ms at 60 ticks/s).
-- Both static and dynamic wait loops use the same context-save → outbox-publication → vanilla-MLOG dispatcher Yield path.
+- Both static and dynamic wait loops reach a vanilla-MLOG safe-point/Yield path; only dynamic saves a context frame and returns to a multiplexing dispatcher. Static resumes the same dedicated instance with processor-resident state.
 - `wait until` uses versioned snapshots. Effectful conditions run again on every poll; results are not cached.
 - Poll period precedence: per-pass config → project `compiler.conf` → built-in default; default one simulation tick.
 - Long-wait diagnostics measure both per-iteration cost and total expected `@ipt` consumption.
@@ -70,9 +70,9 @@ These checks are part of specification acceptance, not optional post-implementat
 | @counter-delta interpretation | All supported processor profiles | Demonstrate it is only a progress signal; test jumps, loops, stalls and yields |
 | Throughput calibration | Different world loads: units, explosions, draw and ordinary updates | Calibration coefficient distributions, drift and error bounds |
 | T_master_lost | Active/standby master | False-positive/false-negative rates under tick stalls, pause, lag and disconnect |
-| Worker allocation capacity | Every processor profile and Worker-group topology | Maximum Worker count and compatible group membership after dispatcher, context and RTOS overhead |
+| Static Worker exclusivity | Each supported processor profile | No static Worker is reused for another Task/instance; one static copy per dedicated Worker |
 | Dispatch race safety | Several workers, full inboxes and delayed/stale messages | Confirm single-writer dispatch and mailbox ownership; do not reintroduce a multi-worker CAS-less claim |
-| Wait/dispatcher cost | Short/long wait, each @ipt profile | Save-set, outbox, dispatcher and reload cost for both execution classes; one bounded polling pass per assignment |
+| Wait/dispatcher cost | Short/long wait, each @ipt profile | Static resident-state safe point cost vs dynamic save-set/outbox/dispatcher/reload cost |
 | Dynamic timer wait | Different deadlines and scheduler loads | No spin-dispatch before deadline; correct first dispatch at/after deadline |
 | @second simulation clock | Boundary waits, fractional durations, pause/resume | Verify no tick progression while paused and ±1 simulation tick observation |
 | Wait edge cases | Negative, zero, NaN, +Infinity, huge finite, nested waits | negative/NaN/Infinity/not-provably-finite rejection, zero completion, horizon warning and nested-slot correctness |
@@ -85,7 +85,7 @@ Three quantities must remain separate:
 2. **Per-tick execution throughput:** instructions executable in one simulation update, based on processor `@ipt` and processor behavior.
 3. **RTOS overhead:** dispatch, save/restore, mailbox and scheduler work, which consumes generated program size and/or runtime throughput according to the actual emitted code.
 
-Both static and dynamic polling waits execute a bounded check, persist the compiler-derived modified-variable write set, publish the Worker result and jump to the embedded dispatcher. The Master may leave a WAITING instance out of READY until its next simulation-clock poll/deadline. The Worker can then execute another assigned instance. The cost model separately accounts for image size, save/restore, mailbox/dispatcher instructions and polling frequency.
+Both static and dynamic polling waits execute a bounded check and yield through ordinary MLOG control flow. Static polling retains its processor-resident state and returns to the same dedicated Task Instance; it does not save a context frame or switch to another instance. Dynamic polling persists its compiler-derived modified-variable write set, publishes the Worker result and returns to the dispatcher, where the Master may schedule another instance of the same Task. The cost model separately accounts for image size, static Task memory access, dynamic save/restore, mailbox/dispatcher instructions and polling frequency.
 
 ## 7. Anti-patterns
 
@@ -94,7 +94,9 @@ Both static and dynamic polling waits execute a bounded check, persist the compi
 - Do not introduce temporary IR structures without a typed boundary and migration/version policy.
 - Do not hardcode commands, costs or effects in compiler passes; use the versioned command registry.
 - Never emit native `WaitI`. Do not require a mod-provided Processor Yield capability; use the compiler-generated context-save/outbox/dispatcher sequence in vanilla MLOG.
-- Do not convert an Object-bearing static task into dynamic merely because no resident slot is available.
+- Do not convert an Object-bearing static task into dynamic merely because no dedicated Worker is available.
+- Never multiplex a static Worker across Task Instances or unrelated Tasks.
+- Do not serialize static execution context at Yield; fixed-size static arrays use Task-owned data memory, not continuation frames.
 - Do not treat version checking as CAS or claim atomicity in MLOG shared memory.
 - Do not call @counter-delta an exact executed-instruction counter or CPU utilization.
 - Do not assume `@second` advances during pause; its accepted Mlogly contract is simulation-time and pauses with vanilla game simulation.
@@ -108,9 +110,10 @@ The architecture decisions are recorded in ADR-0016 and the corresponding accept
 2. Async lowering: simulation-clock wait polling, dispatcher Yield, spawn/join, loop-safe Yield inside try/catch/finally and cancel/unwind behavior.
 3. Task Instance context: persistent frame layout, compile-time may-write set, separate restore/read set, schema version, continuation table and exception/control state.
 4. Yield Inserter: safe-point analysis, mandatory points, budget control, Worker mailbox handoff and fairness for both execution classes.
-5. Worker allocation: threadCount-to-Worker mapping, partial/all-or-nothing behavior, no-auto scale-up, processor-group topology and static Object affinity.
-6. Master/Worker runtime: single-writer assignments, mailbox sequencing, lease/epoch/quorum validation and fail-closed recovery.
-7. Pipeline graph, pass registry, effect manifests, Task Splitter feedback/convergence, Agent API and build execution manifest schemas.
+5. Worker allocation: threadCount-to-Worker mapping, static one-instance-per-Worker exclusivity, dynamic same-Task multiplexing, partial/all-or-nothing behavior and no-auto scale-up.
+6. Master/Worker runtime: single-writer assignments, mailbox sequencing and fail-closed recovery under the accepted lease/epoch/quorum policy.
+7. Static Task data allocator: fixed-array layout, ownership, bounds and lifetime, kept separate from dynamic frames.
+8. The exact Worker-group topology for split dynamic Tasks and target-specific lease/renewal/quorum parameters are explicitly deferred to the final two roadmap items; they are not prerequisites for starting the earlier implementation layers.
 
 Implementation readiness is not implied by accepted architecture wording alone. Each gate requires executable property/contract tests and pinned-game validation where it depends on target behavior.
 
