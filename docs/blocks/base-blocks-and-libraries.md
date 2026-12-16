@@ -117,7 +117,7 @@ blocks:
 
 ### safePointAfter policy
 
-- `always`: a candidate Processor Yield immediately after the block, unless inside an indivisible lowering group.
+- `always`: a candidate scheduler-visible Worker-dispatch Yield immediately after the block, unless inside an indivisible lowering group.
 - `afterCommit`: only after an externally visible effect has completed/committed.
 - `never`: no safe point immediately after this block; it remains inside an indivisible/protected region.
 - `conditional`: Yield Inserter decides using CFG, budget, liveness, serializers and exception-region constraints.
@@ -126,9 +126,9 @@ Defaults:
 - `pure`, `readOnly`, `idempotentWrite` → `always`, unless inside an indivisible group.
 - `nonIdempotentWrite` → `afterCommit`.
 - `blocking` → `afterCommit`; wait/yield have their own explicit suspension lowering.
-- `throws` → `never` inside active try, and after handler/failure transition outside try.
+- `throws` → `never` at the throw operation itself unless its effect is committed; loop-safe Yield points remain allowed inside active try/catch/finally when the exception/control state is persisted.
 
-The manifest declares candidate safe-point boundaries; it cannot force a yield where CFG/liveness/effect ordering/try-region proof forbids one. Compiler-generated potentially unbounded loops and wait polling loops have mandatory Processor Yield on their backedges independently of ordinary post-effect boundaries.
+The manifest declares candidate safe-point boundaries; it cannot force a Yield where CFG/effect ordering/context-save/exception-region proof forbids one. Compiler-generated potentially unbounded loops and wait polling loops have mandatory Worker-dispatch Yield on their backedges independently of ordinary post-effect boundaries. Yield persists the compiler-derived may-write set, publishes the Worker outbox result and transfers to the embedded dispatcher using vanilla MLOG control flow.
 
 ### Block-family lowering / effects / safe-point map
 
@@ -139,15 +139,15 @@ The manifest declares candidate safe-point boundaries; it cannot force a yield w
 | Global/super variable access | Shared-memory read/write protocol | readOnly for read; idempotentWrite or nonIdempotentWrite per descriptor | always for read; afterCommit for write |
 | Cell/bank read | Bounds-checked memory read lowering | readOnly | always after complete read |
 | Cell/bank write | Bounds-checked memory write lowering | idempotentWrite only if overwrite semantics prove it; otherwise nonIdempotentWrite | always if idempotent; afterCommit otherwise |
-| If/switch/loop/break/continue | Explicit CFG branches and backedges | pure unless body has effects | conditional; every potentially unbounded backedge has mandatory Processor Yield |
+| If/switch/loop/break/continue | Explicit CFG branches and backedges | pure unless body has effects | conditional; every potentially unbounded backedge has mandatory Worker-dispatch Yield |
 | Function call/return | Call frame and continuation lowering | Transitive join of callee effects | Conditional on live state/serializers; inherit callee safe points |
-| wait(duration) | Capture double deadline once; compare `@second < deadline` | blocking | Processor Yield on every polling-loop backedge for static and dynamic; dynamic also RTOS Yield/timer wait |
-| wait until(condition) | ConditionWait + timed re-evaluation | blocking + condition-read effects | Processor Yield on each static poll pass; dynamic uses WAITING_CONDITION and waitUntilPollSeconds |
-| yield | Processor Yield; dynamic also saves continuation + RTOS handoff | blocking | always; Processor Yield is required for both classes |
+| wait(duration) | Capture double simulation-clock deadline once; compare `@second < deadline` | blocking | Save modified context and perform Worker-dispatch Yield on every polling-loop backedge for both execution classes |
+| wait until(condition) | Versioned snapshot + explicit condition re-evaluation | blocking + condition-read effects | Save modified context and perform Worker-dispatch Yield on every poll; effectful condition is re-run each poll |
+| yield | Persist compiler-derived may-write set + continuation/control state; publish Worker outbox; jump to embedded dispatcher | blocking | always; same context-switch protocol for both execution classes |
 | spawn | Allocate/init/publish instance record and enqueue READY | nonIdempotentWrite | afterCommit only after the child record is completely published |
-| join | WAITING_JOIN state and child completion checks | blocking; throws if child failure is propagated | Mandatory Processor Yield; dynamic additionally performs RTOS suspension |
+| join | WAITING_JOIN state and child completion checks | blocking; throws if child failure is propagated | Mandatory context-save + Worker-dispatch Yield; applies to both execution classes |
 | cancel/stop | Version-validated lifecycle transition and cleanup | idempotentWrite when repeated request is safe; throws if cleanup fails | afterCommit after cleanup/finally completes |
-| try/catch/finally/raise | Explicit exception state and continuation branches | throws; body effects are preserved | never inside active try by default; after handler/failure transition |
+| try/catch/finally/raise | Explicit exception state and continuation branches | throws; body effects are preserved | raise is not itself a safe point; Yield is allowed only at compiler-proven loop-safe boundaries with handler/pending/finally state persisted |
 | Sensor/radar/lookup/fetch/query | Native command descriptor lowering | Registry-defined; commonly readOnly | after completed read; external wait polls at configured interval |
 | Building control/config/property write | Native control command lowering | idempotentWrite or nonIdempotentWrite per command descriptor | afterCommit |
 | Unit control/locate/bind | Native unit command lowering | Registry-defined; control writes are not assumed pure | Descriptor-defined; preserve native Object affinity |

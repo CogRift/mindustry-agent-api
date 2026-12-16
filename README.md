@@ -13,8 +13,8 @@ Mlogly — проектируемая веб-IDE, компилятор и ген
 - Один проект — один ZIP VFS. IDE не хранится внутри проекта.
 - Blockly MIPS — визуальный исходник. CodeSpace объединяет задачи и global-переменные.
 - Library — каталог с несколькими MIPS-модулями, экспортами блоков, функций и типов.
-- Static task не делится и не сохраняет контекст на Yield. Dynamic task сохраняет/восстанавливает контекст на каждом Yield и может делиться на последовательные сегменты.
-- threadCount — число независимых копий задачи, а не число сегментов.
+- Static task не делится; dynamic task может делиться на последовательные сегменты. Обе execution class сохраняют изменённые переменные Task Instance и control state на каждом scheduler-visible Yield.
+- threadCount — число выделяемых Worker ресурсов, а не число Task Instances или сегментов. Task Instances создаются отдельно; Master Kernel назначает их на наименее загруженные совместимые Workers.
 - Любая переменная с нативным Mindustry Object-типом автоматически переводит задачу в static.
 - Переменные имеют уровни super, global и local; тип выводится из присваиваний и контрактов блоков.
 - Cell (64) и bank (512) — физические формы общей shared-memory модели.
@@ -29,8 +29,9 @@ Mlogly — проектируемая веб-IDE, компилятор и ген
 - [Зависимости](docs/architecture/dependency-rules.md)
 - [Модель проекта](docs/project-model/project-model.md)
 - [ZIP VFS](docs/project-format/vfs-layout.md)
-- [Static/dynamic tasks и потоки](docs/runtime/task-model.md)
-- [PROPOSED: dynamic frame schema](docs/runtime/frame-schema.md)
+- [Task / Task Instance / Worker execution](docs/runtime/task-model.md)
+- [PROPOSED: Task Instance context frame schema](docs/runtime/frame-schema.md)
+- [ADR-0016: Worker context dispatch](docs/architecture/adr/0016-task-instance-worker-context.md)
 - [Переменные и вывод типов](docs/runtime/variables-and-types.md)
 - [Подключённые блоки процессора](docs/runtime/processor-links.md)
 - [Shared memory](docs/runtime/shared-memory.md)

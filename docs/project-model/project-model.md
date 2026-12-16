@@ -9,9 +9,15 @@ Blockly workspace и namespace, объединяющий несколько task
 Поля: ID, имя, schema version, task refs, library refs, global namespace, build profile, optional description.
 
 ## Task
-Единица планирования внутри CodeSpace. Владеет одним MIPS workspace, execution class, threadCount, entry point, priority, parameters, dependencies, resource hints и optional processor affinity.
+Логическое описание программы внутри CodeSpace. Владеет MIPS workspace, execution class, `threadCount` (запрошенным количеством Worker ресурсов), entry point, priority, parameters, dependencies, resource hints и optional processor affinity.
 
-executionClass: static или dynamic. threadCount: количество независимых экземпляров. Task split count — производная компиляции и не хранится как настройка пользователя.
+`executionClass`: static или dynamic. `threadCount`: число выделяемых Worker, не число запусков задачи. Число Task Instances создаётся отдельно операциями start/spawn. Segment count — производная компиляции и не хранится как пользовательская настройка.
+
+## Task Instance
+Отдельный запущенный экземпляр Task с уникальным `instanceId`, lifecycle state, continuation и независимым context. Context принадлежит Task Instance, а не Worker; разные instances не разделяют local state.
+
+## Worker
+Исполнительный ресурс, состоящий из одного processor или processor group, определённой compiler splitting/placement. Master Kernel назначает READY Task Instance на совместимый Worker; Worker исполняет один instance context за раз и может переключаться на другой после Yield.
 
 ## Library
 Каталог-пакет с одним или несколькими MIPS-модулями, экспортируемыми функциями, block definitions, type descriptors, dependencies и version metadata. Library добавляет Toolbox category, но не изменяет универсальные base blocks.
@@ -31,11 +37,13 @@ Stable symbol ID, lexical name, scope (super/global/local), inferred type set, m
 ## Инварианты
 
 - CodeSpace владеет global namespace.
-- Task instance владеет local values.
+- Task Instance владеет local values и persistent context.
 - Project/system deployment владеет super namespace.
-- У dynamic task каждый instance имеет отдельный сериализуемый context.
-- У static task context остаётся в processor-resident slot.
-- Native Object нельзя помещать в shared memory как pointer.
+- У каждого Task Instance собственный context независимо от execution class.
+- На Yield compiler-derived may-write set сохраняется в context; restore/read set вычисляется отдельно.
+- Worker исполняет один Task Instance context за раз; один instance не назначается двум Worker одновременно.
+- Master Kernel является единственным assignment authority; Worker не claim-ят общую очередь.
+- Native Object нельзя помещать в shared memory как pointer; Object-bearing Task остаётся static/processor-affine.
 - Display name может меняться; durable ID не меняется.
 - IDE preferences не записываются в VFS.
 - Configuration располагается отдельно от system source.
