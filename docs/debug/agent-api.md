@@ -102,9 +102,9 @@ The client calls `core.getCapabilities` before using optional operations. The re
 - `limits`, including `maxTraceEvents`, `maxBulkRead`, `maxTimeoutMs` and `idempotencyTtlMs`;
 - processor kinds/capabilities;
 - `gameVersion`, `modVersion`, provider identity and schema revision;
-- target capabilities such as `clock.second.monotonic-wall`.
+- target capabilities such as `clock.second.monotonic-wall` and per-processor `processor.yield`.
 
-A target implementing Mlogly wait semantics must advertise `clock.second.monotonic-wall`. A target without it is incompatible with the language wait contract and returns/raises `CLOCK_SOURCE_NOT_WALLCLOCK`; the client must not silently substitute vanilla simulation-time `@second`. Cached capabilities are invalidated on provider/game/mod/schema changes, including `core.versionChanged`.
+A target implementing Mlogly wait semantics must advertise `clock.second.monotonic-wall` and each supported processor profile must advertise `processor.yield`. A target without it is incompatible with the language wait contract and returns/raises `CLOCK_SOURCE_NOT_WALLCLOCK`; the client must not silently substitute vanilla simulation-time `@second`. Cached capabilities are invalidated on provider/game/mod/schema changes, including `core.versionChanged`.
 
 ### Idempotency, timeouts and retry
 

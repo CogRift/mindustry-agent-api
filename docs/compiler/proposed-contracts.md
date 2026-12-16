@@ -530,7 +530,7 @@ The normative v1 request/response/event envelopes, operation namespaces, capabil
 6. Определить измеряемую стоимость draw и иных специальных команд на живой игре.
 7. Уточнить оставшиеся op IDs, permission/capability binding и provider-specific error details Agent API registry.
 8. Определить JSON Schema для build/execution-threads.json и его связь с ModuleSet/VerifiedBundle.
-9. Для каждого target processor profile измерить runtime throughput и стоимость Processor Yield; не смешивать @ipt и generated program-size limit.
+9. Каждый target processor profile должен объявить capability `processor.yield`; измерить её стоимость и runtime throughput, не смешивая @ipt и generated program-size limit.
 10. Проверить, насколько стабилен @counter-delta как telemetry signal; он не является прямым счётчиком реально исполненных инструкций.
 
 До закрытия OPEN-вопросов эти пункты остаются PROPOSED и не должны трактоваться как уже реализованные гарантии.

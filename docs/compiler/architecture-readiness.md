@@ -93,7 +93,7 @@ A static polling wait is a short MLOG image. Yield Inserter must place Processor
 - Do not begin Scheduler before the single-writer dispatch/mailbox and timer-queue contracts are defined.
 - Do not introduce temporary IR structures without a typed boundary and migration/version policy.
 - Do not hardcode commands, costs or effects in compiler passes; use the versioned command registry.
-- Never emit native `WaitI`, including as Processor Yield. Processor Yield must use its own declared target-supported operation; targets without it are incompatible.
+- Never emit native `WaitI`, including as Processor Yield. Processor Yield must use its own declared target/mod capability `processor.yield`; targets without it are incompatible, and no `wait 0`/native WaitI fallback is allowed.
 - Do not convert an Object-bearing static task into dynamic merely because no resident slot is available.
 - Do not treat version checking as CAS or claim atomicity in MLOG shared memory.
 - Do not call @counter-delta an exact executed-instruction counter or CPU utilization.

@@ -33,7 +33,6 @@ Logical JSON example:
       "pollNext": null,
       "timerQueueRef": null
     },
-    "extensions": {}
   }
 }
 ```

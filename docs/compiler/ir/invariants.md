@@ -52,7 +52,7 @@
 
 ## Wait and wall-clock contract
 
-1. Mlogly-generated code never emits native `WaitI` for any purpose. Processor Yield is a separate typed operation lowered only through a distinct target-supported primitive; a target without it is rejected with `PROCESSOR_YIELD_UNSUPPORTED`.
+1. Mlogly-generated code never emits native `WaitI` for any purpose. Processor Yield is a separate typed operation lowered only through the target capability `processor.yield`, provided by the Mlogly target/mod; a target without it is rejected with `PROCESSOR_YIELD_UNSUPPORTED`. It is never lowered to native `WaitI` or `wait 0`.
 2. A `wait(duration)` deadline is evaluated once on entry: `deadline = @second + duration`, with double arithmetic/comparison and `@second < deadline`.
 3. L1 rejects negative, non-finite or not-provably-finite duration with `WAIT_DURATION_NOT_FINITE`; zero is immediate completion. L8 warns `WAIT_EXCEEDS_PRACTICAL_HORIZON` when duration exceeds `maxPracticalWait`.
 4. Mlogly `@second` is a monotonic double wall-clock in fractional seconds and continues while the game is paused. Stock vanilla Mindustry does not currently satisfy this; compatible targets must provide the wall-clock override capability.
@@ -62,7 +62,7 @@
 8. Every polling-loop backedge has Processor Yield. Static wait resumes with resident executor/@counter and consumes one bounded execution slice per check; dynamic wait additionally enters scheduler WAITING_TIMER/WAITING_CONDITION.
 9. Program-image size and per-tick runtime throughput are separate budgets.
 
-**Property tests:** no native WaitI reaches any Mlogly-generated module; Processor Yield is emitted only through its separate declared target capability; duration mutation after entry does not change deadline; negative/NaN/Infinity are rejected; the clock continues through game pause on compatible target; wait completes within the configured ±1 tick bound under the supported profile; nested waits have distinct slots; static polling yields each slice.
+**Property tests:** no native WaitI reaches any Mlogly-generated module; Processor Yield is emitted only through its separate declared `processor.yield` target capability; duration mutation after entry does not change deadline; negative/NaN/Infinity are rejected; the clock continues through game pause on compatible target; wait completes within the configured ±1 tick bound under the supported profile; nested waits have distinct slots; static polling yields each slice.
 
 ## Effects, safe points and splitting preconditions
 
