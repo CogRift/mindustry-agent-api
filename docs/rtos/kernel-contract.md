@@ -147,7 +147,13 @@ Condition polling defaults to one simulation tick. Per-pass configuration overri
 
 Dynamic WAITING instances are not made READY until the next simulation-clock poll/deadline. A static wait remains inside its same dedicated Worker and preserves resident execution state; the safe point must not turn it into a multiplexable context.
 
-## 10. Master lease, epoch and Worker quorum
+## 10. Recovery policy by execution class
+
+- **Static Worker/instance loss:** the bound static Task Instance becomes FAILED. Its processor-resident execution position/scalar state was not serialized, so Master must not restore it on another processor or Worker. A restart is a fresh Task Instance with a new identity and a newly allocated dedicated Worker, never an implicit continuation resume.
+- **Dynamic Worker loss:** restoration is permitted only from a committed, validated dynamic context after the former Worker has stopped writing. The replacement Worker must remain bound to the same Task definition.
+- A Worker is never reassigned to a different Task definition as part of recovery.
+
+## 11. Master lease, epoch and Worker quorum
 
 Failover uses a lease plus monotonically increasing master epoch and Worker quorum. A heartbeat timeout alone does not grant ownership.
 
@@ -159,13 +165,13 @@ Failover uses a lease plus monotonically increasing master epoch and Worker quor
 
 **Safety limitation:** shared-memory lease is logical fencing, not physical fencing. It cannot stop a stale processor from arbitrary unguarded MLOG writes. Every protected operation must validate the current token. No external watchdog mod or non-vanilla game modification is required.
 
-## 11. Global Watchdog and telemetry
+## 12. Global Watchdog and telemetry
 
 Global Watchdog tracks Worker heartbeat age, progress, Master lease renewal, scheduler liveness and quorum observations. Thresholds use simulation ticks and pause with simulation.
 
 Each Worker reports workerId, taskId, processorIds, current instance/segment where applicable, dispatchSequence, masterEpoch/lease identity, heartbeat/progress sequence, invocation/yield/completion ticks, completed/failed counts, pending count, queue depth, estimated load/capacity and fault state.
 
-## 12. OPEN / roadmap
+## 13. OPEN / roadmap
 
 - Exact processor-group composition and handoff for split dynamic tasks.
 - Static Task memory ABI, fixed-array descriptor layout and bounds-check lowering.

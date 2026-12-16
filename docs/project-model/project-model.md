@@ -14,7 +14,7 @@ Blockly workspace и namespace, объединяющий несколько task
 `executionClass`: static или dynamic. `threadCount`: число выделяемых Worker, не число запусков задачи. Число Task Instances создаётся отдельно операциями start/spawn. Segment count — производная компиляции и не хранится как пользовательская настройка.
 
 ## Task Instance
-Отдельный запущенный экземпляр Task с уникальным `instanceId`, lifecycle state, continuation и независимым context. Context принадлежит Task Instance, а не Worker; разные instances не разделяют local state.
+Отдельный запущенный экземпляр Task с уникальным `instanceId`, lifecycle state и независимым local state. Dynamic Task Instance дополнительно имеет resumable continuation/context; у static Task Instance execution state остаётся processor-resident и не сериализуется на Yield. Разные instances не разделяют local state.
 
 ## Worker
 Исполнительный ресурс, закреплённый за одной Task definition, состоящий из одного processor или processor group согласно splitting/placement. Worker никогда не исполняет другую Task definition. Для static Task Worker закреплён за единственным Task Instance. Для dynamic Task Worker может последовательно обслуживать несколько instances только своей Task, сохраняя/восстанавливая их context на Yield.
