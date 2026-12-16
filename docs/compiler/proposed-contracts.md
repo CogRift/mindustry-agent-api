@@ -239,7 +239,7 @@ L_after:
 
 ### 3.4. Safe point внутри wait
 
-Для static-задачи yield-safe-point — no-op. Processor продолжает исполнять polling loop. Это не означает фиксированные две инструкции в секунду или одну итерацию на тик: Logic processor исполняет инструкции до исчерпания доступного per-tick allowance, если instruction не вызвала yield. Поэтому статический wait может занять практически весь доступный `@ipt` throughput на каждом simulation update в течение ожидания. Реальная стоимость зависит от processor profile и должна измеряться.
+Для static-задачи yield-safe-point — no-op. Processor продолжает исполнять polling loop. Это не означает фиксированные две инструкции на тик или одну итерацию на тик: Logic processor исполняет инструкции до исчерпания доступного per-tick allowance, если instruction не вызвала yield. Поэтому статический wait может занять практически весь доступный `@ipt` throughput на каждом simulation update в течение ожидания. Реальная стоимость зависит от processor profile и должна измеряться.
 
 Для dynamic-задачи safe point сохраняет deadline и logical continuation, затем передаёт управление RTOS:
 

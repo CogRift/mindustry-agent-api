@@ -49,7 +49,7 @@
 
 1. Mlogly wait never emits native `WaitI`.
 2. A `wait(duration)` deadline is evaluated once on entry: `deadline = @second + duration`.
-3. Duration must be numeric, finite and nonnegative; negative values are specified as immediate no-op, zero is immediate completion, and non-finite values diagnose `WAIT_DURATION_NOT_FINITE`.
+3. Duration must be numeric and finite; negative values are specified as immediate no-op, zero is immediate completion, and NaN/Infinity diagnose `WAIT_DURATION_NOT_FINITE`.
 4. All wait/poll intervals are expressed in fractional seconds; a field named `waitUntilPollTicks` is forbidden in the compiler config contract.
 5. Wait uses the Mindustry simulation clock exposed by `@second`, not host wall-clock. If the underlying simulation tick is paused, the deadline does not advance.
 6. Time precision is target-dependent: nominal cadence, float quantization and game-update scheduling are validated for each supported build.
