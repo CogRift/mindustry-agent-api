@@ -44,7 +44,7 @@ This JSON is a logical description. Runtime serialization uses numeric shared-me
 | Section | Required | Contents | Version |
 |---|---|---|---|
 | `header` | Yes | taskId, instanceId, segmentId, resumeContinuationId, schemaVersion, capabilityFlags, frameBase | Own sectionVersion |
-| `locals` | Yes; may be empty | Live local variables needed after the safe point | Own sectionVersion |
+| `locals` | Yes; may be empty if no serializable variables exist | Persistent serializable Task Instance variables and their validity state; not only values live after the immediate safe point | Own sectionVersion |
 | `temps` | No | Temporary values live across Yield | Own sectionVersion |
 | `control` | No | loopState[], callStack[], exceptionState, awaitingOp | Own sectionVersion |
 | `clock` | No | wait.deadline slots, poll.next, timerQueueRef | Own sectionVersion |

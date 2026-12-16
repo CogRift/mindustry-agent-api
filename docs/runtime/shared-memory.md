@@ -37,7 +37,7 @@ Canonical address — (logicalMemoryId, physicalKind, index). Bank index 0–511
 
 ## Allocation regions
 
-Отдельно выделяются super variables, global variables per CodeSpace, dynamic task contexts per task/instance, scheduler queues, continuation descriptors, master/slave telemetry, watchdog, inventory metadata and firmware-owned ranges. У каждой allocation записи есть owner, size, serializer, schema version and lifetime. Пересечение диапазонов запрещено.
+Отдельно выделяются super variables, global variables per CodeSpace, persistent Task Instance contexts per task/instance, scheduler queues, continuation descriptors, master/slave telemetry, watchdog, inventory metadata and firmware-owned ranges. У каждой allocation записи есть owner, size, serializer, schema version and lifetime. Пересечение диапазонов запрещено.
 
 ## Concurrency and ownership
 
@@ -81,9 +81,9 @@ Shared records use fixed schemas and explicit owner. Multi-position records incl
 MLOG memory is numeric. Native Object references are never stored as pointers.
 
 
-## Frame page allocator — PROPOSED
+## Task Instance context page allocator — PROPOSED
 
-Dynamic task frames use fixed-size logical pages over the unified shared-memory address space.
+Task Instance context frames use fixed-size logical pages over the unified shared-memory address space for both static and dynamic execution classes.
 
 - `compiler.conf.sharedMemory.pageCells` is the number of Cell-capacity units per logical page. One unit equals one Memory Cell block (64 numeric slots). Suggested initial profile: 32 units/page (2048 numeric slots); this is configurable, not a universal hardware limit.
 - One Memory Bank block contains 512 numeric slots and therefore backs eight Cell-capacity units. The page allocator can back a logical page from Cells, Banks or several physical ranges.

@@ -17,8 +17,8 @@
 | Compiler frontend | нормализация и typed IR | Block Environment + graph + contracts | AST / TypedModel |
 | IR and async lowering | HIR, state machines, continuation and frame layout | AST / TypedModel | L0–L8 typed artifacts |
 | Yield Inserter | safe-point analysis and automatic yield lowering | CFG + effects + budget config | ContinuationIR |
-| Task splitter | безопасные границы и fit | ContinuationIR + processor profile | sequential segments + execution manifest |
-| Task splitter | безопасные границы и fit | IR + processor profile | sequential segments |
+| Task splitter | безопасные границы, greedy partition с обратной связью и fit | ContinuationIR + processor/Worker-group profiles | sequential segments + execution manifest |
+
 | Placement planner | формирование Worker/Worker-group pool и назначение READY Task Instances | split plan + processor profiles + load model | Worker allocation + processor groups |
 | Scheduler generator | queues, task states, dispatch | deployment plan | scheduler MLOG units |
 | Master generator | boot, inventory, watchdog, Task Instance lifecycle and sole Worker assignment | cluster + lease/dispatch contract | Master Kernel program |

@@ -40,7 +40,7 @@ Object-returning paths carry Object type effect.
 - if/while/do-while;
 - try/catch as Mlogly control flow lowered to explicit status/branch handling where native MLOG has no matching primitive;
 - spawn/join or equivalent task-instance operations;
-- threadCount and task instance identity;
+- threadCount as requested Worker-resource count, independent Task Instance IDs and segment count;
 - Yield, continuation and cancellation/status checks.
 
 ### Optional shared categories

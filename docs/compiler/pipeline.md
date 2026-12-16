@@ -8,8 +8,8 @@ Mlogly uses a project-configured, data-driven pass graph. The project stores the
 
 - [L0–L8 stage contracts](ir/L0-L8.contracts.md) — typed input/output artifacts, preconditions, postconditions and per-stage checks.
 - [Cross-stage invariants](ir/invariants.md) — source mapping, determinism, effects, CFG, continuation, wait, safe-point and graph invariants.
-- [Proposed compiler/runtime contracts](proposed-contracts.md) — project pipeline graph, Block Environment, async lowering, dynamic frame, Yield Inserter, Task Splitter, execution manifest, runtime and Agent API.
-- [Architecture readiness and acceptance plan](architecture-readiness.md) — readiness gate, trade-offs, live-game validation, anti-patterns and next PR scope.
+- [Proposed compiler/runtime contracts](proposed-contracts.md) — project pipeline graph, Block Environment, async lowering, Task Instance context frame, Worker-dispatch Yield Inserter, Task Splitter, execution manifest, runtime and Agent API.
+- [Architecture readiness and acceptance plan](architecture-readiness.md) — readiness gate, trade-offs, live-game validation, anti-patterns and implementation-readiness gates.
 
 ## Logical stage map
 
@@ -29,6 +29,6 @@ L0+L1 and L5+L6+L7 may be hosted by combined MVP passes, but their artifact cont
 
 ## Build outputs
 
-Intermediate artifacts remain under `build/`; `build/execution-threads.json` describes every generated execution instance and its segment chain. `out/` contains final MLOG images only.
+Intermediate artifacts remain under `build/`; `build/execution-threads.json` describes Tasks, requested/allocated Workers, Task Instances, segment chains and Master-published assignments. `out/` contains final MLOG images only.
 
 Compiler correctness is established by stage invariants and their contract/property tests, not by the presence of a long ordered checklist.
