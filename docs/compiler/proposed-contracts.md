@@ -190,7 +190,10 @@ MVP может физически объединить L0+L1 и L5+L6+L7. Стр
 
 ### 3.1. Нативный WaitI запрещён
 
-Все конструкции Mlogly wait разворачиваются compiler в polling state machine. Backend никогда не генерирует native Mindustry `WaitI`. Каждый polling pass завершается scheduler-visible Yield. Yield сохраняет изменённую часть контекста Task Instance и передаёт управление Worker dispatcher. Это правило одинаково для static и dynamic tasks.
+Все конструкции Mlogly wait разворачиваются compiler в polling state machine. Backend никогда не генерирует native Mindustry `WaitI`. Каждый polling loop имеет Yield/safe point на обязательном backedge, но сохранение execution state зависит от execution class:
+
+- **Static:** сохраняет processor-resident execution state и продолжает тот же dedicated Task Instance. На Yield нет сериализации контекста в shared-memory frame, смены instance или освобождения Worker для другой задачи.
+- **Dynamic:** сохраняет compiler-derived may-write set, continuation/control state, публикует outbox result и возвращается в dispatcher. Master может назначить этому Worker другой instance только той же Task.
 
 ### 3.2. Lowering wait(duration)
 
@@ -201,10 +204,17 @@ deadline = @second + durationExpr
 L_check:
   if @second < deadline: goto L_yield
   goto L_after
+
 L_yield:
-  save_modified_context()
-  publish_yield_result()
-  jump worker_dispatcher
+  if executionClass == dynamic:
+    persist_compiler_may_write_set()
+    persist_resume_continuation_and_control_state()
+    publish_worker_result()
+    jump worker_dispatcher
+  else:
+    // keep the same static Task Instance and processor-resident state
+    continue_same_static_worker_path
+
 L_after:
   // продолжение после wait
 ```
@@ -219,7 +229,7 @@ L_after:
 6. L8 выдаёт `WAIT_EXCEEDS_PRACTICAL_HORIZON`, если duration превышает `maxPracticalWait` в `compiler.conf`. Само значение остаётся допустимым при конечном deadline.
 7. Конечность deadline после сложения также проверяется, если диапазон исходного выражения допускает overflow.
 8. Каждый syntactic wait site получает отдельный стабильный слот deadline, идентифицируемый через `stableNodeId`. Вложенные wait не разделяют слоты.
-9. Polling pass завершается Yield и передаёт управление Worker dispatcher; он не должен крутить polling loop внутри одного execution slice до исчерпания всего доступного бюджета.
+9. Polling pass завершается execution-class-specific Yield и не должен крутить polling loop внутри одного execution slice до исчерпания всего доступного бюджета.
 
 ### 3.3. wait until(condition)
 
@@ -229,7 +239,7 @@ L_after:
 - Разрешены как pure, так и effectful conditions. Pure condition может оптимизироваться в пределах контракта; effectful condition повторно выполняется на каждом poll, результат не кэшируется между polls.
 - Подписки sensor subscribe/unsubscribe остаются расширением v2; MVP использует polling.
 - Базовый poll period — один simulation tick. Конфигурация: per-pass config → project `compiler.conf` → built-in default. Единицы задаются согласно simulation-clock target profile.
-- После каждого незавершённого poll текущий экземпляр сохраняет изменённые значения, публикует Yield и возвращается в Worker dispatcher. Master может назначить Worker другую Task Instance до следующего poll этой.
+- После каждого незавершённого poll static Task остаётся на своём dedicated Worker/instance без context snapshot; dynamic Task сохраняет свой may-write set/control state и возвращается к dispatcher. Master может назначить этому dynamic Worker другую Task Instance только той же Task.
 
 ### 3.4. Execution-class-specific Yield contract
 
@@ -275,7 +285,7 @@ Mlogly не требует mod-provided Processor Yield opcode/capability. Backe
 
 ### 3.6. Инварианты L3
 
-После L3 wait представлены явными CFG/state-machine переходами. Для каждого polling backedge существует safe point с Yield. Для каждого Task Instance существует независимый контекст; число Worker ресурсов, Task Instances и segment count не выводится одно из другого.
+После L3 wait представлены явными CFG/state-machine переходами. Для каждого polling backedge существует execution-class-specific safe point. Dynamic Task Instance имеет независимый persistent context; static Task Instance имеет processor-resident execution state и dedicated Worker. Worker count, Task Instance count и segment count остаются различными измерениями с static one-Worker-per-instance rule.
 
 ## 4. Task Instance context и continuation
 
@@ -288,7 +298,7 @@ Mlogly не требует mod-provided Processor Yield opcode/capability. Backe
 - обязательные секции: `header` и `locals`; locals может быть пустой только если у instance нет сериализуемых переменных;
 - опциональные секции: `temps`, `control`, `clock`, namespace-keyed `extensions`;
 - header включает `taskId`, `instanceId`, `workerId` текущего владельца/assignment при необходимости, `segmentId`, `resumeContinuationId`, `schemaVersion`, `capabilityFlags` и logical page reference `frameBase`;
-- L4 вычисляет compile-time save write-set и отдельный restore/read set; capabilityFlags отражает фактически присутствующие секции;
+- L4 вычисляет compile-time save write-set и отдельный restore/read set только для dynamic frames; capabilityFlags отражает фактически присутствующие dynamic context sections;
 - frame используется только dynamic Task Instances и размещается в logical shared-memory pages по `compiler.conf.sharedMemory.pageCells`;
 - static Task Instance не имеет serialized continuation frame на Yield; его fixed-size arrays описываются отдельным static Task memory allocation;
 - текущий dynamic Worker — единственный writer context instance до Yield; Master читает идентификаторы/continuation metadata, но не изменяет user variables.
@@ -299,11 +309,12 @@ Mlogly не требует mod-provided Processor Yield opcode/capability. Backe
 
 ### 4.3. Save write-set, restore read-set и control state
 
-- Save write-set — compile-time conservative union всех переменных, которые могут быть изменены от момента загрузки контекста до safe point, с учётом CFG paths и транзитивных writes функций/library calls.
-- Все члены write-set записываются при Yield, включая conditional writes. Это не runtime dirty tracking.
-- Restore/read set определяется для continuation отдельно: Worker загружает требуемые значения, а persistent context сохраняет остальные.
-- Liveness может минимизировать restore/read set и временные значения, но не может удалить из persistent context переменную, которая ранее была изменена и должна пережить следующие переключения.
-- `control` сохраняет loop state, call stack, exception handlers/pending exception/finally position, wait state и прочее, что нужно для точного возобновления.
+- Для dynamic safe points: Save write-set — compile-time conservative union всех переменных, которые могут быть изменены от момента загрузки контекста до safe point, с учётом CFG paths и транзитивных writes функций/library calls.
+- Все члены dynamic write-set записываются при Yield, включая conditional writes. Это не runtime dirty tracking.
+- Dynamic restore/read set определяется для continuation отдельно: Worker загружает требуемые значения, а persistent context сохраняет остальные.
+- Liveness может минимизировать dynamic restore/read set, но не может удалить из persistent context переменную, которая ранее была изменена и должна пережить следующие переключения.
+- Static Task не имеет serialized may-write/restore frame protocol: scalar local/execution state остаётся processor-resident; fixed-size arrays находятся в separate Task-owned memory allocation.
+- `control` section dynamic frame сохраняет loop state, call stack, exception handlers/pending exception/finally position, wait state и прочее, что нужно для точного возобновления. Static control state remains resident.
 - `schemaVersion` версионирует общий контекст и continuation table; любое несовместимое изменение mapping/semantics continuation требует increment schemaVersion. Старый контекст без совместимой миграции отвергается с `CTX_SCHEMA_MISMATCH`.
 
 ### 4.4. Object affinity
@@ -331,12 +342,12 @@ Yield Inserter — отдельный L4 pass с passId **mly.yield.inserter**. 
 3. **Try/catch/finally:** Yield разрешён на доказанных безопасных границах циклов внутри этих регионов. Произвольные точки внутри try/finally не разрешаются. Active handler, pending exception и finally/cleanup position входят в persisted control state.
 4. **Обязательные точки:** каждый потенциально бесконечный loop и каждый polling loop содержит safe point на соответствующем backedge; wait, join, spawn/cancel имеют согласованные lifecycle boundaries.
 5. **Бюджет:** если `maxInstructionsBetweenYields` превышен, вставить точку на ближайшей допустимой границе; если это невозможно — `NO_SAFEPOINT_WITHIN_BUDGET`.
-6. **Save/dispatch lowering:** для обоих execution classes сгенерировать запись compile-time may-write set, continuation/control state, публикацию Worker outbox и переход к embedded Worker dispatcher. Нет специального target Processor Yield operation.
+6. **Save/dispatch lowering:** для dynamic execution сгенерировать запись compile-time may-write set, continuation/control state, публикацию Worker outbox и переход к embedded Worker dispatcher. Для static execution сгенерировать safe-point path без frame save; он возвращает выполнение тому же dedicated Task Instance. Нет специального target Processor Yield operation.
 7. **Fairness:** loop без доказуемой верхней границы обязан Yield на каждом релевантном backedge.
 
 ### 5.3. Постусловие L4
 
-Каждый polling loop и каждый потенциально бесконечный loop содержит Worker-dispatch Yield. Каждый Yield имеет write-set, restore/read-set, continuation и mailbox transition. Save/restore/dispatch costs учитываются перед Task Splitter; L8 проверяет итоговые MLOG images и ограничения target profile.
+Каждый polling loop и каждый потенциально бесконечный loop содержит execution-class-specific Yield. Dynamic Yield имеет write-set, restore/read-set, continuation и mailbox transition; static Yield сохраняет resident state, не имеет frame write-set и не меняет instance binding. Cost model учитывает dynamic save/restore, static Task data access, dispatcher и RTOS overhead; L8 проверяет итоговые MLOG images и memory allocations.
 
 ## 6. Async-конструкции
 
@@ -346,7 +357,7 @@ Yield Inserter — отдельный L4 pass с passId **mly.yield.inserter**. 
 
 - На L3 создаётся instanceId и header дочернего instance, запись публикуется в shared memory, статус становится READY.
 - Родитель получает childHandle = { instanceId }.
-- Execution class child instance должен быть совместим с доступным Worker/Worker-group allocation; Master Kernel назначает Worker после публикации READY.
+- Static child Task Instance должен получить отдельный dedicated Worker; dynamic child instance может быть добавлен в пул той же Task и затем назначен Master на один из её Workers.
 - `threadCount` задаёт Worker capacity Task, а не число child instances. Количество child instances создаётся вызовами start/spawn и не выводится из Worker count.
 
 **join(handle):**
@@ -361,7 +372,7 @@ Yield Inserter — отдельный L4 pass с passId **mly.yield.inserter**. 
 - L3 вводит явное exceptionState и диапазон continuation IDs для try-региона.
 - raise(err) переходит к handlerContinuationId, если activeTryId установлен; иначе переводит task в FAILED и порождает UNHANDLED_EXCEPTION.
 - finally выполняется всегда; после его тела выполняется re-raise исходного исключения, если оно не подавлено явно.
-- Yield разрешён только на compiler-proven loop safe points внутри try/catch/finally. Произвольное Yield внутри protected region не подразумевается. Active handler, pending exception, cleanup/finally position и re-raise state сохраняются в контексте; finally выполняется при cancellation/unwind, затем pending exception повторно поднимается, если явно не подавлено.
+- Yield разрешён только на compiler-proven loop safe points внутри try/catch/finally. Произвольное Yield внутри protected region не подразумевается. Dynamic Task сохраняет active handler, pending exception, cleanup/finally position и re-raise state в context; static Task сохраняет это состояние processor-resident. Finally выполняется при cancellation/unwind, затем pending exception повторно поднимается, если явно не подавлено.
 
 
 ### 6.3. Effects taxonomy and registry manifests
