@@ -40,40 +40,42 @@
 
 1. Every HIR basic block has one explicit terminator and fully declared successors.
 2. No implicit fall-through is allowed at L2 or later.
-3. Every dynamic safe point has a continuation table entry and a frame schema.
+3. Every Task Instance has its own persistent context and logical `resumeContinuationId`.
 4. `resumeContinuationId` is a logical key into the continuation table; it is not an instruction index, address or `@counter`.
-5. All live-across-yield values are included in the frame and serializable; dead values are omitted.
-6. Restore is accepted only when frame schema and continuation table versions are compatible.
+5. At every scheduler-visible Yield, the compiler-derived conservative may-write set is persisted. It includes every variable that may have been modified since context load, including conditional and transitive call writes.
+6. Restore/read set is derived separately for the selected continuation. Liveness may minimize restore work but does not delete persisted modified values.
 7. Safe points may not reorder observable non-idempotent effects.
-8. Yield inside try is rejected unless the pass config explicitly enables the documented alternate semantics.
+8. Yield inside try/catch/finally is allowed only at compiler-proven loop-safe points; handler, pending exception and finally state survive suspension.
 
-**Property tests:** every resume key resolves once; frame contains exactly the required live values; CFG terminators and successor sets agree.
+**Property tests:** every resume key resolves once; conditional/transitive may-writes are saved; restore set satisfies continuation reads; CFG terminators and successor sets agree.
 
+## Wait and simulation-clock contract
 
-## Wait and wall-clock contract
+1. Mlogly-generated code never emits native `WaitI`.
+2. Yield uses ordinary vanilla MLOG control flow: save context, publish the Worker outbox result, then jump to the embedded Worker dispatcher. No mod-provided Processor Yield capability exists in the contract.
+3. A plain jump without save/commit/outbox publication and dispatcher inbox validation is not a Yield.
+4. A `wait(duration)` deadline is evaluated once on entry: `deadline = @second + duration`, with double arithmetic and `@second < deadline`.
+5. Mlogly `@second` is simulation time and pauses with the game. Wait deadlines therefore do not elapse during a game pause.
+6. Negative, non-finite or not-provably-finite durations fail with `WAIT_DURATION_NOT_FINITE`; zero completes immediately; L8 warns above `maxPracticalWait`.
+7. Every wait/poll loop has Yield on each required polling backedge for both static and dynamic Task Instances.
+8. `wait until` uses versioned snapshots. Pure and effectful conditions are allowed; effectful conditions are re-executed on every poll and never cached across polls.
+9. Poll period precedence is per-pass configuration → project `compiler.conf` → built-in default; the default is one simulation tick.
+10. Long-wait diagnostics cover both per-iteration execution cost and total expected `@ipt` consumption.
 
-1. Mlogly-generated code never emits native `WaitI` for any purpose. Processor Yield is a separate typed operation lowered only through the target capability `processor.yield`, provided by the Mlogly target/mod; a target without it is rejected with `PROCESSOR_YIELD_UNSUPPORTED`. It is never lowered to native `WaitI` or `wait 0`.
-2. A `wait(duration)` deadline is evaluated once on entry: `deadline = @second + duration`, with double arithmetic/comparison and `@second < deadline`.
-3. L1 rejects negative, non-finite or not-provably-finite duration with `WAIT_DURATION_NOT_FINITE`; zero is immediate completion. L8 warns `WAIT_EXCEEDS_PRACTICAL_HORIZON` when duration exceeds `maxPracticalWait`.
-4. Mlogly `@second` is a monotonic double wall-clock in fractional seconds and continues while the game is paused. Stock vanilla Mindustry does not currently satisfy this; compatible targets must provide the wall-clock override capability.
-5. Language accuracy target is ±1 processor tick (≈16.7 ms at 60 ticks/s). Runtime checks occur on the first processor slice at/after the deadline; if execution was suspended during pause, the expired wait completes on the first slice after resume.
-6. All wait/poll intervals are fractional seconds; `waitUntilPollTicks` is forbidden and `waitUntilPollSeconds` is used.
-7. Every syntactic wait site has a distinct stable deadline/frame slot. Nested wait sites never alias or reuse one another's slots.
-8. Every polling-loop backedge has Processor Yield. Static wait resumes with resident executor/@counter and consumes one bounded execution slice per check; dynamic wait additionally enters scheduler WAITING_TIMER/WAITING_CONDITION.
-9. Program-image size and per-tick runtime throughput are separate budgets.
-
-**Property tests:** no native WaitI reaches any Mlogly-generated module; Processor Yield is emitted only through its separate declared `processor.yield` target capability; duration mutation after entry does not change deadline; negative/NaN/Infinity are rejected; the clock continues through game pause on compatible target; wait completes within the configured ±1 tick bound under the supported profile; nested waits have distinct slots; static polling yields each slice.
+**Property tests:** no native WaitI; Yield lowering uses only vanilla MLOG; saved write-set is complete; duration is captured once; simulation pause suspends deadline progression; effectful conditions execute each poll; versioned snapshots are internally consistent; nested wait slots remain distinct.
 
 ## Effects, safe points and splitting preconditions
 
-1. Safe points are selected from block-manifest `safePointAfter` policies only at CFG boundaries proven safe for liveness, effect ordering, serializer availability and exception-region policy. `always`, `afterCommit`, `never` and `conditional` have the exact semantics declared in the manifest contract.
-2. Every potentially unbounded loop has a safe point/Processor Yield on each relevant backedge or fails with `UNBOUNDED_LOOP_WITHOUT_SAFEPOINT`. A plain jump instruction does not itself yield.
-3. Every wait has an explicit timer/condition continuation transition; every cyclic polling backedge has a distinct Processor Yield operation.
-4. Spawn/join/cancel transitions publish and consume state through the versioned runtime contract.
-5. Splitter is not specified as implementation-ready until cost units distinguish code size, per-tick throughput, RTOS dispatch and save/restore.
-6. Static tasks are never split or demoted to dynamic due to capacity shortage.
+1. Safe points are selected from block-manifest `safePointAfter` policies only at CFG boundaries proven safe for effect ordering, context save and exception-region policy.
+2. Every potentially unbounded loop and polling loop has a safe point on each relevant backedge or fails with `UNBOUNDED_LOOP_WITHOUT_SAFEPOINT`.
+3. Every safe point has a compiler-derived may-write set, continuation, required control-state save and Worker dispatcher transition.
+4. Yield inside exception regions is limited to loop-safe points; finally/cancellation behavior is preserved.
+5. Splitter cost includes generated dispatcher, context save/restore, mailbox and assignment overhead for both execution classes.
+6. Static Tasks are not split or demoted to dynamic due to capacity shortage. Dynamic segments of one Task Instance are strictly sequential.
 
-**Property tests:** generated boundaries obey safe-point proof; no dynamic segment exceeds target program-size allowance after actual codegen; static tasks are either fully placeable or fail with a capacity diagnostic.
+**Property tests:** safe-point proofs preserve effect order; modified writes survive context switches; no dynamic segment exceeds actual target program-size limits; static tasks either fit their allowed Worker topology or fail explicitly.
+
+
 
 ## Pipeline graph and pass registry
 
@@ -89,29 +91,33 @@
 
 ## Runtime manifest and verification
 
-1. `build/execution-threads.json` describes all planned execution instances and segments, including rejected/unplaced items with diagnostics.
-2. `threadCount` counts task instances; segment count counts sequential parts of one instance.
-3. Each dynamic instance references its frame schema and continuation table; each static instance references its resident processor slot.
-4. Scheduler and worker modules refer to matching manifest IDs and dispatch identities.
-5. All runtime records have explicit schema versions and stale-message identity fields.
-6. Frame pages are aligned and allocated from the logical page allocator; frameRef never embeds a physical link index.
-7. One instance owns writes to its frame; scheduler may inspect the stable header but cannot mutate frame sections.
+1. `build/execution-threads.json` describes Tasks, requested/allocated Workers, Task Instances, segment chains and rejected/unplaced allocations.
+2. `threadCount` counts requested Worker resources; Task Instance count is determined by start/spawn; segment count is determined by compiler splitting.
+3. Every assignment binds one Task Instance to one Worker/Worker group with current Master lease/epoch and dispatch sequence.
+4. One Worker runs at most one Task Instance context at a time; a Task Instance is active on at most one Worker at a time.
+5. Scheduler/assignment ownership belongs only to Master Kernel. Workers own their result/telemetry outboxes and the instance context only while assigned.
+6. A Worker may serve multiple Task Instances sequentially through context save/restore. Workers do not claim/steal work.
+7. Every Task Instance context has schema and continuation references; frameRef never embeds a physical link index.
 
-**Property tests:** manifest cross-references resolve against generated modules and VerifiedBundle; no segment is orphaned from its instance; no instance count is inferred from segment count.
+**Property tests:** manifest cross-references resolve; no segment is orphaned; instance count is never inferred from threadCount; no duplicate instance assignment exists; one Worker can switch contexts without state aliasing; stale dispatch identity is rejected.
+
+
 
 ## Frame schema and page memory
 
-1. Frame `header` and `locals` sections are mandatory; `locals` may be empty.
-2. Optional `temps`, `control`, `clock` and `extensions` are present only when required by the continuation.
-3. Every section has a `sectionVersion`; global `schemaVersion` is monotonic. Runtime rejects a future unsupported frame version with `CTX_SCHEMA_TOO_NEW`.
-4. L4 derives `capabilityFlags` from present sections; flags and section directory must agree exactly.
-5. `frameBase` is a logical page reference; pages are aligned and are not exposed as raw cell/bank indexes.
-6. Additive migration may fill deterministic defaults; semantic changes require an incompatible schema and are never guessed.
-7. Compression is opt-in and indicated by `COMPRESSED`; unsupported codecs fail explicitly.
-8. Only the owning task instance writes its frame; scheduler reads header/directory but does not mutate sections.
+1. Frame `header` and `locals` sections are mandatory; locals may be empty only when the Task Instance has no serializable variables.
+2. Persistent context retains the current value of every Task Instance variable, including variables not read by the immediate continuation.
+3. At Yield, the compiler-derived may-write set is written back. It includes every variable that may have been changed since the preceding context load, including conditional and transitive call writes.
+4. Restore/read set is computed separately and may use liveness; liveness must not shrink the persistent context or the may-write save set.
+5. Native Mindustry Object references are never serialized as raw pointers; Object-bearing Task Instances retain processor affinity and require an explicitly validated processor-local storage model.
+6. Every section has a `sectionVersion`; the shared `schemaVersion` increments for incompatible context or continuation-table changes.
+7. `frameBase` is a logical page reference; pages are aligned and are not exposed as raw cell/bank indexes.
+8. Context writes are serialized: only the Worker currently assigned to the Task Instance may mutate it. Master reads metadata but does not mutate user variable sections.
 9. Recycled slots/pages are zero/null initialized before reassignment.
 
-**Property tests:** mandatory-section presence, section/flag agreement, compatible schema upgrade, future-schema rejection, page alignment/range checks, compression capability rejection, single-writer identity and no stale data after page reuse.
+**Property tests:** conditional may-writes are persisted; restore sets satisfy resume reads; stale context/schema is rejected; page bounds and ownership are valid; no native Object pointer occurs in shared memory; state is not lost when switching one Worker between instances.
+
+
 
 ## Declarative effect manifests and join
 

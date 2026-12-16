@@ -24,9 +24,9 @@ Documentation volume is not the readiness criterion. A detailed narrative or ord
 | `docs/compiler/ir/invariants.md` | Cross-stage invariants and required property tests |
 | `docs/compiler/proposed-contracts.md` | Project pipeline graph, Block Environment, async lowering, frame, Yield Inserter, effects, Task Splitter and runtime proposals |
 | `docs/compiler/pipeline.md` | Narrative overview and navigation only; not a normative ordered-action source |
-| `docs/runtime/task-model.md` | Static/dynamic task semantics plus runtime lifecycle integration references |
+| `docs/runtime/task-model.md` | Task / Task Instance / Worker cardinality, context save/restore and runtime lifecycle integration |
 | `docs/blocks/base-blocks-and-libraries.md` | Block-to-lowering/effects/safe-point map |
-| `docs/rtos/kernel-contract.md` | Master/worker ownership, timer queue, telemetry and reconciliation |
+| `docs/rtos/kernel-contract.md` | Master-controlled Worker assignment, mailbox/context ownership, lease and telemetry |
 | `docs/architecture/adr/0010-compiler-pipeline-contracts.md` | Pipeline/pass/IR architecture trade-offs |
 | `docs/architecture/adr/0011-wait-clock-and-lowering.md` | wait clock, polling and no-WaitI trade-offs |
 | `docs/architecture/adr/0012-async-and-failover-tradeoffs.md` | yield-in-try and standby-master trade-offs |
@@ -37,28 +37,27 @@ The old coarse `pipeline.md` remains as an introduction and links to the normati
 
 | Decision | Cost / what is lost | Benefit / what is gained |
 |---|---|---|
-| All Mlogly timed wait lowers to @second polling; native timed WaitI is not used | Static tasks require a Processor Yield on every poll backedge; dynamic tasks store the deadline in the timer queue | One explicit serializable wait model for every task class |
-| Mlogly @second is a double wall-clock source with tick-granularity observation and advances during game pause | A conforming provider/adapter is required; stock upstream Mindustry @second does not itself satisfy the pause behavior | Deadline semantics stay stable and do not depend on pause state |
-| waitSeconds is captured once on entry | An in-flight wait cannot have its duration changed by mutating the source variable | Deterministic deadline and serializable continuation |
-| Yield inside try is disabled by default | A task cannot cooperatively yield inside that protected region unless opt-in alternate semantics are specified | Default control-flow and exception-region behavior remains explicit |
-| A cold-standby master reserves a processor | One processor is not available for user-task throughput while on standby | Recovery path exists after loss of the active master |
-| Native WaitI is never emitted | A separate target Processor Yield primitive is required | No hidden timed-wait state and uniform explicit suspension semantics |
-
-The language contract is now explicitly wall-clock: @second is a monotonic double and continues during game pause. This differs from current stock upstream Mindustry, where GlobalVars derives @second from state.tick / 60f and Logic.update does not advance state.tick while paused. A compatible Mlogly target must provide a clock override/adapter and advertise the capability; without it the target is incompatible. The host implementation is not assumed to exist merely because the contract is documented.
-
+| `threadCount` is Worker count; Task Instance and segment counts are independent | Worker allocation and instance lifecycle need separate manifests | One Worker can multiplex contexts; extra Workers do not create duplicate instances |
+| Master Kernel assigns Workers | Master owns all dispatch policy and can become a bottleneck | No unsafe multi-worker claim protocol; one authority for lifecycle and assignment |
+| Every Yield persists compiler-derived modified-variable write sets | Conservative may-write sets can write values that were not changed on a particular runtime branch | No runtime dirty scan; Task Instance state survives Worker switching |
+| Worker group may contain one or multiple processors according to splitting/placement | Group compatibility and membership need static validation | Task can be assigned as one execution resource even when its split topology spans processors |
+| Vanilla MLOG dispatcher implements Yield | Dispatcher, context save and mailbox code consume instruction/throughput budgets | No mod-provided Yield opcode or required gameplay modification |
+| `@second` is simulation time | Waits pause with game pause | Wait semantics work with unmodified vanilla simulation clock |
+| `wait until` uses versioned snapshots and re-evaluates effectful conditions | Snapshot publication consumes memory; effectful polling repeats observable effects | Consistent reads and explicit observable condition semantics |
+| Yield inside try/catch/finally is allowed at loop-safe points | Exception/cleanup state increases frame and compiler complexity | Long loops inside protected regions remain cooperative |
+| Lease + epoch + Worker quorum governs Master promotion | Quorum disagreement can freeze dispatch; shared memory cannot physically stop unguarded stale writes | Vanilla-compatible logical fencing without external watchdog mods |
+| Partial Worker allocation is default; `no-auto` prevents silent scale-up | Capacity may remain unused until explicit reallocation | Deployed Worker topology remains stable and predictable |
 
 ## 4. wait clock and polling contract
 
-- `waitUntilPollSeconds` is a positive finite fractional-seconds value. The field `waitUntilPollTicks` is removed.
-- `@second` in the Mlogly language contract is a monotonic double wall-clock and continues while game simulation is paused.
-- Current stock Mindustry does not meet that contract: upstream `GlobalVars.update()` derives `@second` from `state.tick / 60f`; `Logic.update()` advances `state.tick` only when not paused. Therefore the Agent/target integration must override the source exposed to Mlogly `@second` with a monotonic wall-clock value and advertise `clock.second.monotonic-wall`.
-- A target profile without the capability is incompatible; the compiler/deployer must not silently fall back to simulation time.
-- `wait(duration)` captures `deadline = @second + duration` once. Comparison is double floating-point `@second < deadline`.
-- L1 requires duration to be numeric, provably finite and nonnegative. Any violation uses `WAIT_DURATION_NOT_FINITE`; zero is immediate completion.
-- L8 warns `WAIT_EXCEEDS_PRACTICAL_HORIZON` when duration exceeds `maxPracticalWait` in `compiler.conf`.
-- Nested wait sites have distinct frame slots; no cross-site slot reuse.
-- Contract accuracy is ±1 processor tick (≈16.7 ms at 60 ticks/s) on compatible target profiles. During pause the clock advances; if processor execution is also suspended, completion is observed at the first processor slice after resume.
-- These decisions remain PROPOSED until target host clock and per-processor timing are verified on the supported Mindustry builds.
+- `@second` is double-valued simulation time and pauses when the game is paused.
+- `wait(duration)` captures `deadline = @second + duration` once; deadline comparison uses `@second < deadline`.
+- L1 rejects negative/non-finite/not-provably-finite durations with `WAIT_DURATION_NOT_FINITE`; zero is immediate. L8 warns above `maxPracticalWait`.
+- Accuracy is ±1 simulation tick (nominally ≈16.7 ms at 60 ticks/s).
+- Both static and dynamic wait loops use the same context-save → outbox-publication → vanilla-MLOG dispatcher Yield path.
+- `wait until` uses versioned snapshots. Effectful conditions run again on every poll; results are not cached.
+- Poll period precedence: per-pass config → project `compiler.conf` → built-in default; default one simulation tick.
+- Long-wait diagnostics measure both per-iteration cost and total expected `@ipt` consumption.
 
 ## 5. Live-game specification validation
 
@@ -70,11 +69,11 @@ These checks are part of specification acceptance, not optional post-implementat
 | @counter-delta interpretation | All supported processor profiles | Demonstrate it is only a progress signal; test jumps, loops, stalls and yields |
 | Throughput calibration | Different world loads: units, explosions, draw and ordinary updates | Calibration coefficient distributions, drift and error bounds |
 | T_master_lost | Active/standby master | False-positive/false-negative rates under tick stalls, pause, lag and disconnect |
-| Static resident capacity | Every processor profile | Maximum placeable instance count after full image, RTOS/dispatch and resident-state overhead |
+| Worker allocation capacity | Every processor profile and Worker-group topology | Maximum Worker count and compatible group membership after dispatcher, context and RTOS overhead |
 | Dispatch race safety | Several workers, full inboxes and delayed/stale messages | Confirm single-writer dispatch and mailbox ownership; do not reintroduce a multi-worker CAS-less claim |
-| Static polling cost | Short/long wait, each @ipt profile | Exactly one Processor Yield per polling backedge, one check per execution slice, measured instruction cost |
+| Wait/dispatcher cost | Short/long wait, each @ipt profile | Save-set, outbox, dispatcher and reload cost for both execution classes; one bounded polling pass per assignment |
 | Dynamic timer wait | Different deadlines and scheduler loads | No spin-dispatch before deadline; correct first dispatch at/after deadline |
-| @second precision | Boundary waits, fractional durations, long sessions, pause/resume | Double source; contract ±1 tick; prove the provider continues while paused and measure overshoot |
+| @second simulation clock | Boundary waits, fractional durations, pause/resume | Verify no tick progression while paused and ±1 simulation tick observation |
 | Wait edge cases | Negative, zero, NaN, +Infinity, huge finite, nested waits | negative/NaN/Infinity/not-provably-finite rejection, zero completion, horizon warning and nested-slot correctness |
 
 ## 6. Resource accounting rule
@@ -85,7 +84,7 @@ Three quantities must remain separate:
 2. **Per-tick execution throughput:** instructions executable in one simulation update, based on processor `@ipt` and processor behavior.
 3. **RTOS overhead:** dispatch, save/restore, mailbox and scheduler work, which consumes generated program size and/or runtime throughput according to the actual emitted code.
 
-A static polling wait is a short MLOG image. Yield Inserter must place Processor Yield on the polling backedge so each execution slice performs one check and returns to the processor scheduler; it does not save a frame or invoke RTOS dispatch. A dynamic timer wait additionally saves its state, enters WAITING_TIMER and is not dispatched until its deadline is reached. The Splitter must not model polling's repeated runtime execution as extra generated image length; it must account for it as throughput/utilization cost.
+Both static and dynamic polling waits execute a bounded check, persist the compiler-derived modified-variable write set, publish the Worker result and jump to the embedded dispatcher. The Master may leave a WAITING instance out of READY until its next simulation-clock poll/deadline. The Worker can then execute another assigned instance. The cost model separately accounts for image size, save/restore, mailbox/dispatcher instructions and polling frequency.
 
 ## 7. Anti-patterns
 
@@ -93,12 +92,12 @@ A static polling wait is a short MLOG image. Yield Inserter must place Processor
 - Do not begin Scheduler before the single-writer dispatch/mailbox and timer-queue contracts are defined.
 - Do not introduce temporary IR structures without a typed boundary and migration/version policy.
 - Do not hardcode commands, costs or effects in compiler passes; use the versioned command registry.
-- Never emit native `WaitI`, including as Processor Yield. Processor Yield must use its own declared target/mod capability `processor.yield`; targets without it are incompatible, and no `wait 0`/native WaitI fallback is allowed.
+- Never emit native `WaitI`. Do not require a mod-provided Processor Yield capability; use the compiler-generated context-save/outbox/dispatcher sequence in vanilla MLOG.
 - Do not convert an Object-bearing static task into dynamic merely because no resident slot is available.
 - Do not treat version checking as CAS or claim atomicity in MLOG shared memory.
 - Do not call @counter-delta an exact executed-instruction counter or CPU utilization.
-- Do not assume the stock Mindustry built-in @second implements Mlogly wall-clock semantics: upstream currently derives it from state.tick and pauses it with simulation. A target provider must explicitly conform.
-- Do not let a cyclic jump stand in for Processor Yield; the yield operation must be present in the generated IR/backend.
+- Do not assume `@second` advances during pause; its accepted Mlogly contract is simulation-time and pauses with vanilla game simulation.
+- Do not treat a cyclic jump alone as Yield. The generated sequence must save modified context, publish the Worker result and transfer to the inbox-checking dispatcher.
 
 ## 8. Required scope of the next architecture PR
 

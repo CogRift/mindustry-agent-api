@@ -41,26 +41,38 @@ Canonical address — (logicalMemoryId, physicalKind, index). Bank index 0–511
 
 ## Concurrency and ownership
 
-Несколько MLOG read/write операций не образуют атомарную транзакцию. read → check → write → reread не является CAS: два worker могут по очереди увидеть собственную запись до того, как второй перезапишет слот, и оба принять claim. Версионирование помогает отбрасывать устаревшие сообщения, но не делает multi-writer claim безопасным.
+Несколько MLOG read/write операций не образуют атомарную транзакцию. read → check → write → reread не является CAS. Worker не может безопасно claim-ить общий READY/FREE слот.
 
-**PROPOSED default:** single-writer ownership для каждой общей записи:
-- active master — единственный writer scheduler queue, dispatch slots, slot generations and master epoch;
-- каждый worker — единственный writer своей telemetry/result mailbox;
-- master читает worker outbox, затем подтверждает потребление через собственную следующую dispatch generation;
-- worker принимает только адресованный ему dispatch с новым sequence и текущим epoch;
-- stale result/dispatch с несовпадающей парой (epoch, sequence) игнорируется и диагностируется.
+**Master Kernel — единственный assignment authority и writer:**
+- scheduler queues, dispatch slots, Worker inboxes, Worker allocation records, lease/epoch and assignment generations;
+- выбирает наименее загруженный совместимый Worker для READY Task Instance;
+- публикует assignment только в inbox выбранного Worker.
 
-Не использовать общую очередь, из которой несколько worker конкурируют за один FREE слот через read/write/reread. Делать per-worker inbox/outbox, а работу назначать централизованно. Повторное использование mailbox разрешается только после того, как подтверждено потребление предыдущего sequence.
+**Worker ownership:**
+- каждый Worker — writer только своего result/telemetry outbox;
+- Worker не claim-ит общую очередь, не делает work stealing и не назначает себе Task Instance;
+- Worker, пока назначен на Task Instance, является единственным writer его контекста;
+- после Yield Worker сохраняет compile-time may-write variable set и control state, публикует результат, переходит к embedded dispatcher. Master затем решает следующее назначение.
 
-Epoch и generation защищают от ABA/stale records при соблюдении single-writer ownership. Они не заменяют CAS и не служат fencing при двух активных master. Без master fencing переход к другому writer остаётся небезопасным.
+**Task Instance context ownership:**
+- context принадлежит Task Instance, а не Worker;
+- одна Task Instance может быть активна максимум на одном Worker одновременно;
+- один Worker обслуживает максимум одну Task Instance context в один момент, но может переключаться между несколькими instances последовательно;
+- Master читает стабильные identity/continuation metadata, но не пишет пользовательские variable sections;
+- контекст может быть восстановлен другим совместимым Worker только после завершённого handoff и проверки class, serializers, links и affinity.
 
-Backpressure обязателен: полная очередь не перезаписывается; новая работа остаётся READY, растут pending depth/QUEUE_FULL telemetry. Размер dispatch slots и mailbox рассчитывается из числа workers, in-flight assignments, continuation size и доступной shared memory; фиксированное число не зашивать.
+Version/sequence/epoch отбрасывают stale messages, но сами по себе не создают CAS или атомарность. Mailbox reuse разрешён только после подтверждения потребления предыдущего результата. Queue-full применяет backpressure; in-flight records не перезаписываются.
 
-Полный proposed dispatch/worker mailbox protocol — [Coordination proposals](../architecture/proposals/coordination-and-failover.md#1-dispatch-slots-and-worker-mailboxes).
+См. [Task / Task Instance / Worker architecture](../architecture/adr/0016-task-instance-worker-context.md) и [coordination proposals](../architecture/proposals/coordination-and-failover.md).
 
-## Master epoch and failover
+## Master lease, epoch and quorum
 
-Master heartbeat includes masterEpoch, sequence and @tick. Timeout sets MASTER_SUSPECTED; epoch increment in shared memory alone does not fence stale master. Standby may become active only after a validated game-side fence disables the previous processor or authoritative provider reports it absent. If fencing cannot be proved, freeze dispatch and require operator/provider recovery. Details: [cold standby and fencing](../architecture/proposals/coordination-and-failover.md#3-master-failover-and-fencing).
+Master ownership uses a lease tied to monotonically increasing `masterEpoch` and a simulation-tick expiry. Worker quorum confirms current lease state. A standby may promote only after expiry and required quorum confirmation. Timeout alone is not promotion permission.
+
+Workers validate lease/epoch at assignment acceptance and before protected result/state/effect transitions. If lease or quorum state is ambiguous, dispatch freezes. The protocol is logical fencing only: shared memory cannot physically stop a stale processor from making arbitrary unguarded writes. Every protected operation must validate the current token; bypass writes are outside the guarantee.
+
+No external watchdog mod or other non-vanilla game modification is required. Recovery policy for ambiguous non-idempotent side effects remains fail-closed. See [Master lease and quorum](../architecture/adr/0012-async-and-failover-tradeoffs.md).
+
 
 ## Record consistency
 
