@@ -33,7 +33,7 @@ Static allocation — compile/deployment phase. Для каждой копии �
 ## Dynamic task — ACCEPTED
 
 - Каждый instance имеет отдельный serializable context.
-- При каждом scheduler-visible Yield сохраняются все live values, continuation/program counter, task/instance ID, текущий сегмент, control-flow state, loop/call state, wait/status/error state и schema version.
+- При каждом scheduler-visible Yield сохраняются все live values, логическая точка продолжения resumeContinuationId, task/instance ID, текущий сегмент, control-flow state, loop/call state, wait/status/error state и schema version. Нативный @counter принадлежит processor executor и не сериализуется как continuation задачи.
 - При возобновлении processor загружает context и продолжает с сохранённой точки.
 - Dynamic task можно делить на цепочку последовательных segments, если все split-boundary значения сериализуемы и доступна безопасная точка передачи.
 - Instance последовательно исполняет segment 0, Yield/save, segment 1, Yield/save, далее. Два сегмента одного instance не исполняются одновременно.
@@ -77,7 +77,7 @@ Static tasks не делятся даже если Object-переменных �
 
 ## Yield contract
 
-Yield отдаёт управление RTOS scheduler и фиксирует точку продолжения. Для dynamic: полное сохранение context в shared memory. Для static: только смена scheduling state; контекст остаётся в resident slot. Compiler не может вставлять Yield, меняющий наблюдаемую последовательность/временные свойства, без явного safe-point contract.
+Yield отдаёт управление RTOS scheduler и фиксирует точку продолжения через resumeContinuationId. @counter остаётся внутренней позицией текущего MLOG executor. Для dynamic: полное сохранение context в shared memory. Для static: только смена scheduling state; контекст остаётся в resident slot. Compiler не может вставлять Yield, меняющий наблюдаемую последовательность/временные свойства, без явного safe-point contract.
 
 ## Распределение и миграция
 
