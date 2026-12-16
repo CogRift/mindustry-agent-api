@@ -34,6 +34,7 @@ Mlogly — проектируемая веб-IDE, компилятор и ген
 - [Подключённые блоки процессора](docs/runtime/processor-links.md)
 - [Shared memory](docs/runtime/shared-memory.md)
 - [Пайплайн компиляции](docs/compiler/pipeline.md)
+- [PROPOSED: формальные compiler/IR/runtime-контракты](docs/compiler/proposed-contracts.md)
 - [Диагностика и привязка ошибок](docs/diagnostics/diagnostic-contract.md)
 - [Контракт RTOS](docs/rtos/kernel-contract.md)
 - [Предложения по координации и отказоустойчивости](docs/architecture/proposals/coordination-and-failover.md)

@@ -59,3 +59,10 @@ If no safe boundary fits, produce a diagnostic at the originating block. Never s
 - out/processors and out/firmware — final MLOG only.
 
 Identical input sources, libraries, compiler version, game/mod schema and processor profiles must yield reproducible outputs.
+
+
+## PROPOSED pipeline graph and formal stage contracts
+
+The ordered list above is the current coarse pipeline summary. The project-resident data-driven graph, stable pass registry, formal L0–L8 IR boundaries, typed Block Environment, wait lowering, frame layout, Yield Inserter, async lowering, expanded Task Splitter/runtime contracts and execution-threads.json are specified in [PROPOSED compiler, IR and runtime contracts](proposed-contracts.md).
+
+This addition is explicitly PROPOSED. It does not assert that individual passes or runtime services already exist. In particular, the project stores pass composition and per-project configuration under /rtos/compiler; the pass implementation code remains in the IDE registry for MVP.

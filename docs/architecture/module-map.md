@@ -12,7 +12,12 @@
 | Type inference | вывод и объединение типов, Object effects | block graph/symbols | typed symbols/effects |
 | Command registry | загрузка и cache game schema | game provider | command catalog |
 | Project validator | scopes/types/links/memory/dependencies | project model | diagnostics |
-| Compiler frontend | нормализация и typed IR | graph + contracts | compiler IR |
+| Compiler pipeline graph/registry | композиция pass'ов, typed ports, versions и project config | /rtos/compiler + IDE registry | validated pass DAG |
+| Block Environment builder | объединение базовых/library/native blocks, types, commands и target capabilities | project + game registry + processor profiles | typed Block Environment |
+| Compiler frontend | нормализация и typed IR | Block Environment + graph + contracts | AST / TypedModel |
+| IR and async lowering | HIR, state machines, continuation and frame layout | AST / TypedModel | L0–L8 typed artifacts |
+| Yield Inserter | safe-point analysis and automatic yield lowering | CFG + effects + budget config | ContinuationIR |
+| Task splitter | безопасные границы и fit | ContinuationIR + processor profile | sequential segments + execution manifest |
 | Task splitter | безопасные границы и fit | IR + processor profile | sequential segments |
 | Placement planner | назначение задач/сегментов/instances | split plan + load model | processor allocation |
 | Scheduler generator | queues, task states, dispatch | deployment plan | scheduler MLOG units |
@@ -24,5 +29,6 @@
 | Debug bridge | host/game transport | Agent API requests | responses/events |
 | Agent API | stable debug operations | typed request | typed result/event |
 | Build manager | incremental graph/cache/output commit | hashes and stage outputs | build/out |
+| Execution-thread manifest | полное описание threads/instances/segments/placement | verified build + placement plan | build/execution-threads.json |
 
 Scheduler, master and slave are separate generators and source directories. Они используют общие протоколы, но не импортируют реализацию друг друга. Firmware pipeline не является частью kernel. Agent API не зависит от compiler UI. Command registry schema используется editor/compiler/debug, но registry core не реализует транспорт.

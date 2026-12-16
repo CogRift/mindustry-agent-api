@@ -25,6 +25,12 @@
         mips/<module-id>.mips
         blocks/<block-id>.yaml
         types/<type-id>.yaml
+      rtos/
+        compiler/
+          compiler.conf
+          pipeline.graph.json
+          passes/
+          schemas/
       system/
         definitions/
         types/
@@ -47,6 +53,7 @@
         task-splits/
         generated/
         source-maps/
+        execution-threads.json
         cache/
       out/
         processors/<processor-id>.mlog
@@ -62,10 +69,11 @@
 - config/memory/: expected logical memory topology and reservation policy.
 - code-spaces/: user workspaces; each CodeSpace owns tasks and global namespace.
 - libraries/: packages with multiple MIPS modules, exports, types and dependencies.
-- system/: system-specific source and definitions. Scheduler belongs under system/rtos.
+- rtos/compiler/: PROPOSED project-owned compiler pipeline composition and per-pass configuration. Pass implementations remain in the IDE registry; see [PROPOSED compiler/runtime contracts](../compiler/proposed-contracts.md).
+- system/: system-specific source and definitions. Scheduler belongs under system/rtos; compiler pipeline configuration is separate from scheduler/kernel source.
 - firmware/: ready firmware source, separate from system/kernel.
 - assets/: editable drawing sources and derived outputs.
-- build/: all intermediate graphs, IR, split plans, generated fragments, source maps and caches.
+- build/: all intermediate graphs, IR, split plans, generated fragments, source maps, the proposed execution-threads.json manifest and caches.
 - out/: final MLOG files only. No compiler intermediates or processor config files.
 
 ## Naming and IDs
