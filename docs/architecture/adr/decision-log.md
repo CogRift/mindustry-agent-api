@@ -13,7 +13,10 @@
 | [0009](0009-mod-last.md) | Mindustry editor-modification mod is the last phase | ACCEPTED |
 | [0010](0010-compiler-pipeline-contracts.md) | Data-driven pass graph and L0–L8 stage contracts | PROPOSED |
 | [0011](0011-wait-clock-and-lowering.md) | wait via @second polling; no native WaitI | PROPOSED |
-| [0012](0012-async-and-failover-tradeoffs.md) | Yield-in-try and cold-standby trade-offs | PROPOSED |\n| [0013](0013-frame-schema.md) | Sectioned, versioned dynamic frame and page allocation | PROPOSED |\n| [0014](0014-effect-manifests.md) | Declarative block effects and safe-point join algebra | PROPOSED |\n| [0015](0015-agent-api-v1.md) | Namespaced Agent API v1 wire contract | PROPOSED |
+| [0012](0012-async-and-failover-tradeoffs.md) | Yield-in-try and cold-standby trade-offs | PROPOSED |
+| [0013](0013-frame-schema.md) | Sectioned, versioned dynamic frame and page allocation | PROPOSED |
+| [0014](0014-effect-manifests.md) | Declarative block effects and safe-point join algebra | PROPOSED |
+| [0015](0015-agent-api-v1.md) | Namespaced Agent API v1 wire contract | PROPOSED |
 
 Compiler pass composition, formal IR stages, wait clock semantics, frame schema, effect manifests and Agent API v1 are tracked in ADR-0010–0015. Their status remains PROPOSED until explicit acceptance and target-game validation.
 

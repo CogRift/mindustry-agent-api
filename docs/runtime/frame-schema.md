@@ -14,7 +14,7 @@ A frame is an owned, versioned structure with named sections. It is not a flat l
     "segmentId": "segment-id",
     "resumeContinuationId": "continuation-id",
     "schemaVersion": 1,
-    "capabilityFlags": ["HAS_LOCALS", "HAS_CLOCK"],
+    "capabilityFlags": ["HAS_CLOCK"],
     "frameBase": "logical-page-ref"
   },
   "sections": {
@@ -48,7 +48,7 @@ This JSON is a logical description. Runtime serialization uses numeric shared-me
 | clock | no | wait deadlines, poll.next, timerQueueRef | Own sectionVersion |
 | extensions | no | namespace-keyed payloads for future features | Each namespace has own sectionVersion |
 
-Presence is determined by constructs present in the continuation and the L4 liveness result. L4 sets bits in header.capabilityFlags for every present/required section. The runtime reads only sections required by the capability flags and continuation. `locals` is always present, even if it contains zero values.
+Presence is determined by constructs present in the continuation and the L4 liveness result. L4 sets header.capabilityFlags for every present/required optional section. In serialized binary form capabilityFlags is a bit mask; the JSON array above is its human-readable notation. Header and locals are mandatory; `locals` is always present, even if it contains zero values. Runtime reads only sections required by capabilityFlags and the section directory.
 
 Each wait node has its own stable slot keyed by waitNodeId. Nested waits do not alias or reuse one another's deadline slots.
 
@@ -67,9 +67,9 @@ Each wait node has its own stable slot keyed by waitNodeId. Nested waits do not 
 
 The frame is allocated in logical shared-memory pages, not as one physical Memory Cell record.
 
-- compiler.conf.framePageSizeSlots controls numeric slots per page. Proposed default: 32.
-- One Memory Cell block supplies 64 numeric slots; one Memory Bank block supplies 512. Page allocator allocates logical pages across either physical type.
-- A frame spans one or more pages and begins at a page boundary.
+- compiler.conf `sharedMemory.pageCells` controls the number of Cell blocks per page. Suggested initial profile: 32 Cell blocks per page. This is a profile value, not a universal constant.
+- One Memory Cell block supplies 64 numeric slots; one Memory Bank block supplies 512. Page allocator allocates logical pages across either physical type or a sequence of physical ranges. Cell/bank indexes are never exposed as frameAddress.
+- A frame spans one or more pages and begins at a page boundary. `header.frameBase` references the first logical page; every page reference is page-level and opaque.
 - header.frameBase and frameRef are opaque logical page references. They are never raw physical link indices or processor-local addresses.
 - Per-processor link mapping resolves logical frame pages to the currently attached physical cell/bank blocks.
 - Allocation never overlaps another region. If no page range is available, frame.alloc returns FRAME_MEMORY_EXHAUSTED.
@@ -103,3 +103,26 @@ Ownership is single-writer: the instance owning a frame is the only writer of it
 - FRAME_OWNER_MISMATCH
 - FRAME_STALE_GENERATION
 - FRAME_SECTION_MISSING
+
+
+## 8. Required header/section descriptor details — PROPOSED
+
+The section directory is part of the frame encoding. Each entry contains `name`, `sectionVersion`, `offset`, `length` and flags (`required` / `optional`, codec when compressed). The header section has its own `sectionVersion`; `schemaVersion` versions the whole frame envelope.
+
+Known initial capability flags:
+- `HAS_TEMPS`
+- `HAS_CONTROL`
+- `HAS_CLOCK`
+- `HAS_EXTENSIONS`
+- `COMPRESSED`
+
+Unknown reserved bits are rejected. An unknown section may be skipped only if it is optional and its containing schema version is supported. A required unknown section or capability causes `CTX_SCHEMA_MISMATCH`; a frame schema newer than the runtime maximum causes `CTX_SCHEMA_TOO_NEW`.
+
+The frame access contract remains:
+- `frame.alloc(sizeHint, capabilityFlags) -> frameRef`
+- `frame.read(frameRef, sectionName) -> sectionData`
+- `frame.write(frameRef, sectionName, sectionData) -> ok | error`
+- `frame.free(frameRef) -> ok`
+- `frame.validate(frameRef, expectedSchemaVersion) -> ok | error`
+
+The owning instance is the only section writer. Scheduler may inspect the stable header and section directory but does not mutate frame sections. Reassignment of pages always follows owner-generation validation and zeroing.

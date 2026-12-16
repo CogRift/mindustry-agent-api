@@ -329,7 +329,7 @@ Dynamic frame is a named-section, versioned structure with the following contrac
 - Optional compression uses `mly.frame.compress`, the `COMPRESSED` capability flag and a declared codec. Unsupported codecs fail explicitly.
 - Unused slots are zero/null initialized before a page is reused.
 
-The complete field, migration, allocator and ownership contract is in [frame schema](frame-schema.md).
+The complete field, migration, allocator and ownership contract is in [frame schema](../runtime/frame-schema.md).
 
 ## 5. Automatic Yield Inserter
 
@@ -684,9 +684,9 @@ The IDE caches capabilities and invalidates the cache when a `core.versionChange
 
 ## 12. Frame schema, effect manifests and Agent API wire contract
 
-The scalable frame schema is documented in [Frame schema](../runtime/frame-schema.md). The closed effect taxonomy and composition artifact are documented in [effects.join.table](effects.join.table.json). Block-family manifests are defined in [base blocks and libraries](../blocks/base-blocks-and-libraries.md). The transport-neutral Agent API envelope, namespaces, retries, capabilities and events are defined in [Agent API](../debug/agent-api.md).
+The scalable frame schema is normatively specified in [Frame schema](../runtime/frame-schema.md). The machine-readable closed effect taxonomy and composition artifact is [effects.join.table.json](effects.join.table.json), with its human-readable explanation in [effects.join.table.md](effects.join.table.md). Block-family manifests are defined in [base blocks and libraries](../blocks/base-blocks-and-libraries.md). The transport-neutral Agent API envelope, namespaces, retries, capabilities and events are defined in [Agent API](../debug/agent-api.md).
 
 All additions remain PROPOSED. The wait clock language contract is resolved at the semantic level; target conformance still requires a provider that satisfies the wall-clock-while-paused requirement.
 
 
-Подробные версии динамического frame и effects join algebra вынесены в [frame schema](frame-schema.md) и [effects.join.table](effects.join.table.md). Wire-level Agent API v1 расширяет существующий [Debug bridge and Agent API](../debug/agent-api.md). Эти решения остаются PROPOSED.
+Подробные версии динамического frame и effects join algebra вынесены в [frame schema](../runtime/frame-schema.md) и [effects.join.table](effects.join.table.md). Wire-level Agent API v1 расширяет существующий [Debug bridge and Agent API](../debug/agent-api.md). Эти решения остаются PROPOSED.

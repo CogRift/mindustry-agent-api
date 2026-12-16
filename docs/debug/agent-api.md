@@ -263,7 +263,7 @@ The mandatory MVP inventory above remains binding, including object state, bound
 
 ### Capability discovery
 
-The client calls `core.getCapabilities` before optional operations. The result declares `supportedVersions[]`, supported namespace operations, `limits` (`maxTraceEvents`, `maxBulkRead`, `maxTimeoutMs`, `idempotencyTtlMs`), `gameVersion`, `modVersion`, provider identity and schema revision. A `core.versionChanged` event invalidates cached capabilities.
+The client calls `core.getCapabilities` before optional operations. The result declares `supportedVersions[]`, supported namespace operations, `limits` (`maxTraceEvents`, `maxBulkRead`, `maxTimeoutMs`, `idempotencyTtlMs`), `gameVersion`, `modVersion`, provider identity and schema revision. A Mlogly target implementing wall-clock wait advertises `clock.second.monotonic-wall`. A `core.versionChanged` event invalidates cached capabilities.
 
 ### Idempotency, timeout and backpressure
 

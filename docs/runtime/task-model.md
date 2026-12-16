@@ -113,11 +113,4 @@ On reconciliation after worker/master loss, an old RUNNING assignment is replaye
 
 ## Sectioned dynamic frame — PROPOSED
 
-Dynamic contexts use the sectioned, independently versioned frame defined in [Frame schema](frame-schema.md). The scheduler validates header schemaVersion, capabilityFlags and required sectionVersion values before restore. Page references are logical frameRef values, not processor-local link indices. Frame writes are owned by the instance; the scheduler is a read-only header consumer.
-
-
-## Dynamic frame schema — PROPOSED
-
-Dynamic context is serialized as a named-section frame, not a flat field array. Header and locals are mandatory; temps/control/clock/extensions are conditional and individually versioned. The header includes capabilityFlags and a logical page-level frameBase. Page size is configured by sharedMemory.pageCells; physical Cell/bank mapping is hidden behind frameRef. L4 derives section presence from the continuation. Nested wait sites each have a separate dedicated slot.
-
-The frame is single-writer by owning instance; scheduler reads header metadata but does not mutate frame sections. Schema/section migration and optional compression rules are specified in [frame-schema.md](../compiler/ir/frame-schema.md).
+Dynamic contexts use the sectioned, independently versioned frame defined in [frame-schema.md](frame-schema.md). The scheduler validates header schemaVersion, capabilityFlags and required sectionVersion values before restore. Page references are logical frameRef values, not processor-local link indices. Frame writes are owned by the instance; the scheduler is a read-only header consumer. Page sizing, migration, compression, liveness and zeroing rules are specified in that canonical document.
