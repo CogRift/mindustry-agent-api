@@ -75,7 +75,7 @@ These checks are part of specification acceptance, not optional post-implementat
 | Static polling cost | Short/long wait, each @ipt profile | Exactly one Processor Yield per polling backedge, one check per execution slice, measured instruction cost |
 | Dynamic timer wait | Different deadlines and scheduler loads | No spin-dispatch before deadline; correct first dispatch at/after deadline |
 | @second precision | Boundary waits, fractional durations, long sessions, pause/resume | Double source; contract ±1 tick; prove the provider continues while paused and measure overshoot |
-| Wait edge cases | Negative, zero, NaN, +Infinity, huge finite, nested waits | negative/NaN/Infinity rejection, zero completion, horizon warning and nested-slot correctness |
+| Wait edge cases | Negative, zero, NaN, +Infinity, huge finite, nested waits | negative/NaN/Infinity/not-provably-finite rejection, zero completion, horizon warning and nested-slot correctness |
 
 ## 6. Resource accounting rule
 

@@ -64,7 +64,7 @@
 
 1. Safe points are selected from block-manifest `safePointAfter` policies only at CFG boundaries proven safe for liveness, effect ordering, serializer availability and exception-region policy. `always`, `afterCommit`, `never` and `conditional` have the exact semantics declared in the manifest contract.
 2. Every potentially unbounded loop has a safe point/Processor Yield on each relevant backedge or fails with `UNBOUNDED_LOOP_WITHOUT_SAFEPOINT`. A plain jump instruction does not itself yield.
-3. Every wait has an explicit timer/condition continuation transition.
+3. Every wait has an explicit timer/condition continuation transition; every cyclic polling backedge has a distinct Processor Yield operation.
 4. Spawn/join/cancel transitions publish and consume state through the versioned runtime contract.
 5. Splitter is not specified as implementation-ready until cost units distinguish code size, per-tick throughput, RTOS dispatch and save/restore.
 6. Static tasks are never split or demoted to dynamic due to capacity shortage.

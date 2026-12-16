@@ -188,7 +188,7 @@ MVP может физически объединить L0+L1 и L5+L6+L7. Стр
 
 Все конструкции Mlogly wait разворачиваются compiler в polling-программу на основе `@second`. Backend не генерирует нативный Mindustry `WaitI`.
 
-Это сознательный trade-off: static-задача теряет эффективность нативного ожидания и во время ожидания может расходовать весь доступный ей instruction-throughput на busy loop. Выигрыш — единая, явная и сериализуемая семантика wait; динамическая задача может сохранить deadline и быть помещена в RTOS timer queue без активного polling до наступления срока.
+Это сознательный trade-off: static-задача не использует скрытое timed-wait состояние нативного WaitI. Yield Inserter добавляет Processor Yield на обратном ребре polling-цикла; проверка повторяется на следующем execution slice. Dynamic-задача дополнительно сохраняет deadline и может быть помещена в RTOS timer queue без повторного dispatch до наступления срока.
 
 
 ### 3.2. Lowering wait(duration)
@@ -228,14 +228,14 @@ L_after:
 - Если условие состоит только из чистых чтений известных переменных, compiler создаёт `WAITING_CONDITION` и цикл проверки с safe point.
 - Если условие обращается к внешнему sensor/object, MVP не строит подписку на sensor. Ожидание выполняется polling; подписки subscribe/unsubscribe остаются расширением v2 и потребуют RTOS protocol.
 - Конфигурация периода внешнего polling задаётся в дробных секундах через `waitUntilPollSeconds`, а не в тиках. Рекомендуемое исходное значение для 60-tick/s профиля — `0.0166666667` секунды; целевое значение должно быть согласовано с фактическим профилем игры. Единицы параметра обязаны совпадать с единицами `@second`.
-- Для dynamic task scheduler хранит `nextPollDeadline` и не диспатчит instance раньше наступления этой точки; после dispatch условие проверяется повторно. Для static task safe point не переключает RTOS context, поэтому polling остаётся активным и может потреблять instruction-throughput процессора.
+- Для dynamic task scheduler хранит `nextPollDeadline` в wall-clock domain `@second` и не диспатчит instance раньше наступления этой точки; после dispatch условие проверяется повторно. Для static task Processor Yield завершает текущий execution slice; условие и внешний sensor повторно проверяются на следующем slice, не чаще `waitUntilPollSeconds`.
 
 
 ### 3.4. Safe point внутри wait
 
-Для static-задачи yield-safe-point — no-op. Processor продолжает исполнять polling loop. Это не означает фиксированные две инструкции на тик или одну итерацию на тик: Logic processor исполняет инструкции до исчерпания доступного per-tick allowance, если instruction не вызвала yield. Поэтому статический wait может занять практически весь доступный `@ipt` throughput на каждом simulation update в течение ожидания. Реальная стоимость зависит от processor profile и должна измеряться.
+Для static-задачи safe point внутри wait обязательно выполняет Processor Yield: он завершает текущую порцию исполнения MLOG, но не сохраняет dynamic frame, не мигрирует задачу и не передаёт владение RTOS scheduler. После следующего processor execution slice выполнение продолжается с сохранённого `@counter`, выполняется следующая проверка deadline. Поэтому polling-цикл не прокручивается до исчерпания всего `@ipt` allowance за один update; обычно получается одна проверка за slice. Точное число инструкций зависит от backend lowering и target primitive.
 
-Для dynamic-задачи safe point сохраняет deadline и logical continuation, затем передаёт управление RTOS:
+Для dynamic-задачи safe point также выполняет Processor Yield, а затем сохраняет deadline и logical continuation и передаёт владение RTOS:
 
 ```text
 L_resume:
@@ -255,45 +255,18 @@ Scheduler помещает instance в `WAITING_TIMER(deadline)` и не дис�
 
 ### 4.1. Frame layout
 
-Dynamic frame — a versioned, serializable, section-composed structure. Sections are independently addressable by name and independently versioned.
+Dynamic frame — секционная, независимо версионируемая структура. Нормативный контракт размещён в [Dynamic task frame schema](../runtime/frame-schema.md).
 
-| Section | Required | Contents | Presence/version rule |
-|---|---|---|---|
-| header | yes | taskId, instanceId, segmentId, resumeContinuationId, schemaVersion, capabilityFlags, frameBase | Fixed header; its own section version |
-| locals | yes | live local variables at safe point | Present even when empty; own sectionVersion |
-| temps | no | temporaries live across Yield | Present only when required; own sectionVersion |
-| control | no | loopState[], callStack[], exceptionState, awaitingOp | Present only when required; own sectionVersion |
-| clock | no | wait.deadline slots, poll.next, timerQueueRef | Present only when required; own sectionVersion |
-| extensions | no | namespace-keyed extension payloads | Present only when required; per-namespace version |
+Краткая модель для L4:
+- обязательные секции: `header` и `locals` (locals может быть пустой);
+- опциональные секции: `temps`, `control`, `clock`, namespace-keyed `extensions`;
+- каждая секция имеет собственный `sectionVersion`; общий `header.schemaVersion` версионирует frame envelope;
+- header включает `taskId`, `instanceId`, `segmentId`, `resumeContinuationId`, `schemaVersion`, `capabilityFlags` и логический page reference `frameBase`;
+- L4 выводит presence опциональных секций из constructs/liveness и устанавливает capabilityFlags;
+- frame размещается в logical shared-memory pages, размер задаётся `compiler.conf.sharedMemory.pageCells` в Cell-capacity units (одна единица = 64 numeric slots);
+- scheduler читает header/section directory для dispatch/compatibility, но секции frame пишет только владеющий instance.
 
-Presence is computed by L4 from the continuation's constructs and liveness. L4 records section-presence capability bits in `header.capabilityFlags`; runtime/scheduler reads only the sections required by the continuation. A missing required section is `CTX_SCHEMA_MISMATCH`, not an empty default.
-
-### 4.1.1. Schema evolution
-
-- `header.schemaVersion` is a monotonically increasing integer identifying the frame schema revision.
-- A runtime supporting version N accepts compatible frames with `schemaVersion <= N). A frame with a higher version is rejected with `CTX_SCHEMA_TOO_NEW`.
-- Additive evolution may add optional sections/fields. New runtimes must continue to read older compatible frames; optional unknown extension sections may be ignored only when not required by the frame's capabilityFlags/continuation.
-- Removing a field, changing its meaning, changing numeric encoding or making an optional section mandatory requires a new incompatible schema revision and an explicit migration path.
-- Each section carries its own `sectionVersion`; a mismatch reports `CTX_SCHEMA_MISMATCH` with the section name and expected/actual versions.
-- Automatic migration is restricted to additive changes (supply zero/default for absent optional fields/sections). A semantic migration is never guessed; runtime rejects with a section-specific mismatch.
-- Runtime never reads a frame with a schema version newer than it supports, even if the producer claims the new fields are optional.
-
-### 4.1.2. Page-based shared-memory layout
-
-Frame storage is allocated in fixed-size logical pages over the unified shared-memory address space, not as one flat contiguous Cell record.
-
-- `compiler.conf.framePageSizeSlots` defines the number of numeric shared-memory slots per page; proposed default is 32 slots.
-- One physical Memory Cell provides 64 numeric positions; one Memory Bank provides 512. The page allocator abstracts both, and may place pages across either physical kind.
-- A frame consumes one or more pages and is aligned to a page boundary. `header.frameBase` is an opaque reference to the first logical page, not a physical link index or raw processor-local address.
-- `frameRef` remains stable at the logical allocator layer while page-to-physical bindings are resolved through the per-processor memory inventory.
-- Exhaustion returns `FRAME_MEMORY_EXHAUSTED`; the allocator never silently overlaps regions or compacts a live frame without an explicit relocation protocol.
-
-### 4.1.3. Liveness, compression and zeroing
-
-- Backward liveness analysis puts into locals/temps only values defined before a safe point and used after it.
-- Native Building/Unit/Object references are never serialized. A live native Object promotes the task to static under the existing task model.
-- Optional compression runs through `mly.frame.compress`, configured at `passes/mly.frame.compress.conf.json`. It is disabled by default. A compressed frame sets `COMPRESSED` in capabilityFlags; a runtime without that capability returns `CTX_COMPRESSION_UNSUPPORTED`.
-- Unused/released slots are zeroed before page reuse. Numeric shared memory does not contain native null pointers; null-like values must use a schema-defined validity tag plus zeroed payload.
+Unknown required sections, несовместимая секция или schema требуют явной ошибки; автоматическая миграция разрешена только для аддитивных изменений с детерминированными defaults. Подробные правила migration, page allocator, compression, zeroing и access API — в canonical frame schema.
 
 ### 4.2. Continuation и @counter
 
@@ -314,22 +287,10 @@ Frame storage is allocated in fixed-size logical pages over the unified shared-m
 - exceptionState имеет вид { activeTryId, handlerContinuationId, status }. Try/catch lowering использует явные переходы по status; finally оформляется отдельным handler с обязательным re-raise, если исключение явно не подавлено.
 
 
-### 4.4. Scalable frame schema
 
-Dynamic frame is a named-section, versioned structure with the following contract:
+### 4.4. Frame-schema source of truth
 
-- Mandatory `header`: `taskId`, `instanceId`, `segmentId`, `resumeContinuationId`, `schemaVersion`, `capabilityFlags` and `frameBase`.
-- Mandatory `locals`: the live local values; it may be empty.
-- Optional `temps`, `control`, `clock` and namespace-keyed `extensions` sections. A section is present only when required by the continuation at that safe point.
-- Each section has `sectionVersion`. L4 determines section presence and sets header capability flags. Runtime reads only the sections indicated by the directory/flags.
-- A runtime rejects frame schema versions newer than its supported maximum with `CTX_SCHEMA_TOO_NEW`; incompatible known sections produce `CTX_SCHEMA_MISMATCH`. Automatic migration is limited to additive fields with deterministic defaults.
-- Frame memory is page-based. `frameBase` is a logical reference to the first page; page size comes from `compiler.conf: sharedMemory.pageCells`. Cell/bank are backing forms, not public frame addresses.
-- Backward liveness stores only live-across-yield values. Native Object references promote the task to static and are never serialized.
-- Each syntactic wait site receives its own stable frame slot; nested wait slots are not aliased or reused across wait sites.
-- Optional compression uses `mly.frame.compress`, the `COMPRESSED` capability flag and a declared codec. Unsupported codecs fail explicitly.
-- Unused slots are zero/null initialized before a page is reused.
-
-The complete field, migration, allocator and ownership contract is in [frame schema](../runtime/frame-schema.md).
+L4 consumes the canonical [Dynamic task frame schema](../runtime/frame-schema.md). This compiler document defines when a frame is needed and what values are live; it does not duplicate section layout, schema evolution or physical page allocation. Nested wait sites retain distinct stable frame slots.
 
 ## 5. Automatic Yield Inserter
 
@@ -367,15 +328,15 @@ Yield Inserter — отдельный pass уровня L4 с passId **mly.yield
 
 **Шаг 5 — инструментация.**
 
-- Static task: safe point — no-op либо отладочная yield-hint без RTOS-вызова.
-- Dynamic task: сохранить live frame, записать resumeContinuationId следующей точки и вызвать RTOS yield.
+- Static task: perform Processor Yield; preserve resident executor state and processor-local @counter, with no frame save or RTOS migration.
+- Dynamic task: perform Processor Yield, serialize the live frame, record the next resumeContinuationId and perform RTOS Yield/handoff.
 - Стоимость save/restore/dispatch добавляется к модели стоимости до Task Splitter. Splitter пересчитывает бюджет с учётом этой стоимости.
 
 **Шаг 6 — fairness.** Для цикла с доказанной верхней границей итераций дополнительный safe point может быть опущен, если N × cost(body) меньше maxInstructionsBetweenYields. При conservative safe point ставится всегда.
 
 ### 5.3. Постусловие L4
 
-Для каждого dynamic execution segment количество инструкций между любыми двумя соседними safe points не превышает maxInstructionsBetweenYields после учёта save/restore overhead. L8 проверяет это по окончательному MLOG, а не только по предварительной оценке.
+Каждый потенциально бесконечный loop и каждый polling loop имеет Processor Yield на обратном ребре. Для dynamic execution segment количество инструкций между соседними safe points не превышает maxInstructionsBetweenYields после учёта save/restore/dispatch overhead. L8 проверяет итоговый MLOG. Для static task safe point завершает execution slice, но не создаёт segment/frame.
 
 ## 6. Async-конструкции
 
