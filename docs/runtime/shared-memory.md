@@ -37,7 +37,7 @@ Canonical address — (logicalMemoryId, physicalKind, index). Bank index 0–511
 
 ## Allocation regions
 
-Отдельно выделяются super variables, global variables per CodeSpace, persistent Task Instance contexts per task/instance, scheduler queues, continuation descriptors, master/slave telemetry, watchdog, inventory metadata and firmware-owned ranges. У каждой allocation записи есть owner, size, serializer, schema version and lifetime. Пересечение диапазонов запрещено.
+Отдельно выделяются super variables, global variables per CodeSpace, static Task-owned data regions per static instance (including fixed-size local arrays), dynamic Task Instance continuation contexts per dynamic instance, scheduler queues, continuation descriptors, master/worker telemetry, watchdog, inventory metadata and firmware-owned ranges. У каждой allocation записи есть owner, size, serializer, schema version and lifetime. Пересечение диапазонов запрещено.
 
 ## Concurrency and ownership
 
@@ -81,9 +81,20 @@ Shared records use fixed schemas and explicit owner. Multi-position records incl
 MLOG memory is numeric. Native Object references are never stored as pointers.
 
 
-## Task Instance context page allocator — PROPOSED
+## Static Task data allocator — PROPOSED
 
-Task Instance context frames use fixed-size logical pages over the unified shared-memory address space for both static and dynamic execution classes.
+Static Task data is separate from dynamic continuation frames.
+
+- Every static Task Instance may declare fixed-size local arrays and other compiler-described data structures.
+- The allocator reserves a Task-owned logical data region with owner `taskId + instanceId`, size, element/layout descriptor, validity/initialization state, schema/layout revision and lifetime.
+- The array's backing values live directly in this allocation. They are not serialized from processor-local execution state on Yield.
+- Only the dedicated Worker bound to that static Task Instance may access its data while the instance is active. The Master/allocator owns allocation metadata and lifetime transitions, not ordinary array element writes.
+- Allocation failure, out-of-bounds index, stale owner/generation and use-after-free require explicit diagnostics. Memory must not be silently aliased or shrunk.
+- Exact descriptor ABI, zero/initialization policy, bounds-check lowering and free/reuse protocol remain PROPOSED and require automated tests against the selected Mindustry build.
+
+## Dynamic Task Instance context page allocator — PROPOSED
+
+Dynamic Task Instance context frames use fixed-size logical pages over the unified shared-memory address space.
 
 - `compiler.conf.sharedMemory.pageCells` is the number of Cell-capacity units per logical page. One unit equals one Memory Cell block (64 numeric slots). Suggested initial profile: 32 units/page (2048 numeric slots); this is configurable, not a universal hardware limit.
 - One Memory Bank block contains 512 numeric slots and therefore backs eight Cell-capacity units. The page allocator can back a logical page from Cells, Banks or several physical ranges.
@@ -91,4 +102,4 @@ Task Instance context frames use fixed-size logical pages over the unified share
 - Page ranges are owned by frame owner/generation; overlap is forbidden. Freeing a frame zeroes released numeric slots before reuse.
 - Live-frame compaction requires explicit owner quiescence and relocation/pointer publication; the allocator never silently moves an owned frame.
 
-The sectioned Task Instance context schema, independent sectionVersion, capabilityFlags, migration, compression, compiler-derived may-write save sets and frame access operations are specified in [Frame schema](frame-schema.md). The currently assigned Worker is the sole writer until Yield/handoff. Scheduler/Master reads stable header/directory metadata but cannot mutate user variable sections. Allocator metadata is mutated only by the serialized RTOS memory owner.
+The sectioned dynamic Task Instance context schema, independent sectionVersion, capabilityFlags, migration, compression, compiler-derived may-write save sets and frame access operations are specified in [Frame schema](frame-schema.md). The assigned dynamic Worker is the sole context writer until Yield/handoff. Static Task data regions do not use the frame schema. Allocator metadata is mutated only by the serialized RTOS memory owner.
