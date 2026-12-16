@@ -1,14 +1,17 @@
 # PROPOSED: Dynamic task frame schema
 
-**Status: PROPOSED.** This is a serialized runtime data contract, not an implementation.
+**Status: PROPOSED.** This is the normative serialization contract for dynamic task frames. It defines logical layout, schema compatibility and ownership; it does not prescribe allocator implementation.
 
-## 1. Frame envelope
+## 1. Frame model and envelope
 
-A frame is an owned, versioned structure with named sections. It is not a flat list of unrelated fixed offsets.
+A frame is a versioned serializable structure composed of named sections. It is not a flat list of unrelated fixed offsets. Each section is independently versioned by `sectionVersion`; the whole frame is versioned by a monotonically increasing integer `schemaVersion`.
+
+Logical JSON example:
 
 ```json
 {
   "header": {
+    "sectionVersion": 1,
     "taskId": "task-id",
     "instanceId": "instance-id",
     "segmentId": "segment-id",
@@ -29,100 +32,105 @@ A frame is an owned, versioned structure with named sections. It is not a flat l
       ],
       "pollNext": null,
       "timerQueueRef": null
-    }
-  },
-  "extensions": {}
+    },
+    "extensions": {}
+  }
 }
 ```
 
-This JSON is a logical description. Runtime serialization uses numeric shared-memory slots and schema-defined encodings; strings and object pointers are not written as raw native memory.
+This JSON is a logical description. Runtime serialization uses numeric shared-memory slots and schema-defined encodings; strings, host objects and native object pointers are not written as raw memory.
 
 ## 2. Sections and presence
 
-| Section | Required | Content | Versioning |
+| Section | Required | Contents | Version |
 |---|---|---|---|
-| header | yes | taskId, instanceId, segmentId, resumeContinuationId, schemaVersion, capabilityFlags, frameBase | Fixed section with its own sectionVersion |
-| locals | yes | live local variables at a safe point; may be empty | Own sectionVersion |
-| temps | no | temporaries live across Processor Yield | Own sectionVersion |
-| control | no | loopState[], callStack[], exceptionState, awaitingOp | Own sectionVersion |
-| clock | no | wait deadlines, poll.next, timerQueueRef | Own sectionVersion |
-| extensions | no | namespace-keyed payloads for future features | Each namespace has own sectionVersion |
+| `header` | Yes | taskId, instanceId, segmentId, resumeContinuationId, schemaVersion, capabilityFlags, frameBase | Own sectionVersion |
+| `locals` | Yes; may be empty | Live local variables needed after the safe point | Own sectionVersion |
+| `temps` | No | Temporary values live across Yield | Own sectionVersion |
+| `control` | No | loopState[], callStack[], exceptionState, awaitingOp | Own sectionVersion |
+| `clock` | No | wait.deadline slots, poll.next, timerQueueRef | Own sectionVersion |
+| `extensions` | No | Namespace-keyed extension payloads | Own sectionVersion per namespace |
 
-Presence is determined by constructs present in the continuation and the L4 liveness result. L4 sets header.capabilityFlags for every present/required optional section. In serialized binary form capabilityFlags is a bit mask; the JSON array above is its human-readable notation. Header and locals are mandatory; `locals` is always present, even if it contains zero values. Runtime reads only sections required by capabilityFlags and the section directory.
+Presence is determined by constructs present in the continuation and the L4 liveness result. L4 derives presence and sets header capability flags for every present optional section. In binary/compact serialized form `capabilityFlags` is a bit mask; the JSON array above is its human-readable notation.
 
-Each wait node has its own stable slot keyed by waitNodeId. Nested waits do not alias or reuse one another's deadline slots.
+The mandatory `header` and `locals` sections are implicit and do not require `HAS_HEADER` or `HAS_LOCALS` flags. Initial optional flags are `HAS_TEMPS`, `HAS_CONTROL`, `HAS_CLOCK`, `HAS_EXTENSIONS` and `COMPRESSED`. Reserved unknown bits are rejected. The section directory is authoritative for offsets and lengths; the capability flags declare which optional sections/encodings are present. A flag without a corresponding section, or a required section absent from the directory, is `CTX_SCHEMA_MISMATCH`.
+
+Every wait node has its own stable slot keyed by `waitNodeId`. Nested waits never alias or reuse one another's deadline slots. The same wait site may reuse its own slot after that site's previous activation is complete.
 
 ## 3. Schema evolution and compatibility
 
-- header.schemaVersion is a monotonically increasing integer.
-- A runtime supporting version N accepts compatible frames with schemaVersion less than or equal to N.
-- schemaVersion greater than N is rejected with CTX_SCHEMA_TOO_NEW.
-- Additive evolution may introduce new optional sections and fields. Newer runtimes continue to read older compatible versions. Unknown optional extension namespaces may be skipped only when they are not required by capabilityFlags or the continuation.
-- Removing a field, changing a field's encoding/meaning, or making an optional section mandatory requires a new incompatible schema revision and an explicit migration.
-- Every section carries sectionVersion; an unsupported sectionVersion yields CTX_SCHEMA_MISMATCH with section name and expected/actual versions.
-- Automatic migration is restricted to additive changes (filling absent optional fields with zero/default). Semantic migrations are rejected unless a registered migration exists.
-- A too-new schema is never guessed or partially restored.
+1. `header.schemaVersion` is a monotonically increasing integer for the whole frame format.
+2. A runtime supporting version N may read older versions only when the compatibility registry declares a compatible reader/migration. It rejects a version greater than N with `CTX_SCHEMA_TOO_NEW`.
+3. New versions may add optional fields or sections. Removing a field, changing its encoding/meaning, or making an optional section mandatory requires an incompatible schema revision.
+4. Every section carries its own `sectionVersion`; unsupported known section versions fail with `CTX_SCHEMA_MISMATCH` and identify the section plus expected/actual versions.
+5. Unknown optional extension sections may be skipped only when the enclosing schema version is supported and the directory marks the section optional and not required by capabilityFlags or the continuation.
+6. Unknown required sections/capabilities are hard incompatibilities. Runtime must not silently discard state required to resume a continuation.
+7. Automatic migration is limited to additive changes with deterministic defaults (zero/null/validity-tag defaults). Semantic migrations require an explicitly registered migration; otherwise restore fails.
+8. Newer runtimes may read older compatible frames. Older runtimes must never attempt to interpret a future schema version.
 
 ## 4. Page-based shared-memory placement
 
-The frame is allocated in logical shared-memory pages, not as one physical Memory Cell record.
+Frames are allocated in fixed-size logical pages over the unified shared-memory inventory, not as one flat array of physical Cell/Bank indexes.
 
-- compiler.conf `sharedMemory.pageCells` controls the number of Cell blocks per page. Suggested initial profile: 32 Cell blocks per page. This is a profile value, not a universal constant.
-- One Memory Cell block supplies 64 numeric slots; one Memory Bank block supplies 512. Page allocator allocates logical pages across either physical type or a sequence of physical ranges. Cell/bank indexes are never exposed as frameAddress.
-- A frame spans one or more pages and begins at a page boundary. `header.frameBase` references the first logical page; every page reference is page-level and opaque.
-- header.frameBase and frameRef are opaque logical page references. They are never raw physical link indices or processor-local addresses.
-- Per-processor link mapping resolves logical frame pages to the currently attached physical cell/bank blocks.
-- Allocation never overlaps another region. If no page range is available, frame.alloc returns FRAME_MEMORY_EXHAUSTED.
-- Compaction cannot move a live frame unless an explicit relocation protocol updates every frameRef/owner reference.
+- Configuration: `compiler.conf.sharedMemory.pageCells` is the number of Cell-capacity units in one logical page. One Cell-capacity unit equals 64 numeric slots, matching one Memory Cell block. A suggested initial profile is 32 units per page (2048 numeric slots); this is a profile value, not a universal limit.
+- One Memory Bank block supplies 512 numeric slots, equivalent to eight Cell-capacity units. The allocator may back a logical page from Cell blocks, Bank ranges or a sequence of physical ranges.
+- A frame occupies one or more contiguous logical pages and begins at a page boundary. Page allocation never overlaps another live region.
+- `header.frameBase`, `frameRef` and `frameAddress` are opaque logical page references. They are never raw physical link indexes, processor-local addresses or Cell/Bank indexes.
+- Per-processor logical-to-physical link mapping resolves pages to currently attached Memory Cell/Bank blocks.
+- Compaction cannot move a live frame silently. Relocation requires an explicit protocol that quiesces the owner and publishes the new authoritative frameRef/generation before the previous pages are released.
+- If the allocator cannot provide the requested pages, `frame.alloc` returns `FRAME_MEMORY_EXHAUSTED`; it must not overlap another allocation or silently shrink a frame.
 
-## 5. Liveness, Object rules and compression
+Page allocator metadata/free-space accounting is separate from task frame sections. Its mutation is serialized by the designated RTOS memory owner. The page size is configured once per project target profile and recorded in the build manifest.
 
-- Only values live across a safe point are placed in locals/temps, based on backward CFG liveness.
-- Native Building/Unit/Object references are not serialized. If a live native Object is required, the task is static under the accepted static/dynamic task model.
-- Zeroing: unused/released numeric slots are zeroed before page reuse. Null-like values use a schema-defined validity bit/tag; no native null pointer is stored.
-- Optional compression pass: `mly.frame.compress`, configured by `passes/mly.frame.compress.conf.json`. Compression is disabled by default. When enabled, header.capabilityFlags contains COMPRESSED; unsupported runtimes reject with CTX_COMPRESSION_UNSUPPORTED.
+## 5. Liveness, serialization and Object affinity
 
-## 6. Access contract
+1. Backward liveness analysis on the CFG determines values live across each safe point.
+2. `locals` and `temps` contain only values defined before the safe point and used after it. Dead values are omitted.
+3. Native Mindustry Object references (Building, Unit or other live Object values) are never serialized as pointers or numeric payloads. If a continuation needs such a value, the entire task is promoted to static under the accepted task model.
+4. Every serialized user/library value has an explicit serializer and storage descriptor. Missing/unsupported serializers are compile-time errors before frame allocation.
+5. Every syntactic wait site owns a distinct stable `waitNodeId` slot. Nested waits do not alias/reuse another node's deadline slot.
+6. Released or unused numeric slots are zeroed before page reassignment. Null-like values use a schema-defined validity/tag field; native null pointers are never stored.
 
-These operations specify behavior only; they do not prescribe implementation language or transport:
+## 6. Optional compression
 
-- `frame.alloc(sizeHint, capabilityFlags) -> frameRef | error`
-- `frame.read(frameRef, sectionName) -> sectionData | error`
-- `frame.write(frameRef, sectionName, sectionData) -> ok | error`
-- `frame.free(frameRef) -> ok | error`
-- `frame.validate(frameRef, expectedSchemaVersion) -> ok | error`
+Compression is optional and disabled by default.
 
-Ownership is single-writer: the instance owning a frame is the only writer of its sections. Scheduler may inspect a stable header for dispatch decisions but must not mutate frame sections. Readers validate the header/commit generation before trusting a multi-slot section. A stale owner/generation cannot write into a reallocated frame.
+- Pass: `mly.frame.compress`.
+- Project config: `/rtos/compiler/passes/mly.frame.compress.conf.json`.
+- When enabled, header capability flags contain `COMPRESSED` and the frame directory declares codec ID/version.
+- Runtime without the declared codec rejects the frame with `CTX_COMPRESSION_UNSUPPORTED`.
+- Compression is deterministic for identical frame data and codec version.
+- Liveness, section schema and logical validation are applied to the uncompressed representation; compression is an encoding step after section serialization and before page write.
 
-## 7. Required diagnostics
+## 7. Ownership and frame access contract
 
-- CTX_SCHEMA_TOO_NEW
-- CTX_SCHEMA_MISMATCH
-- CTX_COMPRESSION_UNSUPPORTED
-- FRAME_MEMORY_EXHAUSTED
-- FRAME_OWNER_MISMATCH
-- FRAME_STALE_GENERATION
-- FRAME_SECTION_MISSING
+Proposed abstract operations:
 
+```text
+frame.alloc(sizeHint, capabilityFlags) -> frameRef | error
+frame.read(frameRef, sectionName) -> sectionData | error
+frame.write(frameRef, sectionName, sectionData) -> ok | error
+frame.free(frameRef) -> ok | error
+frame.validate(frameRef, expectedSchemaVersion) -> ok | error
+```
 
-## 8. Required header/section descriptor details — PROPOSED
+- The owning task instance is the only writer of its frame sections.
+- Scheduler/runtime may read a stable header and section directory for compatibility/dispatch decisions; it does not mutate task sections.
+- Migration/processor handoff is sequential: the former executor must stop writing before a new executor is permitted to restore/write the frame.
+- Owner/generation checks reject stale writes into a freed or reallocated frame. A version is not a CAS primitive and does not make concurrent multi-writer writes safe.
+- Allocation, validation or section-write failures are explicit; partial writes must not be reported as a successfully committed frame.
 
-The section directory is part of the frame encoding. Each entry contains `name`, `sectionVersion`, `offset`, `length` and flags (`required` / `optional`, codec when compressed). The header section has its own `sectionVersion`; `schemaVersion` versions the whole frame envelope.
+## 8. Required diagnostics and properties
 
-Known initial capability flags:
-- `HAS_TEMPS`
-- `HAS_CONTROL`
-- `HAS_CLOCK`
-- `HAS_EXTENSIONS`
-- `COMPRESSED`
+Diagnostics include: `CTX_SCHEMA_TOO_NEW`, `CTX_SCHEMA_MISMATCH`, `CTX_COMPRESSION_UNSUPPORTED`, `FRAME_MEMORY_EXHAUSTED`, `FRAME_OWNER_MISMATCH`, `FRAME_STALE_GENERATION`, `FRAME_SECTION_MISSING`.
 
-Unknown reserved bits are rejected. An unknown section may be skipped only if it is optional and its containing schema version is supported. A required unknown section or capability causes `CTX_SCHEMA_MISMATCH`; a frame schema newer than the runtime maximum causes `CTX_SCHEMA_TOO_NEW`.
-
-The frame access contract remains:
-- `frame.alloc(sizeHint, capabilityFlags) -> frameRef`
-- `frame.read(frameRef, sectionName) -> sectionData`
-- `frame.write(frameRef, sectionName, sectionData) -> ok | error`
-- `frame.free(frameRef) -> ok`
-- `frame.validate(frameRef, expectedSchemaVersion) -> ok | error`
-
-The owning instance is the only section writer. Scheduler may inspect the stable header and section directory but does not mutate frame sections. Reassignment of pages always follows owner-generation validation and zeroing.
+Required property tests:
+- Header and locals always exist; locals may be empty.
+- Capability flags agree with the section directory exactly.
+- Each live-across-yield value has one compatible serializer; no native Object pointer occurs.
+- Page refs are aligned, in-range and resolve to allocated pages.
+- A too-new frame/section/codec is rejected before restore.
+- Additive migration is deterministic; semantic migration is never guessed.
+- Nested wait sites have distinct stable slots.
+- Recycled pages are zeroed before ownership changes.
+- A non-owner/stale generation cannot write frame sections.
