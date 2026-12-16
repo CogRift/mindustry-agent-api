@@ -96,7 +96,7 @@ A static polling wait is a short MLOG image. Its compiler-generated loop backedg
 - Do not begin Scheduler before the single-writer dispatch/mailbox and timer-queue contracts are defined.
 - Do not introduce temporary IR structures without a typed boundary and migration/version policy.
 - Do not hardcode commands, costs or effects in compiler passes; use the versioned command registry.
-- Do not mix native WaitI and Mlogly RTOS wait semantics.
+- Do not implement Mlogly timed-wait semantics with native WaitI. A target-approved `wait 0` used solely for Processor Yield is a separate operation and must not carry duration semantics.
 - Do not convert an Object-bearing static task into dynamic merely because no resident slot is available.
 - Do not treat version checking as CAS or claim atomicity in MLOG shared memory.
 - Do not call @counter-delta an exact executed-instruction counter or CPU utilization.

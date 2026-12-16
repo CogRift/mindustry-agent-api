@@ -8,7 +8,7 @@
 
 Три понятия не взаимозаменяемы:
 
-- **wait** — ожидание времени или условия. Все Mlogly wait-конструкции разворачиваются compiler в polling-логику на основе @second; нативная Mindustry-инструкция WaitI в Mlogly не генерируется.
+- **wait** — ожидание времени или условия. Все Mlogly timed-wait конструкции разворачиваются compiler в polling/state-machine логику на основе @second; нативный WaitI не используется как реализация timed wait. Отдельный zero-duration `wait 0` может служить target-specific Processor Yield primitive.
 - **yield** — передача управления RTOS scheduler с фиксацией точки продолжения динамической задачи.
 - **safe point / automatic yield** — допустимая граница, которую compiler обнаруживает или вставляет. В точке safe point любая задача уступает текущую порцию исполнения MLOG (Processor Yield). Dynamic-задача дополнительно сохраняет continuation и передаёт управление RTOS scheduler (RTOS Yield); static-задача остаётся в resident executor и продолжает с сохранённого @counter на следующем execution slice.
 
@@ -188,7 +188,7 @@ MVP может физически объединить L0+L1 и L5+L6+L7. Стр
 
 Все конструкции Mlogly wait разворачиваются compiler в polling-программу на основе `@second`. Backend не использует нативный `WaitI` для реализации таймера `wait(duration)`. Отдельная target-specific инструкция Processor Yield может использовать `wait 0`, если активный target profile гарантирует zero-wait yield; это не является lowering пользовательского временного ожидания. Поддержку необходимо проверять по версии игры.
 
-Это сознательный trade-off: static-задача теряет эффективность нативного ожидания и во время ожидания может расходовать весь доступный ей instruction-throughput на busy loop. Выигрыш — единая, явная и сериализуемая семантика wait; динамическая задача может сохранить deadline и быть помещена в RTOS timer queue без активного polling до наступления срока.
+Это сознательный trade-off: static-задача не использует скрытое timed-wait состояние нативного WaitI. Вместо этого Yield Inserter добавляет Processor Yield на обратном ребре polling-цикла; проверка повторяется на следующем execution slice. Выигрыш — единая, явная и сериализуемая семантика wait; динамическая задача может сохранить deadline и быть помещена в RTOS timer queue без повторного dispatch до наступления срока.
 
 ### 3.2. Lowering wait(duration)
 
@@ -234,7 +234,7 @@ L_after:
 - Если условие состоит только из чистых чтений известных переменных, compiler создаёт `WAITING_CONDITION` и цикл проверки с safe point.
 - Если условие обращается к внешнему sensor/object, MVP не строит подписку на sensor. Ожидание выполняется polling; подписки subscribe/unsubscribe остаются расширением v2 и потребуют RTOS protocol.
 - Конфигурация периода внешнего polling задаётся в дробных секундах через `waitUntilPollSeconds`, а не в тиках. Рекомендуемое исходное значение для 60-tick/s профиля — `0.0166666667` секунды; целевое значение должно быть согласовано с фактическим профилем игры. Единицы параметра обязаны совпадать с единицами `@second`.
-- Для dynamic task scheduler хранит `nextPollDeadline` и не диспатчит instance раньше наступления этой точки; после dispatch условие проверяется повторно. Для static task safe point не переключает RTOS context, поэтому polling остаётся активным и может потреблять instruction-throughput процессора.
+- Для dynamic task scheduler хранит `nextPollDeadline` и не диспатчит instance раньше наступления этой точки; после dispatch условие проверяется повторно. Для static task safe point не переключает RTOS context, но обязательно выполняет Processor Yield; проверка возобновляется на следующем execution slice. Внешний sensor читается только при достижении следующегоPollDeadline.
 
 
 ### 3.4. Safe point внутри wait

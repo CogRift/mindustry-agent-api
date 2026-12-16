@@ -56,7 +56,7 @@
 7. Every polling-loop backedge has Processor Yield. Static wait therefore yields the current processor execution slice and resumes from resident @counter on the next update; it does not spin through the whole @ipt allowance in one update. Dynamic timer waits additionally enter scheduler WAITING_TIMER until deadline.
 8. Program-image size and per-tick runtime throughput are separate budgets.
 
-**Property tests:** no WaitI reaches backend; mutating a duration source after entry leaves deadline unchanged; pause freezes the deadline if it freezes state.tick; no NaN/Infinity deadline reaches runtime; image-size accounting does not include expected repeated loop executions as generated code length.
+**Property tests:** no timed WaitI reaches backend; zero-duration WaitI is emitted only as a target-approved Processor Yield; every generated polling backedge has exactly the required Processor Yield; mutating a duration source after entry leaves deadline unchanged; pause freezes the deadline if it freezes state.tick; no NaN/Infinity deadline reaches runtime; image-size accounting does not include expected repeated loop executions as generated code length.
 
 ## Effects, safe points and splitting preconditions
 
