@@ -58,3 +58,37 @@ If fencing cannot be proved, dispatch remains frozen/degraded. Reconciliation of
 - Exact atomic claim/queue protocol is replaced by the proposed single-writer dispatch + worker mailbox protocol; its runtime timing and throughput need measurement.
 - Available processor timing/load counters by processor kind; telemetry currently reports estimates rather than CPU percentage.
 - Static resident allocation capacity and composite multiplexing feasibility.
+
+
+## Timer queue and dynamic wait records — PROPOSED
+
+Dynamic wait uses the @second simulation-clock domain, not host wall time. A timer entry must be versioned and include taskId, instanceId, waitKind, deadline/nextPollDeadline, resumeContinuationId, frame schemaVersion, dispatch identity and cancellation generation. Scheduler must not dispatch WAITING_TIMER before the deadline is reached. WAITING_CONDITION rechecks its condition at waitUntilPollSeconds intervals. Target pause/time behavior must be validated against the supported Mindustry build.
+
+Static wait does not enter the RTOS timer queue: its processor remains pinned and executes the generated polling loop. This can consume the processor's available @ipt throughput while the condition is false.
+
+## Mandatory scheduler telemetry memory fields — PROPOSED
+
+The worker telemetry mailbox must expose at least:
+
+- identity: processorId, taskId, instanceId, segmentId;
+- dispatch fencing: masterEpoch, dispatchSequence, mailbox schemaVersion;
+- progress: heartbeatSequence, progressSequence, lastInvocationTick, lastCompletionTick, lastYieldTick;
+- work: workUnitsCompleted, completedAssignments, failedAssignments, pendingAssignments;
+- queue/load: queueDepth and the calibrated estimatedCapacity/load metric with calibration profile/version;
+- health: workerState, faultCode/error state and last state transition.
+
+The master/scheduler additionally maintains timer queue depth, READY/WAITING counts, stale message count, last accepted worker progress and master liveness/epoch state. The minimum baseline telemetry fields remain distinct from optional @counter-delta sampling. @counter is the next instruction position, and delta is only a calibrated progress signal.
+
+These fields are contract data, not a claim that shared-memory atomic writes exist. Worker ownership is limited to its own telemetry/result mailbox; master alone owns dispatch slots and scheduler queues.
+
+## Reconciliation after failures — PROPOSED
+
+1. Mark a worker or master SUSPECTED before declaring it lost.
+2. Fence the former master before standby promotion. Epoch alone is not fencing.
+3. Freeze dispatch if fencing cannot be proved.
+4. For each old RUNNING assignment, use checkpoint and effectClass to determine whether replay is safe.
+5. Return replay-safe/checkpointed work to READY; mark ambiguous non-idempotent outcomes FAILED/OUTCOME_UNKNOWN.
+6. Remove/invalidate timer entries for cancelled or terminal instances; reject stale timer completions using generation/schema identity.
+7. Record reconciliation decisions in telemetry and diagnostics.
+
+The accepted single-writer master/worker mailbox rule is not replaced by a multi-worker read/check/write claim. See [proposed claim/reconciliation semantics](../compiler/proposed-contracts.md#8-runtime-integration) and [readiness checks](../compiler/architecture-readiness.md#5-live-game-specification-validation).
