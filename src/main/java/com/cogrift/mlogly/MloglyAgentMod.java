@@ -1,0 +1,107 @@
+package com.cogrift.mlogly;
+
+import arc.ApplicationListener;
+import arc.Core;
+import arc.files.Fi;
+import arc.util.CommandHandler;
+import arc.util.Log;
+import com.cogrift.mlogly.agent.AgentHttpServer;
+import mindustry.core.Version;
+import mindustry.mod.Mod;
+
+import java.io.IOException;
+import java.nio.file.Path;
+
+public final class MloglyAgentMod extends Mod {
+    private AgentHttpServer agentServer;
+    private GameIdentity identity;
+    private String state = "not-started";
+    private String failureCode = "";
+    private int boundPort = -1;
+
+    @Override
+    public void init() {
+        identity = new GameIdentity(
+            Version.number,
+            Version.build,
+            Version.revision,
+            Version.type,
+            Version.modifier,
+            Version.commitHash
+        );
+
+        if (!TargetBuild.matches(Version.number, Version.build, Version.revision)) {
+            state = "unsupported-game-build";
+            Log.err("[Mlogly] Agent disabled: expected @, running @",
+                TargetBuild.expected(), identity.displayVersion());
+            return;
+        }
+
+        try {
+            int port = configuredPort();
+            Fi tokenFile = getConfigFolder().child("agent.token");
+            String token = AgentTokenStore.loadOrCreate(Path.of(tokenFile.absolutePath()));
+
+            agentServer = new AgentHttpServer(port, token, identity);
+            agentServer.start();
+            boundPort = agentServer.port();
+            state = "ready";
+
+            Core.app.addListener(new ApplicationListener() {
+                @Override
+                public void dispose() {
+                    closeServer();
+                }
+            });
+
+            Log.info("[Mlogly] Agent bootstrap ready: @ (Bearer token file: @)",
+                agentServer.baseUrl(), tokenFile.absolutePath());
+        } catch (IOException | RuntimeException failure) {
+            state = "failed";
+            failureCode = failure.getClass().getSimpleName();
+            Log.err("[Mlogly] Agent bootstrap failed closed: @", failure);
+            closeServer();
+        }
+    }
+
+    @Override
+    public void registerServerCommands(CommandHandler handler) {
+        handler.register(
+            "mlogly-agent-status",
+            "Display Mlogly Agent bootstrap status.",
+            args -> Log.info(
+                "[Mlogly] provider=@ version=@ state=@ game=@ bind=127.0.0.1 port=@ failure=@",
+                AgentHttpServer.PROVIDER_ID,
+                AgentHttpServer.PROVIDER_VERSION,
+                state,
+                identity == null ? "unknown" : identity.displayVersion(),
+                boundPort,
+                failureCode.isEmpty() ? "none" : failureCode
+            )
+        );
+    }
+
+    private static int configuredPort() {
+        String configured = System.getenv("MLOGLY_AGENT_PORT");
+        if (configured == null || configured.isBlank()) {
+            return 8769;
+        }
+
+        try {
+            int port = Integer.parseInt(configured);
+            if (port < 1024 || port > 65535) {
+                throw new IllegalArgumentException("MLOGLY_AGENT_PORT must be between 1024 and 65535");
+            }
+            return port;
+        } catch (NumberFormatException invalid) {
+            throw new IllegalArgumentException("MLOGLY_AGENT_PORT must be an integer", invalid);
+        }
+    }
+
+    private void closeServer() {
+        if (agentServer != null) {
+            agentServer.close();
+            agentServer = null;
+        }
+    }
+}
