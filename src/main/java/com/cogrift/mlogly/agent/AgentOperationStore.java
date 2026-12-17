@@ -1,5 +1,6 @@
 package com.cogrift.mlogly.agent;
 
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -25,9 +26,7 @@ public final class AgentOperationStore {
         }
 
         Operation sameId = byId.get(operationId);
-        if (sameId != null) {
-            return new Begin(false, null, true);
-        }
+        if (sameId != null) return new Begin(false, null, true);
 
         Operation created = new Operation(key, operationId, operationName, fingerprint,
             System.currentTimeMillis() + RETENTION_MILLIS);
@@ -39,8 +38,8 @@ public final class AgentOperationStore {
 
     public synchronized Operation find(String operationIdOrKey) {
         purgeExpired();
-        Operation byOperationId = byId.get(operationIdOrKey);
-        return byOperationId != null ? byOperationId : byKey.get(operationIdOrKey);
+        Operation operation = byId.get(operationIdOrKey);
+        return operation != null ? operation : byKey.get(operationIdOrKey);
     }
 
     private void purgeExpired() {
@@ -60,6 +59,10 @@ public final class AgentOperationStore {
             Operation removed = byId.remove(oldestId);
             if (removed != null) byKey.remove(removed.idempotencyKey, removed);
         }
+    }
+
+    private static Map<String, Object> immutableCopy(Map<String, Object> source) {
+        return Collections.unmodifiableMap(new LinkedHashMap<>(source));
     }
 
     public record Begin(boolean created, Operation operation, boolean conflict) {
@@ -88,14 +91,14 @@ public final class AgentOperationStore {
 
         public synchronized void complete(Map<String, Object> result) {
             if (!"RUNNING".equals(state)) return;
-            payload = result == null ? Map.of() : Map.copyOf(result);
+            payload = immutableCopy(result == null ? Map.of() : result);
             state = "COMPLETED";
             updatedAt = System.currentTimeMillis();
         }
 
         public synchronized void fail(Map<String, Object> errorValue) {
             if (!"RUNNING".equals(state)) return;
-            error = errorValue == null ? Map.of() : Map.copyOf(errorValue);
+            error = immutableCopy(errorValue == null ? Map.of() : errorValue);
             state = "FAILED";
             updatedAt = System.currentTimeMillis();
         }
@@ -105,28 +108,17 @@ public final class AgentOperationStore {
         }
 
         public synchronized Map<String, Object> payload() {
-            return payload == null ? null : Map.copyOf(payload);
+            return payload == null ? null : immutableCopy(payload);
         }
 
         public synchronized Map<String, Object> error() {
-            return error == null ? null : Map.copyOf(error);
+            return error == null ? null : immutableCopy(error);
         }
 
-        public String operationId() {
-            return operationId;
-        }
-
-        public String operationName() {
-            return operationName;
-        }
-
-        public String idempotencyKey() {
-            return idempotencyKey;
-        }
-
-        public long expiresAt() {
-            return expiresAt;
-        }
+        public String operationId() { return operationId; }
+        public String operationName() { return operationName; }
+        public String idempotencyKey() { return idempotencyKey; }
+        public long expiresAt() { return expiresAt; }
 
         public synchronized Map<String, Object> status() {
             Map<String, Object> result = AgentJson.object(
