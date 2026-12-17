@@ -51,14 +51,21 @@ public final class AgentApiV1 {
     private final GameIdentity game;
     private final AgentTraceBuffer trace;
     private final AgentOperationStore operations = new AgentOperationStore();
-    private final AgentSessionStore sessions = new AgentSessionStore();
+    private final AgentSessionStore sessions;
+    private final String webSocketUrl;
     // All reads/writes happen on the Mindustry application thread.
     private final Set<Integer> stoppedProcessors = new HashSet<>();
     private volatile String commandSchemaHash = "unavailable";
 
     public AgentApiV1(GameIdentity game, AgentTraceBuffer trace) {
+        this(game, trace, new AgentSessionStore(), null);
+    }
+
+    public AgentApiV1(GameIdentity game, AgentTraceBuffer trace, AgentSessionStore sessions, String webSocketUrl) {
         this.game = game;
         this.trace = trace;
+        this.sessions = sessions;
+        this.webSocketUrl = webSocketUrl;
     }
 
     public Response handle(String body) {
@@ -257,7 +264,7 @@ public final class AgentApiV1 {
         return AgentJson.object(
             "supportedVersions", List.of(API_VERSION),
             "namespaces", namespaces,
-            "transports", List.of("http-json"),
+            "transports", webSocketUrl == null ? List.of("http-json") : List.of("http-json", "websocket"),
             "limits", AgentJson.object(
                 "maxRequestBytes", 1_048_576,
                 "maxCodeChars", MAX_CODE_CHARS,
@@ -274,8 +281,11 @@ public final class AgentApiV1 {
             "providerId", AgentHttpServer.PROVIDER_ID,
             "schemaRevision", commandSchemaRevision(),
             "events", AgentJson.object(
-                "supported", false,
-                "traceMode", "sampled-http-polling",
+                "supported", webSocketUrl != null,
+                "transport", webSocketUrl == null ? "http-polling" : "websocket",
+                "websocketEndpoint", webSocketUrl,
+                "eventTypes", List.of("debug.trace", "debug.state", "debug.trace.gap", "debug.sessionExpired"),
+                "traceMode", "sampled-application-update",
                 "detail", "Mindustry v160.5 does not expose a per-instruction observer through the public processor API"
             )
         );
