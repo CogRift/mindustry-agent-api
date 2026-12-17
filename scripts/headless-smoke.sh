@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd -- "$(dirname -- "\${BASH_SOURCE[0]}")/.." && pwd)"
 SERVER_JAR="$ROOT/build/target/server-release.jar"
-MOD_JAR="$ROOT/build/libs/mlogly-agent-0.1.0.jar"
+MOD_JAR="$ROOT/build/libs/mlogly-agent-0.2.0.jar"
 EXPECTED_SERVER_SHA256="0bd327c6c3d551e7e8fdab7b695517f809baacca3b1f5cb1c1a8dd74836620e0"
 
 [[ -s "$SERVER_JAR" ]] || { echo "Missing verified Mindustry server JAR; run ./gradlew downloadMindustryServer" >&2; exit 1; }
@@ -22,6 +22,7 @@ with socket.socket() as sock:
 PY
 )"
 BASE_URL="http://127.0.0.1:$PORT/api/bootstrap/v0.1"
+AGENT_URL="http://127.0.0.1:$PORT/api/v1/agent"
 SERVER_PID=""
 CONSOLE_FD_OPEN=0
 
@@ -35,7 +36,7 @@ cleanup() {
     kill "$SERVER_PID" 2>/dev/null || true
     wait "$SERVER_PID" 2>/dev/null || true
   fi
-  if [[ "${KEEP_HEADLESS_LOGS:-0}" == "1" || "$exit_code" -ne 0 ]]; then
+  if [[ "\${KEEP_HEADLESS_LOGS:-0}" == "1" || "$exit_code" -ne 0 ]]; then
     echo "Headless test files retained at $WORK"
     if [[ -s "$WORK/server.log" ]]; then
       cat "$WORK/server.log"
@@ -82,24 +83,69 @@ unauthorized="$(curl --silent --output /dev/null --write-out '%{http_code}' --ma
 [[ "$unauthorized" == "401" ]] || { echo "Unauthenticated health probe returned HTTP $unauthorized, expected 401" >&2; exit 1; }
 
 health="$(curl --silent --show-error --fail --max-time 3 "$BASE_URL/health" -H "Authorization: Bearer $TOKEN")"
-capabilities="$(curl --silent --show-error --fail --max-time 3 "$BASE_URL/capabilities" -H "Authorization: Bearer $TOKEN")"
+bootstrap_caps="$(curl --silent --show-error --fail --max-time 3 "$BASE_URL/capabilities" -H "Authorization: Bearer $TOKEN")"
 
-python3 - "$health" "$capabilities" <<'PY'
+agent_post() {
+  local request="$1"
+  curl --silent --show-error --fail --max-time 15 \
+    -X POST "$AGENT_URL" \
+    -H "Authorization: Bearer $TOKEN" \
+    -H "Content-Type: application/json" \
+    --data-binary "$request"
+}
+
+ping="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000001","op":"core.ping","payload":{},"meta":{}}')"
+capabilities="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000002","op":"core.getCapabilities","payload":{},"meta":{}}')"
+version="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000003","op":"core.getVersion","payload":{},"meta":{}}')"
+commands="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000004","op":"commands.listCommands","payload":{},"meta":{"timeoutMs":10000}}')"
+validation="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000005","op":"commands.validateCommand","payload":{"code":"set mlogly_smoke 1"},"meta":{"timeoutMs":10000}}')"
+invalid_validation="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000006","op":"commands.validateCommand","payload":{"code":"not-a-real-mlog-command x"},"meta":{"timeoutMs":10000}}')"
+processors="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000007","op":"processors.list","payload":{"offset":0,"limit":100},"meta":{"timeoutMs":10000}}')"
+trace="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000008","op":"debug.getTrace","payload":{"afterSequence":0,"limit":100},"meta":{"timeoutMs":10000}}')"
+missing_idempotency="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000009","op":"processors.pause","payload":{"processorId":999999},"meta":{}}')"
+
+python3 - "$health" "$bootstrap_caps" "$ping" "$capabilities" "$version" "$commands" "$validation" "$invalid_validation" "$processors" "$trace" "$missing_idempotency" <<'PY'
 import json
 import sys
 
-health = json.loads(sys.argv[1])
-caps = json.loads(sys.argv[2])
+(
+    health, bootstrap, ping, caps, version, commands,
+    validation, invalid_validation, processors, trace, missing_idempotency
+) = map(json.loads, sys.argv[1:])
+
 assert health["status"] == "ok", health
 assert health["providerId"] == "com.cogrift.mlogly.agent", health
 assert health["gameVersion"] == "Mindustry v8 build 160.5", health
-assert caps["apiVersion"] == "bootstrap/0.1", caps
-assert caps["game"]["build"] == 160, caps
-assert caps["game"]["revision"] == 5, caps
-assert set(caps["capabilities"]) == {"core.ping", "core.getCapabilities"}, caps
-assert caps["security"]["bindAddress"] == "127.0.0.1", caps
-assert caps["security"]["externalBinding"] is False, caps
-print("Authenticated bootstrap health/capabilities: OK")
+assert bootstrap["apiVersion"] == "bootstrap/0.1", bootstrap
+assert bootstrap["game"]["build"] == 160, bootstrap
+assert bootstrap["game"]["revision"] == 5, bootstrap
+assert set(bootstrap["capabilities"]) == {"core.ping", "core.getCapabilities"}, bootstrap
+assert bootstrap["security"]["bindAddress"] == "127.0.0.1", bootstrap
+assert bootstrap["security"]["externalBinding"] is False, bootstrap
+
+assert ping["apiVersion"] == "1.0" and ping["status"] == "ok", ping
+assert ping["payload"]["alive"] is True, ping
+assert ping["payload"]["gameVersion"] == "Mindustry v8 build 160.5", ping
+assert caps["status"] == "ok" and "processors" in caps["payload"]["namespaces"], caps
+assert "commands.listCommands" in caps["payload"]["namespaces"]["commands"], caps
+assert version["payload"]["apiVersion"] == "1.0", version
+assert version["payload"]["game"]["revision"] == 5, version
+
+command_list = commands["payload"]["commands"]
+ids = {item["commandId"] for item in command_list}
+assert len(command_list) >= 10, commands
+assert {"set", "op", "read", "write"}.issubset(ids), sorted(ids)
+assert validation["payload"]["valid"] is True, validation
+assert validation["payload"]["instructionCount"] == 1, validation
+assert invalid_validation["payload"]["valid"] is False, invalid_validation
+assert isinstance(processors["payload"]["processors"], list), processors
+assert processors["payload"]["total"] >= 0, processors
+assert trace["payload"]["coverage"] == "sampled", trace
+assert trace["payload"]["samplingMode"] == "application-update", trace
+assert missing_idempotency["error"]["code"] == "MISSING_IDEMPOTENCY_KEY", missing_idempotency
+
+print("Mindustry Agent API v1: ping/capabilities/version/commands/validation/processors/trace OK")
+print(f"Discovered {len(command_list)} live LML commands; processors in headless world: {processors['payload']['total']}")
 PY
 
 printf 'mlogly-agent-status\nexit\n' >&3
@@ -160,7 +206,7 @@ clean = "".join(clean_chars)
 log_path.with_suffix(".clean.log").write_text(clean)
 
 required = {
-    "provider startup": "Agent bootstrap ready:",
+    "provider startup": "Agent API ready:",
     "status command identity": "provider=com.cogrift.mlogly.agent",
     "status command state": "state=ready",
 }
@@ -172,4 +218,4 @@ if missing:
 
 print(clean)
 PY
-echo "Mindustry v8 build 160.5 loaded mlogly-agent and passed the headless bootstrap smoke test."
+echo "Mindustry v8 build 160.5 loaded mlogly-agent and passed the Agent API v1 integration smoke test."
