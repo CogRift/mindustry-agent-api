@@ -58,6 +58,18 @@ class AgentApiV1Test {
     }
 
     @Test
+    void requiresLiveSessionForDebugOperations() {
+        AgentApiV1.Response missing = call("debug.getTrace", Map.of(), Map.of());
+        assertEquals(400, missing.httpStatus());
+        assertEquals("SESSION_REQUIRED", ((Map<?, ?>) missing.body().get("error")).get("code"));
+
+        AgentApiV1.Response unknown = call("debug.getTrace", Map.of(),
+            AgentJson.object("sessionId", "not-a-session"));
+        assertEquals(404, unknown.httpStatus());
+        assertEquals("SESSION_NOT_FOUND", ((Map<?, ?>) unknown.body().get("error")).get("code"));
+    }
+
+    @Test
     void rejectsMalformedEnvelopeAndUnknownCoreOperation() {
         assertEquals(400, api.handle("{").httpStatus());
         AgentApiV1.Response response = call("core.unknown", Map.of(), Map.of());
