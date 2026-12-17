@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT="$(cd -- "$(dirname -- "\${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 SERVER_JAR="$ROOT/build/target/server-release.jar"
 MOD_JAR="$ROOT/build/libs/mlogly-agent-0.2.0.jar"
 EXPECTED_SERVER_SHA256="0bd327c6c3d551e7e8fdab7b695517f809baacca3b1f5cb1c1a8dd74836620e0"
@@ -36,7 +36,7 @@ cleanup() {
     kill "$SERVER_PID" 2>/dev/null || true
     wait "$SERVER_PID" 2>/dev/null || true
   fi
-  if [[ "\${KEEP_HEADLESS_LOGS:-0}" == "1" || "$exit_code" -ne 0 ]]; then
+  if [[ "${KEEP_HEADLESS_LOGS:-0}" == "1" || "$exit_code" -ne 0 ]]; then
     echo "Headless test files retained at $WORK"
     if [[ -s "$WORK/server.log" ]]; then
       cat "$WORK/server.log"
