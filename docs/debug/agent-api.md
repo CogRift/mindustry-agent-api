@@ -104,7 +104,7 @@ The client calls `core.getCapabilities` before using optional operations. The re
 - `gameVersion`, `modVersion`, provider identity and schema revision;
 - optional descriptive runtime-clock metadata, if exposed by the provider. When present, it describes rather than changes the language contract and identifies `@second` as a simulation clock with game-tick granularity that pauses with simulation.
 
-The Agent API does **not** require a `clock.second.monotonic-wall` capability or a per-processor `processor.yield` capability. Mlogly waits use vanilla simulation-time `@second`; compiler-generated Yield uses ordinary vanilla MLOG control flow and does not depend on a processor-yield opcode. The provider's capability list describes optional API/provider operations and actual game/processor features only. A provider must not reject an otherwise compatible target because it lacks a wall-clock timer or a special Yield instruction. Cached capabilities are invalidated on provider/game/mod/schema changes, including `core.versionChanged`.
+The Agent API does not impose a separate wall-clock source or a target-specific Yield instruction. Mlogly waits use vanilla simulation-time `@second`; compiler-generated Yield uses ordinary vanilla MLOG control flow. The provider's capability list describes optional API/provider operations and actual game/processor features only; it does not redefine language execution semantics. A provider must not reject an otherwise compatible target because it lacks a wall-clock timer or a special Yield instruction. Cached capabilities are invalidated on provider/game/mod/schema changes, including `core.versionChanged`.
 
 ### Idempotency, timeouts and retry
 
