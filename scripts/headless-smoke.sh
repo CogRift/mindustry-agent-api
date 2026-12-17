@@ -12,7 +12,8 @@ EXPECTED_SERVER_SHA256="0bd327c6c3d551e7e8fdab7b695517f809baacca3b1f5cb1c1a8dd74
 actual="$(sha256sum "$SERVER_JAR" | awk '{print $1}')"
 [[ "$actual" == "$EXPECTED_SERVER_SHA256" ]] || { echo "Headless server JAR checksum mismatch" >&2; exit 1; }
 
-WORK="$(mktemp -d)"
+mkdir -p "$ROOT/build"
+WORK="$(mktemp -d "$ROOT/build/headless-smoke.XXXXXX")"
 PORT="$(python3 - <<'PY'
 import socket
 with socket.socket() as sock:
@@ -25,6 +26,8 @@ SERVER_PID=""
 CONSOLE_FD_OPEN=0
 
 cleanup() {
+  local exit_code=$?
+  trap - EXIT
   if [[ "$CONSOLE_FD_OPEN" == "1" ]]; then
     exec 3>&-
   fi
@@ -32,8 +35,11 @@ cleanup() {
     kill "$SERVER_PID" 2>/dev/null || true
     wait "$SERVER_PID" 2>/dev/null || true
   fi
-  if [[ "${KEEP_HEADLESS_LOGS:-0}" == "1" ]]; then
+  if [[ "${KEEP_HEADLESS_LOGS:-0}" == "1" || "$exit_code" -ne 0 ]]; then
     echo "Headless test files retained at $WORK"
+    if [[ -s "$WORK/server.log" ]]; then
+      cat "$WORK/server.log"
+    fi
   else
     rm -rf "$WORK"
   fi
@@ -101,19 +107,42 @@ exec 3>&-
 CONSOLE_FD_OPEN=0
 
 for _ in $(seq 1 50); do
-  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+  process_state="$(ps -o stat= -p "$SERVER_PID" 2>/dev/null | tr -d '[:space:]' || true)"
+  if [[ -z "$process_state" || "$process_state" == Z* ]]; then
     break
   fi
   sleep 0.2
 done
-if kill -0 "$SERVER_PID" 2>/dev/null; then
-  cat "$WORK/server.log" >&2
-  echo "Mindustry server did not stop after the exit command" >&2
+
+process_state="$(ps -o stat= -p "$SERVER_PID" 2>/dev/null | tr -d '[:space:]' || true)"
+if [[ -n "$process_state" && "$process_state" != Z* ]]; then
+  echo "Mindustry server did not stop after the exit command (process state: $process_state)" >&2
+  kill "$SERVER_PID" 2>/dev/null || true
+  wait "$SERVER_PID" 2>/dev/null || true
+  SERVER_PID=""
   exit 1
 fi
-wait "$SERVER_PID"
-SERVER_PID=""
 
-grep -q 'provider=com.cogrift.mlogly.agent' "$WORK/server.log"
-grep -q 'state=ready' "$WORK/server.log"
+server_status=0
+wait "$SERVER_PID" || server_status=$?
+SERVER_PID=""
+if [[ "$server_status" -ne 0 ]]; then
+  echo "Mindustry server exited with status $server_status" >&2
+  exit "$server_status"
+fi
+
+if ! grep -q 'Agent bootstrap ready:' "$WORK/server.log"; then
+  echo "Provider startup log entry is missing" >&2
+  exit 1
+fi
+if ! grep -q 'provider=com.cogrift.mlogly.agent' "$WORK/server.log"; then
+  echo "The mlogly-agent-status server command did not produce its expected identity" >&2
+  exit 1
+fi
+if ! grep -q 'state=ready' "$WORK/server.log"; then
+  echo "The provider status command did not report ready state" >&2
+  exit 1
+fi
+
+cat "$WORK/server.log"
 echo "Mindustry v8 build 160.5 loaded mlogly-agent and passed the headless bootstrap smoke test."

@@ -40,7 +40,7 @@ The capabilities document reports only core.ping and core.getCapabilities. Comma
 
 Builds download the pinned official game/server JARs on demand and verify their published SHA-256 digests before use. The game JAR is compile-only and is not included in the mod artifact.
 
-The headless test uses an isolated temporary working directory and the actual Mindustry v160.5 server release. It verifies:
+The headless test uses an isolated temporary working directory under `build/` and the actual Mindustry v160.5 server release. On failure it retains `server.log`, which the workflow uploads as an artifact. It verifies:
 - mod class load and server-side command registration;
 - loopback bootstrap startup;
 - unauthenticated request rejection;

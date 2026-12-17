@@ -34,3 +34,11 @@ jobs:
           java-version: '17'
       - name: Run unit tests, package mod, and test against Mindustry 160.5
         run: ./gradlew --no-daemon clean test jar headlessSmoke
+      - name: Upload headless server log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mindustry-1605-headless-log
+          path: build/headless-smoke-*/server.log
+          if-no-files-found: warn
+          retention-days: 7
