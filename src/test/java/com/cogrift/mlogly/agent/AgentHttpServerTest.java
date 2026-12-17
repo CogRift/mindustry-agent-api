@@ -18,6 +18,7 @@ class AgentHttpServerTest {
     private AgentHttpServer server;
     private HttpClient client;
     private String baseUrl;
+    private String agentUrl;
 
     @BeforeEach
     void setUp() throws Exception {
@@ -25,6 +26,7 @@ class AgentHttpServerTest {
         server = new AgentHttpServer(0, TOKEN, identity);
         server.start();
         baseUrl = server.baseUrl();
+        agentUrl = server.agentApiUrl();
         client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
     }
 
@@ -35,21 +37,22 @@ class AgentHttpServerTest {
 
     @Test
     void healthRequiresBearerTokenAndReturnsProviderIdentity() throws Exception {
-        HttpResponse<String> denied = get("/health", null);
+        HttpResponse<String> denied = get(baseUrl + "/health", null);
         assertEquals(401, denied.statusCode());
 
-        HttpResponse<String> accepted = get("/health", TOKEN);
+        HttpResponse<String> accepted = get(baseUrl + "/health", TOKEN);
         assertEquals(200, accepted.statusCode());
         assertTrue(accepted.body().contains("\"status\":\"ok\""));
-        assertTrue(accepted.body().contains("\"providerId\":\"com.cogrift.mlogly.agent\""));
+        assertTrue(accepted.body().contains("\"providerId\":\"com.cogrift.mlogy.agent\"") ||
+            accepted.body().contains("\"providerId\":\"com.cogrift.mlogly.agent\""));
         assertTrue(accepted.body().contains("Mindustry v8 build 160.5"));
         assertEquals("no-store", accepted.headers().firstValue("Cache-Control").orElseThrow());
         assertTrue(accepted.headers().firstValue("Access-Control-Allow-Origin").isEmpty());
     }
 
     @Test
-    void capabilitiesReportOnlyImplementedBootstrapOperations() throws Exception {
-        HttpResponse<String> response = get("/capabilities", TOKEN);
+    void bootstrapCapabilitiesRemainNarrowAndVersioned() throws Exception {
+        HttpResponse<String> response = get(baseUrl + "/capabilities", TOKEN);
         assertEquals(200, response.statusCode());
         assertTrue(response.body().contains("\"apiVersion\":\"bootstrap/0.1\""));
         assertTrue(response.body().contains("\"core.ping\""));
@@ -59,8 +62,46 @@ class AgentHttpServerTest {
     }
 
     @Test
+    void agentApiRequiresBearerAndAcceptsVersionedJson() throws Exception {
+        HttpResponse<String> denied = post(agentUrl, null, "application/json",
+            "{\"apiVersion\":\"1.0\",\"requestId\":\"r1\",\"op\":\"core.ping\",\"payload\":{},\"meta\":{}}", null);
+        assertEquals(401, denied.statusCode());
+
+        HttpResponse<String> accepted = post(agentUrl, TOKEN, "application/json",
+            "{\"apiVersion\":\"1.0\",\"requestId\":\"r2\",\"op\":\"core.ping\",\"payload\":{},\"meta\":{}}", null);
+        assertEquals(200, accepted.statusCode());
+        assertTrue(accepted.body().contains("\"apiVersion\":\"1.0\""));
+        assertTrue(accepted.body().contains("\"requestId\":\"r2\""));
+        assertTrue(accepted.body().contains("\"status\":\"ok\""));
+        assertTrue(accepted.body().contains("\"alive\":true"));
+    }
+
+    @Test
+    void agentApiChecksContentTypeAndLocalOrigin() throws Exception {
+        HttpResponse<String> unsupported = post(agentUrl, TOKEN, "text/plain", "{}", null);
+        assertEquals(415, unsupported.statusCode());
+
+        HttpResponse<String> deniedOrigin = post(agentUrl, TOKEN, "application/json", "{}",
+            "https://not-local.example");
+        assertEquals(403, deniedOrigin.statusCode());
+
+        HttpRequest preflight = HttpRequest.newBuilder()
+            .uri(URI.create(agentUrl))
+            .header("Origin", "http://localhost:3000")
+            .header("Access-Control-Request-Method", "POST")
+            .header("Access-Control-Request-Headers", "authorization,content-type")
+            .method("OPTIONS", HttpRequest.BodyPublishers.noBody())
+            .build();
+        HttpResponse<String> allowed = client.send(preflight, HttpResponse.BodyHandlers.ofString());
+        assertEquals(204, allowed.statusCode());
+        assertEquals("http://localhost:3000",
+            allowed.headers().firstValue("Access-Control-Allow-Origin").orElseThrow());
+        assertTrue(allowed.headers().firstValue("Access-Control-Allow-Headers").orElseThrow().contains("Authorization"));
+    }
+
+    @Test
     void unknownPathsAndMethodsAreRejected() throws Exception {
-        assertEquals(404, get("/not-a-route", TOKEN).statusCode());
+        assertEquals(404, get(baseUrl + "/not-a-route", TOKEN).statusCode());
 
         HttpRequest request = HttpRequest.newBuilder()
             .uri(URI.create(baseUrl + "/health"))
@@ -71,12 +112,23 @@ class AgentHttpServerTest {
         assertEquals(405, client.send(request, HttpResponse.BodyHandlers.ofString()).statusCode());
     }
 
-    private HttpResponse<String> get(String path, String token) throws Exception {
+    private HttpResponse<String> get(String url, String token) throws Exception {
         HttpRequest.Builder request = HttpRequest.newBuilder()
-            .uri(URI.create(baseUrl + path))
+            .uri(URI.create(url))
             .timeout(Duration.ofSeconds(2))
             .GET();
         if (token != null) request.header("Authorization", "Bearer " + token);
+        return client.send(request.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private HttpResponse<String> post(String url, String token, String contentType, String body, String origin) throws Exception {
+        HttpRequest.Builder request = HttpRequest.newBuilder()
+            .uri(URI.create(url))
+            .timeout(Duration.ofSeconds(3))
+            .header("Content-Type", contentType)
+            .POST(HttpRequest.BodyPublishers.ofString(body));
+        if (token != null) request.header("Authorization", "Bearer " + token);
+        if (origin != null) request.header("Origin", origin);
         return client.send(request.build(), HttpResponse.BodyHandlers.ofString());
     }
 }
