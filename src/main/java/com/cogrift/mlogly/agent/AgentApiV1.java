@@ -258,9 +258,11 @@ public final class AgentApiV1 {
         namespaces.put("commands", List.of("commands.listCommands", "commands.getCommandArgs", "commands.validateCommand"));
         namespaces.put("memory", List.of("memory.readCell", "memory.writeCell", "memory.readBank", "memory.writeBank"));
         namespaces.put("objects", List.of("objects.getState", "objects.setState"));
-        namespaces.put("debug", List.of("debug.createSession", "debug.getState", "debug.getTrace"));
+        namespaces.put("debug", List.of("debug.createSession", "debug.getState", "debug.getTrace",
+            "debug.subscribeTrace", "debug.subscribeState", "debug.unsubscribeTrace", "debug.unsubscribeState"));
         namespaces.put("build", List.of("build.buildBlock"));
 
+        refreshCommandSchemaHash();
         return AgentJson.object(
             "supportedVersions", List.of(API_VERSION),
             "namespaces", namespaces,
@@ -270,12 +272,20 @@ public final class AgentApiV1 {
                 "maxCodeChars", MAX_CODE_CHARS,
                 "maxProcessorPageSize", MAX_PAGE_SIZE,
                 "maxTraceEvents", MAX_TRACE_PAGE_SIZE,
+                "maxWebSocketConnections", 16,
+                "maxSubscriptionsPerConnection", 16,
                 "maxTimeoutMs", MAX_TIMEOUT_MS,
                 "idempotencyTtlMs", 300_000
             ),
             "processorKinds", List.of("micro-processor", "logic-processor", "hyper-processor", "world-processor"),
             "memoryCapacities", AgentJson.object("cell", 64, "bank", 512),
             "debugSessions", sessions.status(),
+            "runtimeClock", AgentJson.object(
+                "symbol", "@second",
+                "kind", "simulation",
+                "granularity", "game-tick",
+                "pausesWithSimulation", true
+            ),
             "gameVersion", game.displayVersion(),
             "modVersion", AgentHttpServer.PROVIDER_VERSION,
             "providerId", AgentHttpServer.PROVIDER_ID,
@@ -685,8 +695,8 @@ public final class AgentApiV1 {
         }
         validation.put("commandId", commandId);
         validation.put("command", command);
-        validation.put("effectClass", "native-runtime-semantics");
-        validation.put("effectClasses", List.of("native-runtime-semantics"));
+        validation.put("effectClass", "unclassified");
+        validation.put("effectClasses", List.of("unclassified"));
         validation.put("effectSchemaVersion", "mindustry-v160.5-unclassified");
         validation.put("estimatedCost", validation.get("instructionCount"));
         validation.put("requiredCapabilities", privileged ? List.of("privileged-processor") : List.of("logic-processor"));
@@ -1021,6 +1031,10 @@ public final class AgentApiV1 {
             case "build.buildBlock" -> payload.get("commit") instanceof Boolean commit && commit;
             default -> false;
         };
+    }
+
+    private void refreshCommandSchemaHash() {
+        commandSchemaHash = sha256(AgentJson.stringify(discoverCommands()));
     }
 
     private String commandSchemaRevision() {
