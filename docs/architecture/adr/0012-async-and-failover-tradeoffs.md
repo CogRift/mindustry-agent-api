@@ -10,7 +10,7 @@ Yield must not prevent exception handlers or cleanup from running. Master failov
 
 - Yield is permitted at compiler-proven safe loop boundaries inside try/catch/finally regions.
 - This is not a blanket prohibition on Yield inside try.
-- The compiler must preserve active handler identity, pending exception, cleanup/finally position and continuation state in the instance context.
+- The compiler must preserve active handler identity, pending exception, cleanup/finally position and continuation state using the execution-class storage model: processor-resident state for static Tasks, serialized dynamic context for dynamic Tasks.
 - The safe point may not split an indivisible operation or leave a side effect half-committed.
 - On cancellation/unwind, finally executes according to the language cleanup order; after finally, a pending exception is re-raised unless explicitly suppressed.
 - A Yield at an arbitrary point inside a protected region is not implied; only the accepted loop-safe-point policy is allowed.
@@ -28,6 +28,8 @@ Yield must not prevent exception handlers or cleanup from running. Master failov
 - The design requires no external watchdog mod and no non-vanilla game modification.
 
 **Safety boundary:** lease + epoch + quorum is protocol-level logical fencing only where every dispatch consumer and protected state/effect boundary validates the current token. A shared-memory lease cannot physically stop a stale processor from executing arbitrary unguarded MLOG writes. The implementation must not claim hard physical fencing or safety for writes that bypass validation.
+
+**Recovery boundary:** losing a static Worker fails its bound Task Instance; the instance cannot be continued on another processor because its execution state was never serialized. An explicit restart is a fresh Task Instance with a new identity. Dynamic Task Instances may be restored only from a committed context after the former Worker has stopped writing, and only on a Worker bound to the same Task.
 
 **Cost:** periodic lease traffic, quorum observation and possible fail-closed downtime.  
 **Benefit:** vanilla-compatible, centralized dispatch ownership with stale-message rejection under the guarded-write protocol.
