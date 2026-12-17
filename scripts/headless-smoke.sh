@@ -123,19 +123,19 @@ def connect(protocol_token):
     sock = socket.create_connection((url.hostname, url.port), timeout=5)
     key = base64.b64encode(b"0123456789abcdef").decode("ascii")
     request = (
-        f"GET {url.path} HTTP/1.1\\r\\n"
-        f"Host: {url.hostname}:{url.port}\\r\\n"
-        "Upgrade: websocket\\r\\n"
-        "Connection: Upgrade\\r\\n"
-        f"Sec-WebSocket-Key: {key}\\r\\n"
-        "Sec-WebSocket-Version: 13\\r\\n"
-        "Origin: http://localhost:3000\\r\\n"
-        f"Sec-WebSocket-Protocol: mlogly-agent.v1, mlogly-agent-auth.{protocol_token}\\r\\n"
-        "\\r\\n"
+        f"GET {url.path} HTTP/1.1\r\n"
+        f"Host: {url.hostname}:{url.port}\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {key}\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
+        "Origin: http://localhost:3000\r\n"
+        f"Sec-WebSocket-Protocol: mlogly-agent.v1, mlogly-agent-auth.{protocol_token}\r\n"
+        "\r\n"
     )
     sock.sendall(request.encode("ascii"))
     response = bytearray()
-    while b"\\r\\n\\r\\n" not in response:
+    while b"\r\n\r\n" not in response:
         chunk = sock.recv(1)
         if not chunk:
             break
@@ -155,7 +155,7 @@ assert "Sec-WebSocket-Protocol: mlogly-agent.v1" in response, response
 
 def send_json(value):
     payload = json.dumps(value, separators=(",", ":")).encode("utf-8")
-    mask = b"\\x17\\x29\\x3b\\x4d"
+    mask = b"\x17\x29\x3b\x4d"
     length = len(payload)
     if length < 126:
         header = bytes([0x81, 0x80 | length])
