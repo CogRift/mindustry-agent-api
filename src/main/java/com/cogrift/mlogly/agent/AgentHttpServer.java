@@ -241,7 +241,8 @@ public final class AgentHttpServer implements AutoCloseable {
                 + "\"commitHash\":" + quote(game.commitHash())
             + "},"
             + "\"capabilities\":[\"core.ping\",\"core.getCapabilities\"],"
-            + "\"transports\":[\"http-json\"],"
+            + "\"transports\":[\"http-json\",\"websocket\"],"
+            + "\"events\":{\"websocketEndpoint\":" + quote(webSocketServer.url()) + ",\"coverage\":\"sampled\"},"
             + "\"security\":{"
                 + "\"authentication\":\"bearer\","
                 + "\"bindAddress\":\"127.0.0.1\","
