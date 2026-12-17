@@ -1,0 +1,1055 @@
+package com.cogrift.mlogly.agent;
+
+import arc.Core;
+import mindustry.Vars;
+import mindustry.gen.Building;
+import mindustry.gen.Groups;
+import mindustry.gen.Unit;
+import mindustry.logic.LAssembler;
+import mindustry.logic.LCategory;
+import mindustry.logic.LExecutor;
+import mindustry.logic.LStatement;
+import mindustry.logic.LStatements;
+import mindustry.logic.LVar;
+import mindustry.world.blocks.logic.LogicBlock;
+import mindustry.world.blocks.logic.MemoryBlock;
+
+import com.cogrift.mlogly.GameIdentity;
+
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
+/**
+ * Provisional Agent API v1 candidate for the pinned Mindustry target.
+ * World access is always marshalled onto the Mindustry application thread.
+ */
+public final class AgentApiV1 {
+    public static final String API_VERSION = "1.0";
+    public static final String API_PATH = "/api/v1/agent";
+    private static final int MAX_CODE_CHARS = 100_000;
+    private static final int MAX_PAGE_SIZE = 200;
+    private static final int MAX_TRACE_PAGE_SIZE = 1000;
+    private static final int MAX_TIMEOUT_MS = 30_000;
+
+    private final GameIdentity game;
+    private final AgentTraceBuffer trace;
+    private final AgentOperationStore operations = new AgentOperationStore();
+    private volatile String commandSchemaHash = "unavailable";
+
+    public AgentApiV1(GameIdentity game, AgentTraceBuffer trace) {
+        this.game = game;
+        this.trace = trace;
+    }
+
+    public Response handle(String body) {
+        String requestId = "";
+        Map<String, Object> meta = Map.of();
+        try {
+            Map<String, Object> request = AgentJson.parseObject(body);
+            requestId = text(request.get("requestId"), "requestId");
+            if (requestId.length() > 128) throw new ApiException("INVALID_REQUEST", "requestId is too long", 400, false);
+
+            String apiVersion = text(request.get("apiVersion"), "apiVersion");
+            if (!apiVersion.equals(API_VERSION)) {
+                throw new ApiException("UNSUPPORTED_API_VERSION", "Supported API version is 1.0", 426, false);
+            }
+
+            String operation = text(request.get("op"), "op");
+            if (!operation.matches("[a-z][A-Za-z0-9]*\\.[a-zA-Z][A-Za-z0-9]*")) {
+                throw new ApiException("INVALID_OPERATION", "Operation must be namespace-qualified", 400, false);
+            }
+
+            Map<String, Object> payload = mapOrEmpty(request.get("payload"));
+            meta = mapOrEmpty(request.get("meta"));
+            int timeoutMs = boundedInt(meta.get("timeoutMs"), 5000, 100, MAX_TIMEOUT_MS, "meta.timeoutMs");
+
+            if (operation.equals("core.ping")) {
+                return ok(requestId, AgentJson.object(
+                    "alive", true,
+                    "providerId", AgentHttpServer.PROVIDER_ID,
+                    "gameVersion", game.displayVersion()
+                ));
+            }
+            if (operation.equals("core.getCapabilities")) {
+                return ok(requestId, capabilities());
+            }
+            if (operation.equals("core.getVersion")) {
+                return ok(requestId, version());
+            }
+            if (operation.equals("core.getOperationStatus")) {
+                return operationStatus(requestId, payload);
+            }
+
+            boolean mutation = isMutation(operation, payload);
+            AgentOperationStore.Operation operationRecord = null;
+            if (mutation) {
+                String idempotencyKey = text(meta.get("idempotencyKey"), "meta.idempotencyKey");
+                if (idempotencyKey.isBlank() || idempotencyKey.length() > 128) {
+                    throw new ApiException("MISSING_IDEMPOTENCY_KEY",
+                        "meta.idempotencyKey is mandatory for every mutation", 400, false);
+                }
+
+                String fingerprint = sha256(operation + "\n" + AgentJson.stringify(payload));
+                AgentOperationStore.Begin begin = operations.begin(idempotencyKey, requestId, operation, fingerprint);
+                if (begin.conflict()) {
+                    throw new ApiException("IDEMPOTENCY_CONFLICT",
+                        "The idempotency key is already associated with a different operation or payload", 409, false);
+                }
+                operationRecord = begin.operation();
+                if (!begin.created()) {
+                    return replay(requestId, operationRecord);
+                }
+            }
+
+            CompletableFuture<Object> future = dispatchOnGameThread(operation, payload, timeoutMs, operationRecord);
+            try {
+                Object result = future.get(timeoutMs, TimeUnit.MILLISECONDS);
+                return ok(requestId, mapOrEmpty(result));
+            } catch (TimeoutException timeout) {
+                if (operationRecord != null) {
+                    return partial(requestId, AgentJson.object(
+                        "operationId", operationRecord.operationId(),
+                        "idempotencyKey", operationRecord.idempotencyKey(),
+                        "state", operationRecord.state()
+                    ), errorValue("TIMEOUT", "The operation is still running; query core.getOperationStatus before retrying",
+                        true, AgentJson.object("operationId", operationRecord.operationId())));
+                }
+                throw new ApiException("TIMEOUT", "The game-thread operation exceeded timeoutMs", 408, true);
+            } catch (ExecutionException failed) {
+                Throwable cause = failed.getCause();
+                if (cause instanceof ApiException api) throw api;
+                throw new ApiException("INTERNAL_ERROR", safeMessage(cause), 500, false);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new ApiException("INTERRUPTED", "The request thread was interrupted", 503, true);
+            }
+        } catch (ApiException failure) {
+            return error(requestId, failure);
+        } catch (IllegalArgumentException malformed) {
+            return error(requestId, new ApiException("INVALID_REQUEST", malformed.getMessage(), 400, false));
+        } catch (Throwable failure) {
+            return error(requestId, new ApiException("INTERNAL_ERROR", safeMessage(failure), 500, false));
+        }
+    }
+
+    private CompletableFuture<Object> dispatchOnGameThread(String operation, Map<String, Object> payload,
+                                                            int timeoutMs,
+                                                            AgentOperationStore.Operation operationRecord) {
+        CompletableFuture<Object> future = new CompletableFuture<>();
+        if (Core.app == null) {
+            ApiException unavailable = new ApiException("GAME_THREAD_UNAVAILABLE",
+                "Mindustry application thread is not available", 503, true);
+            completeFailure(operationRecord, unavailable);
+            future.completeExceptionally(unavailable);
+            return future;
+        }
+
+        try {
+            Core.app.post(() -> {
+                try {
+                    Map<String, Object> result = dispatchGameOperation(operation, payload);
+                    if (operationRecord != null) operationRecord.complete(result);
+                    future.complete(result);
+                } catch (Throwable failure) {
+                    ApiException api = failure instanceof ApiException known
+                        ? known : new ApiException("INTERNAL_ERROR", safeMessage(failure), 500, false);
+                    completeFailure(operationRecord, api);
+                    future.completeExceptionally(api);
+                }
+            });
+        } catch (Throwable failure) {
+            ApiException unavailable = new ApiException("GAME_THREAD_UNAVAILABLE", safeMessage(failure), 503, true);
+            completeFailure(operationRecord, unavailable);
+            future.completeExceptionally(unavailable);
+        }
+        return future;
+    }
+
+    private static void completeFailure(AgentOperationStore.Operation operation, ApiException failure) {
+        if (operation == null) return;
+        operation.fail(errorValue(failure.code, failure.getMessage(), failure.retryable, failure.details));
+    }
+
+    private Map<String, Object> dispatchGameOperation(String operation, Map<String, Object> payload) {
+        return switch (operation) {
+            case "processors.list" -> listProcessors(payload);
+            case "processors.getState" -> processorState(requireProcessor(payload));
+            case "processors.getVars" -> processorVariables(requireProcessor(payload));
+            case "processors.setVar" -> setProcessorVariable(payload);
+            case "processors.pause" -> controlProcessor(payload, "pause");
+            case "processors.resume" -> controlProcessor(payload, "resume");
+            case "processors.stop" -> controlProcessor(payload, "stop");
+            case "processors.restart" -> controlProcessor(payload, "restart");
+            case "commands.listCommands" -> listCommands();
+            case "commands.getCommandArgs" -> commandArguments(payload);
+            case "commands.validateCommand" -> validateCommand(payload);
+            case "memory.readCell" -> readMemory(payload, 64);
+            case "memory.writeCell" -> writeMemory(payload, 64);
+            case "memory.readBank" -> readMemory(payload, 512);
+            case "memory.writeBank" -> writeMemory(payload, 512);
+            case "objects.getState" -> objectState(payload);
+            case "objects.setState" -> setObjectState(payload);
+            case "debug.createSession" -> createDebugSession();
+            case "debug.getState" -> debugState(payload);
+            case "debug.getTrace" -> getTrace(payload);
+            case "build.buildBlock" -> buildBlock(payload);
+            default -> throw new ApiException("UNSUPPORTED_OP", "Unknown operation: " + operation, 404, false);
+        };
+    }
+
+    private Map<String, Object> capabilities() {
+        Map<String, Object> namespaces = new LinkedHashMap<>();
+        namespaces.put("core", List.of("core.ping", "core.getCapabilities", "core.getVersion", "core.getOperationStatus"));
+        namespaces.put("processors", List.of("processors.list", "processors.getState", "processors.getVars",
+            "processors.setVar", "processors.pause", "processors.resume", "processors.restart", "processors.stop"));
+        namespaces.put("commands", List.of("commands.listCommands", "commands.getCommandArgs", "commands.validateCommand"));
+        namespaces.put("memory", List.of("memory.readCell", "memory.writeCell", "memory.readBank", "memory.writeBank"));
+        namespaces.put("objects", List.of("objects.getState", "objects.setState"));
+        namespaces.put("debug", List.of("debug.createSession", "debug.getState", "debug.getTrace"));
+        namespaces.put("build", List.of("build.buildBlock"));
+
+        return AgentJson.object(
+            "supportedVersions", List.of(API_VERSION),
+            "namespaces", namespaces,
+            "transports", List.of("http-json"),
+            "limits", AgentJson.object(
+                "maxRequestBytes", 1_048_576,
+                "maxCodeChars", MAX_CODE_CHARS,
+                "maxProcessorPageSize", MAX_PAGE_SIZE,
+                "maxTraceEvents", MAX_TRACE_PAGE_SIZE,
+                "maxTimeoutMs", MAX_TIMEOUT_MS,
+                "idempotencyTtlMs", 300_000
+            ),
+            "processorKinds", List.of("micro-processor", "logic-processor", "hyper-processor", "world-processor"),
+            "memoryCapacities", AgentJson.object("cell", 64, "bank", 512),
+            "gameVersion", game.displayVersion(),
+            "modVersion", AgentHttpServer.PROVIDER_VERSION,
+            "providerId", AgentHttpServer.PROVIDER_ID,
+            "schemaRevision", commandSchemaRevision(),
+            "events", AgentJson.object(
+                "supported", false,
+                "traceMode", "sampled-http-polling",
+                "detail", "Mindustry v160.5 does not expose a per-instruction observer through the public processor API"
+            )
+        );
+    }
+
+    private Map<String, Object> version() {
+        return AgentJson.object(
+            "providerId", AgentHttpServer.PROVIDER_ID,
+            "providerVersion", AgentHttpServer.PROVIDER_VERSION,
+            "apiVersion", API_VERSION,
+            "game", AgentJson.object(
+                "name", "Mindustry",
+                "version", game.displayVersion(),
+                "versionNumber", game.versionNumber(),
+                "build", game.build(),
+                "revision", game.revision(),
+                "buildType", game.buildType(),
+                "buildModifier", game.buildModifier(),
+                "commitHash", game.commitHash()
+            ),
+            "schemaRevision", commandSchemaRevision()
+        );
+    }
+
+    private Response operationStatus(String requestId, Map<String, Object> payload) {
+        String id = optionalText(payload.get("operationId"));
+        if (id.isBlank()) id = optionalText(payload.get("idempotencyKey"));
+        if (id.isBlank()) throw new ApiException("INVALID_ARGUMENT", "operationId or idempotencyKey is required", 400, false);
+        AgentOperationStore.Operation operation = operations.find(id);
+        if (operation == null) throw new ApiException("OPERATION_NOT_FOUND", "No retained operation matches that identity", 404, false);
+        return ok(requestId, AgentJson.object("operation", operation.status()));
+    }
+
+    private Response replay(String requestId, AgentOperationStore.Operation operation) {
+        String state = operation.state();
+        if ("RUNNING".equals(state)) {
+            return partial(requestId, AgentJson.object(
+                "operationId", operation.operationId(),
+                "idempotencyKey", operation.idempotencyKey(),
+                "state", state
+            ), errorValue("OPERATION_IN_PROGRESS", "The original mutation is still running", true,
+                AgentJson.object("operationId", operation.operationId())));
+        }
+        if ("FAILED".equals(state)) {
+            Map<String, Object> previousError = operation.error();
+            return new Response(409, envelope(requestId, "error", null, previousError,
+                AgentJson.object("idempotencyReplay", true)));
+        }
+        return new Response(200, envelope(requestId, "ok", operation.payload(), null,
+            AgentJson.object("idempotencyReplay", true)));
+    }
+
+    private Map<String, Object> listProcessors(Map<String, Object> payload) {
+        int offset = boundedInt(payload.get("offset"), 0, 0, 1_000_000, "offset");
+        int limit = boundedInt(payload.get("limit"), 100, 1, MAX_PAGE_SIZE, "limit");
+        List<LogicBlock.LogicBuild> all = processors();
+        List<Map<String, Object>> selected = new ArrayList<>();
+        for (int i = offset; i < Math.min(all.size(), offset + limit); i++) {
+            selected.add(processorSummary(all.get(i)));
+        }
+        return AgentJson.object(
+            "processors", selected,
+            "total", all.size(),
+            "offset", offset,
+            "limit", limit,
+            "hasMore", offset + selected.size() < all.size()
+        );
+    }
+
+    private List<LogicBlock.LogicBuild> processors() {
+        List<LogicBlock.LogicBuild> result = new ArrayList<>();
+        if (Groups.build != null) {
+            Groups.build.each(building -> {
+                if (building instanceof LogicBlock.LogicBuild processor && processor.isValid()) {
+                    result.add(processor);
+                }
+            });
+        }
+        result.sort(Comparator.comparingInt(processor -> processor.id));
+        return result;
+    }
+
+    private LogicBlock.LogicBuild requireProcessor(Map<String, Object> payload) {
+        int id = requiredInt(payload.get("processorId"), "processorId");
+        for (LogicBlock.LogicBuild processor : processors()) {
+            if (processor.id == id) return processor;
+        }
+        throw new ApiException("PROCESSOR_NOT_FOUND", "No valid logic processor has that ID", 404, false);
+    }
+
+    private Map<String, Object> processorSummary(LogicBlock.LogicBuild processor) {
+        return AgentJson.object(
+            "processorId", processor.id,
+            "blockName", processor.block.name,
+            "x", processor.tileX(),
+            "y", processor.tileY(),
+            "teamId", processor.team.id,
+            "privileged", processor.block.privileged,
+            "enabled", processor.enabled,
+            "instructionsPerTick", processor.ipt,
+            "instructionCount", instructionCount(processor),
+            "programRevision", sha256(processor.code),
+            "linkCount", processor.links.size
+        );
+    }
+
+    private Map<String, Object> processorState(LogicBlock.LogicBuild processor) {
+        int programCounter = processor.executor == null || processor.executor.counter == null
+            ? -1 : (int) Math.floor(processor.executor.counter.numval);
+        return AgentJson.object(
+            "processorId", processor.id,
+            "blockName", processor.block.name,
+            "x", processor.tileX(),
+            "y", processor.tileY(),
+            "teamId", processor.team.id,
+            "privileged", processor.block.privileged,
+            "enabled", processor.enabled,
+            "status", !processor.enabled ? "paused" : processor.executor.stop ? "stopped" :
+                processor.executor.initialized() ? "running" : "empty",
+            "programCounter", programCounter,
+            "instructionCount", instructionCount(processor),
+            "instructionsPerTick", processor.ipt,
+            "maxInstructions", LExecutor.maxInstructions,
+            "initialized", processor.executor.initialized(),
+            "variableCount", processor.executor.vars.length,
+            "linkCount", processor.links.size,
+            "programRevision", sha256(processor.code)
+        );
+    }
+
+    private static int instructionCount(LogicBlock.LogicBuild processor) {
+        return processor.executor == null || processor.executor.instructions == null
+            ? 0 : processor.executor.instructions.length;
+    }
+
+    private Map<String, Object> processorVariables(LogicBlock.LogicBuild processor) {
+        List<Map<String, Object>> variables = new ArrayList<>();
+        for (LVar variable : processor.executor.vars) {
+            if (variable == null) continue;
+            variables.add(AgentJson.object(
+                "name", variable.name,
+                "constant", variable.constant,
+                "writable", !variable.constant && !variable.name.startsWith("@"),
+                "type", variable.isobj ? "object" : "number",
+                "value", variable.isobj ? objectDescriptor(variable.objval) : variable.numval
+            ));
+        }
+        return AgentJson.object("processorId", processor.id, "variables", variables);
+    }
+
+    private Map<String, Object> setProcessorVariable(Map<String, Object> payload) {
+        LogicBlock.LogicBuild processor = requireProcessor(payload);
+        String name = requiredText(payload.get("name"), "name");
+        if (name.startsWith("@")) throw new ApiException("READ_ONLY_SYMBOL", "Built-in processor symbols are read-only through setVar", 403, false);
+        LVar variable = processor.executor.optionalVar(name);
+        if (variable == null) throw new ApiException("VARIABLE_NOT_FOUND", "The processor has no variable with that name", 404, false);
+        if (variable.constant) throw new ApiException("READ_ONLY_SYMBOL", "The selected variable is constant", 403, false);
+
+        Object oldValue = variable.isobj ? objectDescriptor(variable.objval) : variable.numval;
+        Object newValue = payload.get("value");
+        if (newValue instanceof Number number) {
+            if (!Double.isFinite(number.doubleValue())) throw new ApiException("INVALID_ARGUMENT", "value must be finite", 400, false);
+            variable.setnum(number.doubleValue());
+        } else if (newValue instanceof String || newValue == null || newValue instanceof Boolean) {
+            variable.setobj(newValue);
+        } else {
+            throw new ApiException("UNSUPPORTED_VALUE_TYPE", "setVar accepts only number, string, boolean or null", 400, false);
+        }
+        return AgentJson.object(
+            "processorId", processor.id,
+            "name", name,
+            "oldValue", oldValue,
+            "newValue", variable.isobj ? objectDescriptor(variable.objval) : variable.numval,
+            "programRevision", sha256(processor.code)
+        );
+    }
+
+    private Map<String, Object> controlProcessor(Map<String, Object> payload, String action) {
+        LogicBlock.LogicBuild processor = requireProcessor(payload);
+        boolean previous = processor.enabled;
+        switch (action) {
+            case "pause", "stop" -> processor.enabled = false;
+            case "resume" -> processor.enabled = true;
+            case "restart" -> {
+                if (processor.executor.counter != null) processor.executor.counter.setnum(0);
+                processor.executor.stop = false;
+                processor.enabled = true;
+            }
+            default -> throw new IllegalStateException("Unknown processor action " + action);
+        }
+        if (action.equals("stop") && processor.executor.counter != null) processor.executor.counter.setnum(0);
+        return AgentJson.object(
+            "processorId", processor.id,
+            "action", action,
+            "previousEnabled", previous,
+            "enabled", processor.enabled,
+            "programCounter", processor.executor.counter == null ? -1 : (int) Math.floor(processor.executor.counter.numval)
+        );
+    }
+
+    private Map<String, Object> listCommands() {
+        List<Map<String, Object>> commands = discoverCommands();
+        commandSchemaHash = sha256(AgentJson.stringify(commands));
+        return AgentJson.object("commands", commands, "total", commands.size(), "schemaHash", commandSchemaHash,
+            "schemaRevision", commandSchemaRevision());
+    }
+
+    private Map<String, Object> commandArguments(Map<String, Object> payload) {
+        String commandId = requiredText(payload.get("commandId"), "commandId").toLowerCase(Locale.ROOT);
+        for (Map<String, Object> descriptor : discoverCommands()) {
+            if (commandId.equals(descriptor.get("commandId"))) {
+                return AgentJson.object("command", descriptor);
+            }
+        }
+        throw new ApiException("COMMAND_NOT_FOUND", "The active game/mod command registry has no such command", 404, false);
+    }
+
+    private List<Map<String, Object>> discoverCommands() {
+        Map<String, Map<String, Object>> discovered = new LinkedHashMap<>();
+        for (Class<?> type : LStatements.class.getDeclaredClasses()) {
+            if (!LStatement.class.isAssignableFrom(type) || Modifier.isAbstract(type.getModifiers())) continue;
+            try {
+                Constructor<?> constructor = type.getDeclaredConstructor();
+                constructor.setAccessible(true);
+                LStatement statement = (LStatement) constructor.newInstance();
+                StringBuilder serialized = new StringBuilder();
+                statement.write(serialized);
+                String syntax = serialized.toString().trim();
+                String commandId = firstToken(syntax);
+                if (commandId.isBlank()) commandId = statement.statementKey().toLowerCase(Locale.ROOT);
+                discovered.putIfAbsent(commandId, statementDescriptor(commandId, type, statement));
+            } catch (ReflectiveOperationException | RuntimeException ignored) {
+                // A UI-only statement may not have a serializable default state.
+            }
+        }
+
+        for (String commandId : LAssembler.customParsers.keys()) {
+            discovered.putIfAbsent(commandId, AgentJson.object(
+                "commandId", commandId,
+                "source", "active-mod-parser",
+                "schemaAvailable", false,
+                "arguments", List.of(),
+                "schemaNote", "The custom parser does not expose a public argument schema"
+            ));
+        }
+
+        List<Map<String, Object>> result = new ArrayList<>(discovered.values());
+        result.sort(Comparator.comparing(value -> String.valueOf(value.get("commandId"))));
+        return result;
+    }
+
+    private Map<String, Object> statementDescriptor(String commandId, Class<?> type, LStatement statement) {
+        List<Map<String, Object>> arguments = new ArrayList<>();
+        for (Field field : type.getFields()) {
+            int modifiers = field.getModifiers();
+            if (Modifier.isStatic(modifiers) || Modifier.isTransient(modifiers) || field.isSynthetic()) continue;
+            try {
+                Object value = field.get(statement);
+                arguments.add(argumentDescriptor(field, value));
+            } catch (IllegalAccessException ignored) {
+                // Public fields normally remain accessible; omit fields that are not.
+            }
+        }
+
+        LCategory category = statement.category();
+        return AgentJson.object(
+            "commandId", commandId,
+            "source", "mindustry-v160.5",
+            "sourceClass", type.getName(),
+            "displayName", statement.name(),
+            "category", category == null ? "unknown" : category.name(),
+            "privileged", statement.privileged(),
+            "nonPrivileged", statement.nonPrivileged(),
+            "schemaAvailable", true,
+            "arguments", arguments
+        );
+    }
+
+    private Map<String, Object> argumentDescriptor(Field field, Object defaultValue) {
+        Class<?> type = field.getType();
+        if (type.isEnum()) {
+            List<String> values = new ArrayList<>();
+            for (Object value : type.getEnumConstants()) values.add(((Enum<?>) value).name());
+            return AgentJson.object(
+                "name", field.getName(),
+                "type", "enum",
+                "enumValues", values,
+                "defaultValue", defaultValue == null ? null : ((Enum<?>) defaultValue).name()
+            );
+        }
+        String argumentType = type == String.class ? "expression-or-symbol" :
+            type == boolean.class || type == Boolean.class ? "boolean" :
+            type == int.class || type == Integer.class ? "integer" :
+            type == float.class || type == Float.class || type == double.class || type == Double.class ? "number" :
+            "native";
+        return AgentJson.object(
+            "name", field.getName(),
+            "type", argumentType,
+            "defaultValue", defaultValue
+        );
+    }
+
+    private Map<String, Object> validateCommand(Map<String, Object> payload) {
+        String code = optionalText(payload.get("code"));
+        if (code.isBlank()) code = requiredText(payload.get("command"), "command");
+        if (code.length() > MAX_CODE_CHARS) throw new ApiException("CODE_TOO_LARGE", "MLOG source exceeds maxCodeChars", 413, false);
+
+        boolean privileged = false;
+        if (payload.get("processorId") != null) {
+            privileged = requireProcessor(payload).block.privileged;
+        }
+
+        Map<String, Object> validation = validateCode(code, privileged);
+        String commandId = firstToken(code);
+        Map<String, Object> command = null;
+        for (Map<String, Object> candidate : discoverCommands()) {
+            if (commandId.equals(candidate.get("commandId"))) {
+                command = candidate;
+                break;
+            }
+        }
+        validation.put("commandId", commandId);
+        validation.put("command", command);
+        validation.put("effectClass", "native-runtime-semantics");
+        validation.put("effectClasses", List.of("native-runtime-semantics"));
+        validation.put("effectSchemaVersion", "mindustry-v160.5-unclassified");
+        validation.put("estimatedCost", validation.get("instructionCount"));
+        validation.put("requiredCapabilities", privileged ? List.of("privileged-processor") : List.of("logic-processor"));
+        validation.put("schemaRevision", commandSchemaRevision());
+        return validation;
+    }
+
+    private Map<String, Object> validateCode(String code, boolean privileged) {
+        List<Map<String, Object>> diagnostics = new ArrayList<>();
+        try {
+            arc.struct.Seq<LStatement> statements = LAssembler.read(code, privileged);
+            int invalid = 0;
+            for (int i = 0; i < statements.size; i++) {
+                LStatement statement = statements.get(i);
+                if (statement instanceof LStatements.InvalidStatement) {
+                    invalid++;
+                    diagnostics.add(AgentJson.object(
+                        "code", "INVALID_STATEMENT",
+                        "statementIndex", i,
+                        "message", "Mindustry parser rejected this statement or its privilege level"
+                    ));
+                }
+            }
+
+            LAssembler assembler = LAssembler.assemble(code, privileged);
+            int sourceLines = code.isEmpty() ? 0 : code.split("\\r\\n|\\r|\\n", -1).length;
+            if (sourceLines > LExecutor.maxInstructions + 1) {
+                diagnostics.add(AgentJson.object(
+                    "code", "SOURCE_LIMIT_EXCEEDED",
+                    "message", "Source contains more lines than the Mindustry parser instruction limit",
+                    "limit", LExecutor.maxInstructions
+                ));
+            }
+            return AgentJson.object(
+                "valid", diagnostics.isEmpty(),
+                "statementCount", statements.size,
+                "instructionCount", assembler.instructions == null ? 0 : assembler.instructions.length,
+                "invalidStatementCount", invalid,
+                "diagnostics", diagnostics
+            );
+        } catch (Throwable failure) {
+            diagnostics.add(AgentJson.object(
+                "code", "ASSEMBLY_FAILED",
+                "message", safeMessage(failure)
+            ));
+            return AgentJson.object("valid", false, "statementCount", 0, "instructionCount", 0, "diagnostics", diagnostics);
+        }
+    }
+
+    private Map<String, Object> readMemory(Map<String, Object> payload, int expectedCapacity) {
+        LogicBlock.LogicBuild processor = requireProcessor(payload);
+        MemoryBlock.MemoryBuild memory = requireLinkedMemory(processor, payload, expectedCapacity, false);
+        int address = requiredInt(payload.get("address"), "address");
+        int capacity = ((MemoryBlock) memory.block).memoryCapacity;
+        if (address < 0 || address >= capacity) throw new ApiException("OUT_OF_BOUNDS", "Memory address is outside the block capacity", 400, false,
+            AgentJson.object("address", address, "capacity", capacity));
+
+        LVar position = new LVar("mlogly-address");
+        position.setnum(address);
+        LVar output = new LVar("mlogly-output");
+        memory.read(position, output);
+        return AgentJson.object(
+            "processorId", processor.id,
+            "memoryId", memory.id,
+            "address", address,
+            "capacity", capacity,
+            "value", output.isobj ? objectDescriptor(output.objval) : output.numval,
+            "valueType", output.isobj ? "object" : "number"
+        );
+    }
+
+    private Map<String, Object> writeMemory(Map<String, Object> payload, int expectedCapacity) {
+        LogicBlock.LogicBuild processor = requireProcessor(payload);
+        MemoryBlock.MemoryBuild memory = requireLinkedMemory(processor, payload, expectedCapacity, true);
+        int address = requiredInt(payload.get("address"), "address");
+        int capacity = ((MemoryBlock) memory.block).memoryCapacity;
+        if (address < 0 || address >= capacity) throw new ApiException("OUT_OF_BOUNDS", "Memory address is outside the block capacity", 400, false,
+            AgentJson.object("address", address, "capacity", capacity));
+
+        LVar position = new LVar("mlogly-address");
+        position.setnum(address);
+        LVar value = new LVar("mlogly-value");
+        Object newValue = payload.get("value");
+        if (newValue instanceof Number number) {
+            if (!Double.isFinite(number.doubleValue())) throw new ApiException("INVALID_ARGUMENT", "value must be finite", 400, false);
+            value.setnum(number.doubleValue());
+        } else if (newValue instanceof String || newValue == null || newValue instanceof Boolean) {
+            value.setobj(newValue);
+        } else {
+            throw new ApiException("UNSUPPORTED_VALUE_TYPE", "Memory writes accept only number, string, boolean or null", 400, false);
+        }
+
+        memory.write(position, value);
+        return AgentJson.object(
+            "processorId", processor.id,
+            "memoryId", memory.id,
+            "address", address,
+            "capacity", capacity,
+            "written", true,
+            "value", value.isobj ? objectDescriptor(value.objval) : value.numval,
+            "valueType", value.isobj ? "object" : "number"
+        );
+    }
+
+    private MemoryBlock.MemoryBuild requireLinkedMemory(LogicBlock.LogicBuild processor, Map<String, Object> payload,
+                                                        int expectedCapacity, boolean write) {
+        Building target;
+        if (payload.get("memoryId") != null) {
+            int id = requiredInt(payload.get("memoryId"), "memoryId");
+            target = findBuilding(id);
+        } else {
+            String linkName = requiredText(payload.get("linkName"), "linkName");
+            target = processor.optionalLink(linkName);
+        }
+        if (!(target instanceof MemoryBlock.MemoryBuild memory)) {
+            throw new ApiException("MEMORY_NOT_FOUND", "The selected link/ID is not a valid memory block", 404, false);
+        }
+        if (!processor.validLink(memory)) throw new ApiException("LINK_NOT_AVAILABLE", "The memory block is not a valid link for this processor", 403, false);
+
+        int capacity = ((MemoryBlock) memory.block).memoryCapacity;
+        if (capacity != expectedCapacity) {
+            throw new ApiException("MEMORY_KIND_MISMATCH", "The memory block capacity does not match the requested operation",
+                400, false, AgentJson.object("expectedCapacity", expectedCapacity, "actualCapacity", capacity));
+        }
+        if (write ? !memory.writable(processor.executor) : !memory.readable(processor.executor)) {
+            throw new ApiException("PERMISSION_DENIED", "The processor cannot access this memory block", 403, false);
+        }
+        return memory;
+    }
+
+    private Map<String, Object> objectState(Map<String, Object> payload) {
+        Object object = findObject(requiredText(payload.get("objectId"), "objectId"));
+        if (object instanceof Building building) return buildingState(building);
+        if (object instanceof Unit unit) return unitState(unit);
+        throw new ApiException("OBJECT_NOT_FOUND", "The requested exposed object is not available", 404, false);
+    }
+
+    private Map<String, Object> setObjectState(Map<String, Object> payload) {
+        Object object = findObject(requiredText(payload.get("objectId"), "objectId"));
+        if (!(object instanceof Building building) || !building.isValid()) {
+            throw new ApiException("OBJECT_NOT_FOUND", "Only a live Building object can be changed", 404, false);
+        }
+        String property = requiredText(payload.get("property"), "property");
+        if (!property.equals("enabled")) throw new ApiException("READ_ONLY_FIELD", "Only Building.enabled is writable in this provider revision", 403, false);
+        String expectedRevision = requiredText(payload.get("expectedRevision"), "expectedRevision");
+        String actualRevision = String.valueOf(buildingState(building).get("revision"));
+        if (!expectedRevision.equals(actualRevision)) {
+            throw new ApiException("STALE_OBJECT_REVISION", "The object changed since it was read", 409, false,
+                AgentJson.object("expectedRevision", expectedRevision, "actualRevision", actualRevision));
+        }
+        Object value = payload.get("value");
+        if (!(value instanceof Boolean enabled)) throw new ApiException("INVALID_ARGUMENT", "value must be boolean", 400, false);
+        boolean previous = building.enabled;
+        building.enabled = enabled;
+        Map<String, Object> state = buildingState(building);
+        return AgentJson.object(
+            "objectId", "building:" + building.id,
+            "property", property,
+            "previousValue", previous,
+            "value", building.enabled,
+            "revision", state.get("revision")
+        );
+    }
+
+    private Map<String, Object> buildingState(Building building) {
+        Map<String, Object> base = AgentJson.object(
+            "objectId", "building:" + building.id,
+            "objectType", "building",
+            "blockName", building.block.name,
+            "x", building.tileX(),
+            "y", building.tileY(),
+            "teamId", building.team.id,
+            "health", building.health,
+            "maxHealth", building.maxHealth,
+            "enabled", building.enabled
+        );
+        base.put("revision", sha256(AgentJson.stringify(base)).substring(0, 16));
+        return base;
+    }
+
+    private Map<String, Object> unitState(Unit unit) {
+        Map<String, Object> base = AgentJson.object(
+            "objectId", "unit:" + unit.id,
+            "objectType", "unit",
+            "unitType", unit.type == null ? "unknown" : unit.type.name,
+            "x", unit.x,
+            "y", unit.y,
+            "teamId", unit.team.id,
+            "health", unit.health,
+            "rotation", unit.rotation
+        );
+        base.put("revision", sha256(AgentJson.stringify(base)).substring(0, 16));
+        return base;
+    }
+
+    private Object findObject(String objectId) {
+        if (objectId.startsWith("building:")) {
+            int id = parseId(objectId.substring("building:".length()), "objectId");
+            Building building = findBuilding(id);
+            if (building != null && building.isValid()) return building;
+        } else if (objectId.startsWith("unit:")) {
+            int id = parseId(objectId.substring("unit:".length()), "objectId");
+            Unit[] result = {null};
+            if (Groups.unit != null) {
+                Groups.unit.each(unit -> {
+                    if (unit.id == id && unit.isValid()) result[0] = unit;
+                });
+            }
+            return result[0];
+        }
+        return null;
+    }
+
+    private Object objectDescriptor(Object value) {
+        if (value == null) return null;
+        if (value instanceof String text) return AgentJson.object("kind", "string", "value", text);
+        if (value instanceof Building building && building.isValid()) {
+            return AgentJson.object(
+                "kind", "building",
+                "objectId", "building:" + building.id,
+                "blockName", building.block.name,
+                "x", building.tileX(),
+                "y", building.tileY(),
+                "teamId", building.team.id
+            );
+        }
+        if (value instanceof Unit unit && unit.isValid()) {
+            return AgentJson.object(
+                "kind", "unit",
+                "objectId", "unit:" + unit.id,
+                "unitType", unit.type == null ? "unknown" : unit.type.name,
+                "x", unit.x,
+                "y", unit.y,
+                "teamId", unit.team.id
+            );
+        }
+        return AgentJson.object("kind", "unsupported-object", "className", value.getClass().getName());
+    }
+
+    private Building findBuilding(int id) {
+        Building[] result = {null};
+        if (Groups.build != null) {
+            Groups.build.each(building -> {
+                if (building.id == id && building.isValid()) result[0] = building;
+            });
+        }
+        return result[0];
+    }
+
+    private Map<String, Object> createDebugSession() {
+        String sessionId = UUID.randomUUID().toString();
+        long createdAt = System.currentTimeMillis();
+        return AgentJson.object(
+            "sessionId", sessionId,
+            "createdAt", createdAt,
+            "expiresAt", createdAt + 30 * 60 * 1000L,
+            "gameVersion", game.displayVersion(),
+            "providerVersion", AgentHttpServer.PROVIDER_VERSION
+        );
+    }
+
+    private Map<String, Object> debugState(Map<String, Object> payload) {
+        if (payload.get("processorId") == null) {
+            return AgentJson.object("processors", listProcessors(AgentJson.object("limit", MAX_PAGE_SIZE, "offset", 0)).get("processors"));
+        }
+        LogicBlock.LogicBuild processor = requireProcessor(payload);
+        return processorState(processor);
+    }
+
+    private Map<String, Object> getTrace(Map<String, Object> payload) {
+        long after = payload.get("afterSequence") == null ? 0L : requiredLong(payload.get("afterSequence"), "afterSequence");
+        int limit = boundedInt(payload.get("limit"), 200, 1, MAX_TRACE_PAGE_SIZE, "limit");
+        return trace.after(after, limit);
+    }
+
+    private Map<String, Object> buildBlock(Map<String, Object> payload) {
+        LogicBlock.LogicBuild processor = requireProcessor(payload);
+        String code = requiredText(payload.get("code"), "code");
+        if (code.length() > MAX_CODE_CHARS) throw new ApiException("CODE_TOO_LARGE", "MLOG source exceeds maxCodeChars", 413, false);
+
+        boolean commit = payload.get("commit") instanceof Boolean enabled && enabled;
+        Map<String, Object> validation = validateCode(code, processor.block.privileged);
+        if (!Boolean.TRUE.equals(validation.get("valid"))) {
+            return AgentJson.object(
+                "accepted", false,
+                "committed", false,
+                "processorId", processor.id,
+                "diagnostics", validation.get("diagnostics"),
+                "instructionCount", validation.get("instructionCount")
+            );
+        }
+
+        String currentRevision = sha256(processor.code);
+        if (commit) {
+            String expectedRevision = requiredText(payload.get("expectedProgramRevision"), "expectedProgramRevision");
+            if (!currentRevision.equals(expectedRevision)) {
+                throw new ApiException("STALE_PROGRAM_REVISION", "Processor program changed since it was read", 409, false,
+                    AgentJson.object("expectedProgramRevision", expectedRevision, "actualProgramRevision", currentRevision));
+            }
+            // updateCode rebuilds the native executor and keeps the block's existing link set.
+            processor.updateCode(code);
+        }
+
+        return AgentJson.object(
+            "accepted", true,
+            "committed", commit,
+            "processorId", processor.id,
+            "instructionCount", validation.get("instructionCount"),
+            "programRevision", sha256(commit ? processor.code : code),
+            "previousProgramRevision", currentRevision,
+            "diagnostics", validation.get("diagnostics")
+        );
+    }
+
+    private static boolean isMutation(String operation, Map<String, Object> payload) {
+        return switch (operation) {
+            case "processors.setVar", "processors.pause", "processors.resume", "processors.restart", "processors.stop",
+                 "memory.writeCell", "memory.writeBank", "objects.setState" -> true;
+            case "build.buildBlock" -> payload.get("commit") instanceof Boolean commit && commit;
+            default -> false;
+        };
+    }
+
+    private String commandSchemaRevision() {
+        return commandSchemaHash.equals("unavailable") ? commandSchemaHash : commandSchemaHash.substring(0, 16);
+    }
+
+    private static String firstToken(String code) {
+        if (code == null) return "";
+        String trimmed = code.stripLeading();
+        if (trimmed.isEmpty()) return "";
+        int end = 0;
+        while (end < trimmed.length() && !Character.isWhitespace(trimmed.charAt(end))) end++;
+        return trimmed.substring(0, end).toLowerCase(Locale.ROOT);
+    }
+
+    private static Object findObjectPlaceholder() {
+        return null;
+    }
+
+    private Response ok(String requestId, Map<String, Object> payload) {
+        return new Response(200, envelope(requestId, "ok", payload, null, AgentJson.object()));
+    }
+
+    private Response partial(String requestId, Map<String, Object> payload, Map<String, Object> error) {
+        return new Response(200, envelope(requestId, "partial", payload, error, AgentJson.object()));
+    }
+
+    private Response error(String requestId, ApiException exception) {
+        return new Response(exception.httpStatus, envelope(requestId, "error", null,
+            errorValue(exception.code, exception.getMessage(), exception.retryable, exception.details), AgentJson.object()));
+    }
+
+    private Map<String, Object> envelope(String requestId, String status, Map<String, Object> payload,
+                                         Map<String, Object> error, Map<String, Object> extraMeta) {
+        Map<String, Object> responseMeta = AgentJson.object(
+            "providerId", AgentHttpServer.PROVIDER_ID,
+            "gameVersion", game.displayVersion(),
+            "modVersion", AgentHttpServer.PROVIDER_VERSION,
+            "schemaRevision", commandSchemaRevision()
+        );
+        responseMeta.putAll(extraMeta);
+        return AgentJson.object(
+            "apiVersion", API_VERSION,
+            "requestId", requestId,
+            "status", status,
+            "payload", payload,
+            "error", error,
+            "meta", responseMeta
+        );
+    }
+
+    private static Map<String, Object> errorValue(String code, String message, boolean retryable, Map<String, Object> details) {
+        Map<String, Object> value = AgentJson.object("code", code, "message", message, "retryable", retryable);
+        if (details != null && !details.isEmpty()) value.put("details", details);
+        return value;
+    }
+
+    private static Map<String, Object> mapOrEmpty(Object value) {
+        if (value == null) return new LinkedHashMap<>();
+        if (!(value instanceof Map<?, ?> source)) throw new IllegalArgumentException("Expected a JSON object");
+        Map<String, Object> result = new LinkedHashMap<>();
+        for (Map.Entry<?, ?> entry : source.entrySet()) {
+            if (!(entry.getKey() instanceof String key)) throw new IllegalArgumentException("Object key must be a string");
+            result.put(key, entry.getValue());
+        }
+        return result;
+    }
+
+    private static String text(Object value, String field) {
+        if (!(value instanceof String string)) throw new IllegalArgumentException(field + " must be a string");
+        if (string.isBlank()) throw new IllegalArgumentException(field + " must not be blank");
+        return string;
+    }
+
+    private static String requiredText(Object value, String field) {
+        return text(value, field);
+    }
+
+    private static String optionalText(Object value) {
+        return value instanceof String string ? string : "";
+    }
+
+    private static int requiredInt(Object value, String field) {
+        if (!(value instanceof Number number)) throw new IllegalArgumentException(field + " must be an integer");
+        double asDouble = number.doubleValue();
+        if (!Double.isFinite(asDouble) || asDouble != Math.rint(asDouble) ||
+            asDouble < Integer.MIN_VALUE || asDouble > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException(field + " must be a 32-bit integer");
+        }
+        return (int) asDouble;
+    }
+
+    private static int parseId(String text, String field) {
+        try {
+            return Integer.parseInt(text);
+        } catch (NumberFormatException invalid) {
+            throw new IllegalArgumentException(field + " must contain a numeric object ID");
+        }
+    }
+
+    private static long requiredLong(Object value, String field) {
+        if (!(value instanceof Number number)) throw new IllegalArgumentException(field + " must be an integer");
+        double asDouble = number.doubleValue();
+        if (!Double.isFinite(asDouble) || asDouble != Math.rint(asDouble) ||
+            asDouble < Long.MIN_VALUE || asDouble > Long.MAX_VALUE) {
+            throw new IllegalArgumentException(field + " must be a 64-bit integer");
+        }
+        return number.longValue();
+    }
+
+    private static int boundedInt(Object value, int fallback, int minimum, int maximum, String field) {
+        if (value == null) return fallback;
+        int parsed = requiredInt(value, field);
+        if (parsed < minimum || parsed > maximum) {
+            throw new IllegalArgumentException(field + " must be between " + minimum + " and " + maximum);
+        }
+        return parsed;
+    }
+
+    private static String sha256(String value) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
+            StringBuilder result = new StringBuilder(digest.length * 2);
+            for (byte item : digest) result.append(String.format("%02x", item));
+            return result.toString();
+        } catch (Exception impossible) {
+            throw new IllegalStateException("SHA-256 is unavailable", impossible);
+        }
+    }
+
+    private static String safeMessage(Throwable failure) {
+        if (failure == null || failure.getMessage() == null || failure.getMessage().isBlank()) {
+            return failure == null ? "Unknown failure" : failure.getClass().getSimpleName();
+        }
+        String message = failure.getMessage();
+        return message.length() > 300 ? message.substring(0, 300) : message;
+    }
+
+    public record Response(int httpStatus, Map<String, Object> body) {
+        public String json() {
+            return AgentJson.stringify(body);
+        }
+    }
+
+    private static final class ApiException extends RuntimeException {
+        private final String code;
+        private final int httpStatus;
+        private final boolean retryable;
+        private final Map<String, Object> details;
+
+        private ApiException(String code, String message, int httpStatus, boolean retryable) {
+            this(code, message, httpStatus, retryable, null);
+        }
+
+        private ApiException(String code, String message, int httpStatus, boolean retryable, Map<String, Object> details) {
+            super(message == null || message.isBlank() ? code : message);
+            this.code = code;
+            this.httpStatus = httpStatus;
+            this.retryable = retryable;
+            this.details = details;
+        }
+    }
+}
