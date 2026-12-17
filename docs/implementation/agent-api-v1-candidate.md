@@ -17,7 +17,7 @@
 | Namespace | Operations |
 |---|---|
 | core | `ping`, `getCapabilities`, `getVersion`, `getOperationStatus` |
-| processors | `list`, `getState`, `getVars`, `setVar`, `pause`, `resume`, `restart`, `stop` |
+| processors | `list`, `getState`, `getCapabilities`, `getTopology`, `getVars`, `setVar`, `pause`, `resume`, `restart`, `stop` |
 | commands | `listCommands`, `getCommandArgs`, `validateCommand` |
 | memory | `readCell`, `writeCell`, `readBank`, `writeBank` |
 | objects | `getState`, `setState` (currently only `Building.enabled`) |
@@ -38,6 +38,7 @@ Validation uses `LAssembler.read/assemble` from the running game. It does not us
 - Reuse of the same key with the same operation/payload returns the original retained outcome.
 - Reuse with a different operation/payload is rejected as `IDEMPOTENCY_CONFLICT`.
 - The current operation journal is in-memory, bounded to 1024 entries and retained for five minutes. It does **not** survive game/provider restart; the client must create a new debug session after restart.
+- Debug sessions are tracked in-memory, limited to 128 concurrent IDs, and expire after 30 minutes. Debug trace/state operations require a live `meta.sessionId`. Provider restart invalidates all sessions.
 - A request timeout returns a partial operation identity. The caller must query `core.getOperationStatus` and must not blindly retry.
 - Program replacement is a preview unless `commit=true` is set. Commit requires `expectedProgramRevision`; a stale revision is rejected.
 
