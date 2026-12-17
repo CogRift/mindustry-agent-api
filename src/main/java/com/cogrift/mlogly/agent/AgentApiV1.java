@@ -285,6 +285,8 @@ public final class AgentApiV1 {
                 "transport", webSocketUrl == null ? "http-polling" : "websocket",
                 "websocketEndpoint", webSocketUrl,
                 "eventTypes", List.of("debug.trace", "debug.state", "debug.trace.gap", "debug.sessionExpired"),
+                "webSocketOperations", List.of("debug.subscribeTrace", "debug.subscribeState",
+                    "debug.unsubscribeTrace", "debug.unsubscribeState"),
                 "traceMode", "sampled-application-update",
                 "detail", "Mindustry v160.5 does not expose a per-instruction observer through the public processor API"
             )
