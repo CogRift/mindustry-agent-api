@@ -177,7 +177,7 @@ public final class AgentWebSocketServer implements AutoCloseable {
                 + "Connection: Upgrade\r\n"
                 + "Sec-WebSocket-Accept: " + accept + "\r\n"
                 + "Sec-WebSocket-Protocol: " + VERSION_PROTOCOL + "\r\n"
-                + "\\r\\n";
+                + "\r\n";
             output.write(response.getBytes(StandardCharsets.US_ASCII));
             output.flush();
 
@@ -281,7 +281,7 @@ public final class AgentWebSocketServer implements AutoCloseable {
     private static void reject(Socket socket, int code, String reason) {
         try {
             OutputStream output = socket.getOutputStream();
-            String response = "HTTP/1.1 " + code + " " + reason + "\\r\\nConnection: close\\r\\nContent-Length: 0\\r\\n\\r\\n";
+            String response = "HTTP/1.1 " + code + " " + reason + "\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
             output.write(response.getBytes(StandardCharsets.US_ASCII));
             output.flush();
         } catch (IOException ignored) {
