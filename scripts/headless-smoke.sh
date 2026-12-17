@@ -98,19 +98,24 @@ ping="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000
 capabilities="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000002","op":"core.getCapabilities","payload":{},"meta":{}}')"
 version="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000003","op":"core.getVersion","payload":{},"meta":{}}')"
 commands="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000004","op":"commands.listCommands","payload":{},"meta":{"timeoutMs":10000}}')"
-validation="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000005","op":"commands.validateCommand","payload":{"code":"set mlogly_smoke 1"},"meta":{"timeoutMs":10000}}')"
-invalid_validation="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000006","op":"commands.validateCommand","payload":{"code":"not-a-real-mlog-command x"},"meta":{"timeoutMs":10000}}')"
-processors="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000007","op":"processors.list","payload":{"offset":0,"limit":100},"meta":{"timeoutMs":10000}}')"
-trace="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000008","op":"debug.getTrace","payload":{"afterSequence":0,"limit":100},"meta":{"timeoutMs":10000}}')"
-missing_idempotency="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000009","op":"processors.pause","payload":{"processorId":999999},"meta":{}}')"
+command_args="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000005","op":"commands.getCommandArgs","payload":{"commandId":"set"},"meta":{"timeoutMs":10000}}')"
+validation="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000006","op":"commands.validateCommand","payload":{"code":"set mlogly_smoke 1"},"meta":{"timeoutMs":10000}}')"
+invalid_validation="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000007","op":"commands.validateCommand","payload":{"code":"not-a-real-mlog-command x"},"meta":{"timeoutMs":10000}}')"
+processors="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000008","op":"processors.list","payload":{"offset":0,"limit":100},"meta":{"timeoutMs":10000}}')"
+debug_session="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000009","op":"debug.createSession","payload":{},"meta":{"timeoutMs":10000}}')"
+SESSION_ID="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["payload"]["sessionId"])' "$debug_session")"
+trace="$(agent_post "{\"apiVersion\":\"1.0\",\"requestId\":\"00000000-0000-4000-8000-000000000010\",\"op\":\"debug.getTrace\",\"payload\":{\"afterSequence\":0,\"limit\":100},\"meta\":{\"timeoutMs\":10000,\"sessionId\":\"$SESSION_ID\"}}")"
+missing_session="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000011","op":"debug.getTrace","payload":{"afterSequence":0,"limit":100},"meta":{"timeoutMs":10000,"sessionId":"missing"}}')"
+missing_idempotency="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000012","op":"processors.pause","payload":{"processorId":999999},"meta":{}}')"
 
-python3 - "$health" "$bootstrap_caps" "$ping" "$capabilities" "$version" "$commands" "$validation" "$invalid_validation" "$processors" "$trace" "$missing_idempotency" <<'PY'
+python3 - "$health" "$bootstrap_caps" "$ping" "$capabilities" "$version" "$commands" "$command_args" "$validation" "$invalid_validation" "$processors" "$debug_session" "$trace" "$missing_session" "$missing_idempotency" <<'PY'
 import json
 import sys
 
 (
-    health, bootstrap, ping, caps, version, commands,
-    validation, invalid_validation, processors, trace, missing_idempotency
+    health, bootstrap, ping, caps, version, commands, command_args,
+    validation, invalid_validation, processors, debug_session, trace,
+    missing_session, missing_idempotency
 ) = map(json.loads, sys.argv[1:])
 
 assert health["status"] == "ok", health
@@ -128,6 +133,7 @@ assert ping["payload"]["alive"] is True, ping
 assert ping["payload"]["gameVersion"] == "Mindustry v8 build 160.5", ping
 assert caps["status"] == "ok" and "processors" in caps["payload"]["namespaces"], caps
 assert "commands.listCommands" in caps["payload"]["namespaces"]["commands"], caps
+assert "processors.getTopology" in caps["payload"]["namespaces"]["processors"], caps
 assert version["payload"]["apiVersion"] == "1.0", version
 assert version["payload"]["game"]["revision"] == 5, version
 
@@ -135,6 +141,10 @@ command_list = commands["payload"]["commands"]
 ids = {item["commandId"] for item in command_list}
 assert len(command_list) >= 10, commands
 assert {"set", "op", "read", "write"}.issubset(ids), sorted(ids)
+assert command_args["payload"]["command"]["commandId"] == "set", command_args
+assert debug_session["payload"]["sessionId"], debug_session
+assert debug_session["payload"]["expiresAt"] > debug_session["payload"]["createdAt"], debug_session
+assert missing_session["error"]["code"] == "SESSION_NOT_FOUND", missing_session
 assert validation["payload"]["valid"] is True, validation
 assert validation["payload"]["instructionCount"] == 1, validation
 assert invalid_validation["payload"]["valid"] is False, invalid_validation
@@ -144,7 +154,7 @@ assert trace["payload"]["coverage"] == "sampled", trace
 assert trace["payload"]["samplingMode"] == "application-update", trace
 assert missing_idempotency["error"]["code"] == "MISSING_IDEMPOTENCY_KEY", missing_idempotency
 
-print("Mindustry Agent API v1: ping/capabilities/version/commands/validation/processors/trace OK")
+print("Mindustry Agent API v1: ping/capabilities/version/commands/validation/processors/session/trace OK")
 print(f"Discovered {len(command_list)} live LML commands; processors in headless world: {processors['payload']['total']}")
 PY
 
