@@ -4,7 +4,7 @@ Mlogly — проектируемая веб-IDE, компилятор и ген
 
 ## Статус
 
-**Архитектура и game-side provider в разработке.** Ветка `feat/agent-api-v1-provider` содержит реализацию-кандидат Agent API v1 для Mindustry 160.5. Это ещё не готовый релиз: ADR-0015 остаётся PROPOSED; WebSocket events, полноценная session/idempotency persistence, расширенные object/build операции и встроенный Logic Editor bridge не завершены. IDE, compiler и RTOS также не реализованы.
+**Архитектура и game-side provider в разработке.** Ветка `feat/agent-api-v1-provider` содержит реализацию-кандидат Agent API v1 для Mindustry 160.5. Это ещё не готовый релиз: ADR-0015 остаётся PROPOSED; session/idempotency state пока не переживают рестарт, object/build surface остаётся ограниченным, встроенный Logic Editor bridge не завершён. IDE, compiler и RTOS также не реализованы.
 
 Метки решений: **ACCEPTED** — подтверждено владельцем проекта; **PROPOSED** — архитектурная рекомендация; **OPEN** — требуется решение или проверка; **DEFERRED** — сознательно отложено.
 
@@ -91,7 +91,8 @@ The build downloads the official v160.5 API/server JARs, verifies SHA-256, compi
 - `GET /api/bootstrap/v0.1/health`
 - `GET /api/bootstrap/v0.1/capabilities`
 - `POST /api/v1/agent`
+- `ws://127.0.0.1:<ephemeral-port>/api/v1/events` (порт публикуется через bootstrap capabilities)
 
-Agent API v1 candidate currently covers core, processors, commands, memory, supported objects, sampled debug trace and guarded source upload. It binds only to `127.0.0.1`, requires Bearer authentication, restricts browser CORS to loopback origins and caps JSON request bodies at 1 MiB. Mutations require an idempotency key. Program updates require explicit commit plus expected revision.
+Agent API v1 candidate currently covers core, processors, live command discovery/validation, memory, supported objects, sampled debug trace, WebSocket trace/state subscriptions and guarded source upload. Both transports bind only to `127.0.0.1`; HTTP requires Bearer authentication and WebSocket authentication uses a dedicated subprotocol, never a URL token. Browser origins are restricted to loopback and JSON request bodies are capped at 1 MiB. Mutations require an idempotency key. Program updates require explicit commit plus expected revision.
 
-The live headless test runs the actual Mindustry v160.5 server and exercises API discovery/validation. See [the candidate contract and precise gaps](docs/implementation/agent-api-v1-candidate.md); do not treat this candidate as the completed final mod or full IDE/compiler/RTOS release.
+The live headless test runs the actual Mindustry v160.5 server and exercises HTTP and WebSocket authentication, subscriptions, API discovery and MLOG validation. See [the candidate contract and precise gaps](docs/implementation/agent-api-v1-candidate.md); do not treat this candidate as the completed final mod or full IDE/compiler/RTOS release.
