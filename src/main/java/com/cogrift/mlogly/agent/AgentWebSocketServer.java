@@ -101,6 +101,7 @@ public final class AgentWebSocketServer implements AutoCloseable {
         while (!closed) {
             try {
                 Socket socket = listener.accept();
+                System.err.println("[MloglyAgentWS] accepted loopback connection");
                 socket.setTcpNoDelay(true);
                 socket.setSoTimeout(60_000);
 
@@ -127,6 +128,7 @@ public final class AgentWebSocketServer implements AutoCloseable {
             InputStream input = socket.getInputStream();
             OutputStream output = socket.getOutputStream();
             Map<String, String> headers = readHandshake(input);
+            System.err.println("[MloglyAgentWS] handshake headers read: " + (headers == null ? "invalid" : headers.keySet()));
             if (headers == null) {
                 reject(socket, 400, "Bad Request");
                 return;
@@ -182,7 +184,9 @@ public final class AgentWebSocketServer implements AutoCloseable {
             client = new Client(socket, input, output);
             clients.put(socket, client);
             client.readLoop();
-        } catch (Throwable ignored) {
+        } catch (Throwable failure) {
+            System.err.println("[MloglyAgentWS] connection error: " + failure.getClass().getSimpleName()
+                + ": " + String.valueOf(failure.getMessage()));
             // Client disconnects and malformed frames are isolated to the individual socket.
         } finally {
             if (client != null) client.close();
