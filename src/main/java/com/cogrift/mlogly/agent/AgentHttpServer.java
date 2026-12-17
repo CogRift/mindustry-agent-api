@@ -31,6 +31,8 @@ public final class AgentHttpServer implements AutoCloseable {
     private final ExecutorService executor;
     private final byte[] expectedToken;
     private final GameIdentity game;
+    private final AgentSessionStore sessions;
+    private final AgentWebSocketServer webSocketServer;
     private final AgentApiV1 agentApi;
 
     public AgentHttpServer(int port, String token, GameIdentity game) throws IOException {
@@ -43,7 +45,10 @@ public final class AgentHttpServer implements AutoCloseable {
 
         this.expectedToken = token.getBytes(StandardCharsets.US_ASCII);
         this.game = Objects.requireNonNull(game, "game");
-        this.agentApi = new AgentApiV1(game, Objects.requireNonNull(trace, "trace"));
+        AgentTraceBuffer sharedTrace = Objects.requireNonNull(trace, "trace");
+        this.sessions = new AgentSessionStore();
+        this.webSocketServer = new AgentWebSocketServer(token, sharedTrace, sessions);
+        this.agentApi = new AgentApiV1(game, sharedTrace, sessions, webSocketServer.url());
 
         // Explicit IPv4 loopback binding: the provider is never exposed on LAN interfaces.
         InetAddress loopback = InetAddress.getByName("127.0.0.1");
@@ -60,10 +65,15 @@ public final class AgentHttpServer implements AutoCloseable {
         this.server.createContext("/", this::handle);
     }
 
-    public void start() { server.start(); }
+    public void start() {
+        server.start();
+        webSocketServer.start();
+    }
+
     public int port() { return server.getAddress().getPort(); }
     public String baseUrl() { return "http://127.0.0.1:" + port() + API_PREFIX; }
     public String agentApiUrl() { return "http://127.0.0.1:" + port() + AGENT_API_PATH; }
+    public String webSocketUrl() { return webSocketServer.url(); }
 
     private void handle(HttpExchange exchange) throws IOException {
         try {
@@ -284,6 +294,7 @@ public final class AgentHttpServer implements AutoCloseable {
 
     @Override
     public void close() {
+        webSocketServer.close();
         server.stop(0);
         executor.shutdownNow();
     }
