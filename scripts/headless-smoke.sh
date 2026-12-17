@@ -241,6 +241,10 @@ assert ping["payload"]["gameVersion"] == "Mindustry v8 build 160.5", ping
 assert caps["status"] == "ok" and "processors" in caps["payload"]["namespaces"], caps
 assert "commands.listCommands" in caps["payload"]["namespaces"]["commands"], caps
 assert "processors.getTopology" in caps["payload"]["namespaces"]["processors"], caps
+assert "debug.subscribeTrace" in caps["payload"]["namespaces"]["debug"], caps
+assert "debug.unsubscribeTrace" in caps["payload"]["namespaces"]["debug"], caps
+assert caps["payload"]["runtimeClock"]["symbol"] == "@second", caps
+assert caps["payload"]["runtimeClock"]["pausesWithSimulation"] is True, caps
 assert caps["payload"]["events"]["supported"] is True, caps
 assert caps["payload"]["events"]["websocketEndpoint"].startswith("ws://127.0.0.1:"), caps
 assert version["payload"]["apiVersion"] == "1.0", version
@@ -256,6 +260,7 @@ assert debug_session["payload"]["expiresAt"] > debug_session["payload"]["created
 assert missing_session["error"]["code"] == "SESSION_NOT_FOUND", missing_session
 assert validation["payload"]["valid"] is True, validation
 assert validation["payload"]["instructionCount"] == 1, validation
+assert validation["payload"]["effectClass"] == "unclassified", validation
 assert invalid_validation["payload"]["valid"] is False, invalid_validation
 assert isinstance(processors["payload"]["processors"], list), processors
 assert processors["payload"]["total"] >= 0, processors
