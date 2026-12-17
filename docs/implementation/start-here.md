@@ -1,12 +1,12 @@
 # Implementation start guide
 
-**Status: kickoff guide.** This document defines the first implementation sequence and its gates. It does not claim that code, a mod, a test runner or CI workflow already exists.
+**Status: implementation in progress.** The first game-side provider slice is now present in the repository. This guide tracks its remaining sequence and gates.
 
 ## 1. What can start now
 
 Phase 1 begins with a minimal game-side mod/provider core and a repeatable automated test harness. It does **not** include modifying the built-in Mindustry Logic Editor; that integration remains the final ROADMAP phase.
 
-The current repository is a documentation/specification baseline. The first implementation work must establish a pinned target and executable build/test path before later contracts are treated as verified.
+The repository now has a first Java mod/provider scaffold, Gradle Wrapper, unit/contract tests and a headless integration smoke test. These are the first vertical slice only; compiler, RTOS, full Agent API v1 and Logic Editor integration remain unimplemented.
 
 ## 2. First implementation sequence
 
@@ -53,7 +53,7 @@ After the first build/test skeleton exists, implement ZIP adapter and project me
 
 The first implementation PR is ready to merge when all applicable items are demonstrated in CI:
 
-- [ ] The target profile is complete and points to immutable game/build artifacts.
+- [x] The target profile pins Mindustry v8 build 160.5 and Native Arch Linux; CPU architecture and local JDK vendor remain unspecified.
 - [ ] A clean checkout builds the minimal mod/provider with pinned tools and dependencies.
 - [ ] The mod loads in the pinned headless/integration target without patching the built-in Logic Editor.
 - [ ] A version/capability handshake returns the actual game/mod/provider identity.
@@ -62,7 +62,7 @@ The first implementation PR is ready to merge when all applicable items are demo
 - [ ] CI retains enough logs/artifacts to diagnose startup, handshake and regression failures.
 - [ ] Test fixtures are clearly marked and cannot be mistaken for live-game validation.
 
-The checklist is an initial vertical-slice gate, not a requirement to implement every Agent API operation in the first PR.
+The remaining unchecked items are the acceptance gate for the first implementation PR. The initial bootstrap does not claim full Agent API v1 or the full command registry.
 
 ## 4. Workstream boundaries
 

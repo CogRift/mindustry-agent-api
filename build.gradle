@@ -1,0 +1,148 @@
+import java.net.URI
+import java.security.MessageDigest
+
+plugins {
+    id 'java'
+}
+
+group = 'com.cogrift.mlogly'
+version = '0.1.0'
+
+// Compile Java 17-compatible bytecode. The wrapper can run on JDK 17 or newer.
+
+def mindustryJar = layout.buildDirectory.file('target/Mindustry.jar').get().asFile
+def serverJar = layout.buildDirectory.file('target/server-release.jar').get().asFile
+
+def mindustryJarUrl = 'https://github.com/Anuken/Mindustry/releases/download/v160.5/Mindustry.jar'
+def mindustryJarSha256 = 'c2fd5a5dcb8d306525bb47ff28121237d4d25f53868562946491f2ef261dc272'
+def serverJarUrl = 'https://github.com/Anuken/Mindustry/releases/download/v160.5/server-release.jar'
+def serverJarSha256 = '0bd327c6c3d551e7e8fdab7b695517f809baacca3b1f5cb1c1a8dd74836620e0'
+
+def sha256 = { File file ->
+    MessageDigest digest = MessageDigest.getInstance('SHA-256')
+    file.withInputStream { input ->
+        byte[] buffer = new byte[64 * 1024]
+        int count
+        while ((count = input.read(buffer)) != -1) {
+            digest.update(buffer, 0, count)
+        }
+    }
+    digest.digest().collect { String.format('%02x', it) }.join()
+}
+
+def downloadVerified = { String artifactUrl, String expectedSha256, File destination ->
+    if (new URI(artifactUrl).scheme != 'https') {
+        throw new GradleException("Refusing non-HTTPS artifact URL: " + artifactUrl)
+    }
+
+    if (destination.isFile() && sha256(destination).equalsIgnoreCase(expectedSha256)) {
+        logger.lifecycle("Verified cached artifact: " + destination)
+        return
+    }
+
+    destination.parentFile.mkdirs()
+    File temporary = new File(destination.parentFile, destination.name + '.part')
+    temporary.delete()
+
+    def connection = new URI(artifactUrl).toURL().openConnection()
+    connection.connectTimeout = 20000
+    connection.readTimeout = 120000
+    connection.useCaches = false
+
+    try {
+        connection.inputStream.withCloseable { input ->
+            temporary.withOutputStream { output ->
+                byte[] buffer = new byte[64 * 1024]
+                int count
+                while ((count = input.read(buffer)) != -1) {
+                    output.write(buffer, 0, count)
+                }
+            }
+        }
+
+        String actual = sha256(temporary)
+        if (!actual.equalsIgnoreCase(expectedSha256)) {
+            throw new GradleException("SHA-256 mismatch for " + artifactUrl + ": expected " + expectedSha256 + ", got " + actual)
+        }
+
+        if (destination.exists() && !destination.delete()) {
+            throw new GradleException("Could not replace invalid cached artifact: " + destination)
+        }
+        if (!temporary.renameTo(destination)) {
+            throw new GradleException("Could not move verified artifact into place: " + destination)
+        }
+        logger.lifecycle("Downloaded and verified: " + destination)
+    } catch (Throwable failure) {
+        temporary.delete()
+        throw failure
+    }
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    // Official v160.5 game JAR is compile-only: the running game supplies these classes.
+    compileOnly files(mindustryJar)
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.10.2'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.10.2'
+}
+
+tasks.register('downloadMindustryApi') {
+    group = 'mindustry'
+    description = 'Downloads and verifies the official Mindustry v160.5 API/game JAR.'
+    outputs.file(mindustryJar)
+    outputs.upToDateWhen { mindustryJar.isFile() && sha256(mindustryJar).equalsIgnoreCase(mindustryJarSha256) }
+    doLast {
+        downloadVerified(mindustryJarUrl, mindustryJarSha256, mindustryJar)
+    }
+}
+
+tasks.register('downloadMindustryServer') {
+    group = 'mindustry'
+    description = 'Downloads and verifies the official Mindustry v160.5 headless server JAR.'
+    outputs.file(serverJar)
+    outputs.upToDateWhen { serverJar.isFile() && sha256(serverJar).equalsIgnoreCase(serverJarSha256) }
+    doLast {
+        downloadVerified(serverJarUrl, serverJarSha256, serverJar)
+    }
+}
+
+tasks.named('compileJava') {
+    dependsOn tasks.named('downloadMindustryApi')
+    options.release = 17
+    options.encoding = 'UTF-8'
+}
+
+tasks.named('compileTestJava') {
+    options.release = 17
+    options.encoding = 'UTF-8'
+}
+
+tasks.named('jar', Jar) {
+    archiveBaseName = 'mlogly-agent'
+    from('mod.hjson')
+    manifest {
+        attributes(
+            'Implementation-Title': 'Mlogly Agent',
+            'Implementation-Version': project.version,
+            'Mindustry-Target': 'v160.5'
+        )
+    }
+}
+
+tasks.withType(Test).configureEach {
+    useJUnitPlatform()
+    testLogging {
+        events 'passed', 'skipped', 'failed'
+        exceptionFormat 'full'
+    }
+}
+
+tasks.register('headlessSmoke', Exec) {
+    group = 'verification'
+    description = 'Loads the mod in the pinned Mindustry headless server and probes its authenticated bootstrap API.'
+    dependsOn tasks.named('jar'), tasks.named('downloadMindustryServer')
+    commandLine 'bash', file('scripts/headless-smoke.sh').absolutePath
+}

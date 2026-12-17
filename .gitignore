@@ -1,0 +1,12 @@
+# Gradle
+.gradle/
+build/
+
+# Local Mindustry runtime data and secrets
+config/
+*.log
+
+# IDE
+.idea/
+.vscode/
+*.iml
