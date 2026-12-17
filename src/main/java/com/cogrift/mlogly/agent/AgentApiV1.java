@@ -355,6 +355,9 @@ public final class AgentApiV1 {
             });
         }
         result.sort(Comparator.comparingInt(processor -> processor.id));
+        Set<Integer> activeIds = new HashSet<>();
+        for (LogicBlock.LogicBuild processor : result) activeIds.add(processor.id);
+        stoppedProcessors.retainAll(activeIds);
         return result;
     }
 
