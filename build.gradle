@@ -96,6 +96,7 @@ tasks.register('downloadMindustryApi') {
     group = 'mindustry'
     description = 'Downloads and verifies the official Mindustry v160.5 API/game JAR.'
     outputs.file(mindustryJar)
+    outputs.upToDateWhen { mindustryJar.isFile() && sha256(mindustryJar).equalsIgnoreCase(mindustryJarSha256) }
     doLast {
         downloadVerified(mindustryJarUrl, mindustryJarSha256, mindustryJar)
     }
@@ -105,6 +106,7 @@ tasks.register('downloadMindustryServer') {
     group = 'mindustry'
     description = 'Downloads and verifies the official Mindustry v160.5 headless server JAR.'
     outputs.file(serverJar)
+    outputs.upToDateWhen { serverJar.isFile() && sha256(serverJar).equalsIgnoreCase(serverJarSha256) }
     doLast {
         downloadVerified(serverJarUrl, serverJarSha256, serverJar)
     }
