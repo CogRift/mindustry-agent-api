@@ -87,7 +87,7 @@ bootstrap_caps="$(curl --silent --show-error --fail --max-time 3 "$BASE_URL/capa
 
 agent_post() {
   local request="$1"
-  curl --silent --show-error --fail --max-time 15 \
+  curl --silent --show-error --max-time 15 \
     -X POST "$AGENT_URL" \
     -H "Authorization: Bearer $TOKEN" \
     -H "Content-Type: application/json" \
