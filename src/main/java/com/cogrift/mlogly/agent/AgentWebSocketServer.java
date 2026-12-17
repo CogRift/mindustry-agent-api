@@ -218,36 +218,31 @@ public final class AgentWebSocketServer implements AutoCloseable {
 
     private static Map<String, String> readHandshake(InputStream input) throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        int matched = 0;
-        while (bytes.size() <= MAX_HEADER_BYTES) {
+        while (bytes.size() < MAX_HEADER_BYTES) {
             int value = input.read();
             if (value < 0) return null;
             bytes.write(value);
-            if ((matched == 0 && value == '\r') ||
-                (matched == 1 && value == '\n') ||
-                (matched == 2 && value == '\r') ||
-                (matched == 3 && value == '\n')) {
-                matched++;
-                if (matched == 4) break;
-            } else {
-                matched = value == '\r' ? 1 : 0;
+
+            byte[] data = bytes.toByteArray();
+            int size = data.length;
+            if (size >= 4 && data[size - 4] == 13 && data[size - 3] == 10
+                && data[size - 2] == 13 && data[size - 1] == 10) {
+                String raw = bytes.toString(StandardCharsets.US_ASCII);
+                String[] lines = raw.split("\\r\\n");
+                if (lines.length < 2) return null;
+                Map<String, String> headers = new HashMap<>();
+                headers.put(":request", lines[0]);
+                for (int i = 1; i < lines.length; i++) {
+                    int colon = lines[i].indexOf(':');
+                    if (colon <= 0) continue;
+                    String name = lines[i].substring(0, colon).trim().toLowerCase(Locale.ROOT);
+                    String headerValue = lines[i].substring(colon + 1).trim();
+                    headers.merge(name, headerValue, (left, right) -> left + "," + right);
+                }
+                return headers;
             }
         }
-        if (matched != 4 || bytes.size() > MAX_HEADER_BYTES) return null;
-
-        String raw = bytes.toString(StandardCharsets.US_ASCII);
-        String[] lines = raw.split("\\r\\n");
-        if (lines.length < 2) return null;
-        Map<String, String> headers = new HashMap<>();
-        headers.put(":request", lines[0]);
-        for (int i = 1; i < lines.length; i++) {
-            int colon = lines[i].indexOf(':');
-            if (colon <= 0) continue;
-            String name = lines[i].substring(0, colon).trim().toLowerCase(Locale.ROOT);
-            String value = lines[i].substring(colon + 1).trim();
-            headers.merge(name, value, (left, right) -> left + "," + right);
-        }
-        return headers;
+        return null;
     }
 
     private static List<String> splitTokens(String value) {
