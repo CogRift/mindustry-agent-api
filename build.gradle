@@ -5,7 +5,7 @@ plugins {
     id 'java'
 }
 
-group = 'com.cogrift.mlogy'
+group = 'com.cogrift.mlogly'
 version = '0.1.0'
 
 java {

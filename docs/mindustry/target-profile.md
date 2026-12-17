@@ -1,6 +1,6 @@
 # Mindustry target profile
 
-**Status: PARTIALLY PINNED.** The project target is Mindustry v8 build 160.5. Runtime platform, mod build toolchain and CI execution details remain OPEN.
+**Status: IMPLEMENTATION TARGET PINNED.** The project target is Mindustry v8 build 160.5, Native desktop on Arch Linux, Java 17 bytecode and Gradle Wrapper 9.3.1. CPU architecture, local JDK vendor/patch level and the user's actual native smoke-test result remain OPEN.
 
 Update this file with immutable identifiers and evidence before the first game-side mod implementation PR. Do not fill fields from memory or from an unpinned upstream branch.
 

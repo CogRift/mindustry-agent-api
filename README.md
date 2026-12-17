@@ -27,6 +27,7 @@ Mlogly — проектируемая веб-IDE, компилятор и ген
 
 - [Старт реализации: preflight и первый vertical slice](docs/implementation/start-here.md)
 - [Mindustry target profile](docs/mindustry/target-profile.md)
+- [Phase 1 provider implementation](docs/implementation/phase-1-provider-slice.md)
 - [Архитектура](docs/architecture/overview.md)
 - [Модульная карта](docs/architecture/module-map.md)
 - [Зависимости](docs/architecture/dependency-rules.md)
