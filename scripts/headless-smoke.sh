@@ -104,6 +104,111 @@ invalid_validation="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000
 processors="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000008","op":"processors.list","payload":{"offset":0,"limit":100},"meta":{"timeoutMs":10000}}')"
 debug_session="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000009","op":"debug.createSession","payload":{},"meta":{"timeoutMs":10000}}')"
 SESSION_ID="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["payload"]["sessionId"])' "$debug_session")"
+WS_URL="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["events"]["websocketEndpoint"])' "$bootstrap_caps")"
+MLOGLY_WS_URL="$WS_URL" MLOGLY_TOKEN="$TOKEN" MLOGLY_SESSION="$SESSION_ID" python3 - <<'PY'
+import base64
+import hashlib
+import json
+import os
+import socket
+import struct
+from urllib.parse import urlsplit
+
+url = urlsplit(os.environ["MLOGLY_WS_URL"])
+token = os.environ["MLOGLY_TOKEN"]
+session_id = os.environ["MLOGLY_SESSION"]
+assert url.scheme == "ws" and url.hostname == "127.0.0.1", url
+
+def connect(protocol_token):
+    sock = socket.create_connection((url.hostname, url.port), timeout=5)
+    key = base64.b64encode(b"0123456789abcdef").decode("ascii")
+    request = (
+        f"GET {url.path} HTTP/1.1\\r\\n"
+        f"Host: {url.hostname}:{url.port}\\r\\n"
+        "Upgrade: websocket\\r\\n"
+        "Connection: Upgrade\\r\\n"
+        f"Sec-WebSocket-Key: {key}\\r\\n"
+        "Sec-WebSocket-Version: 13\\r\\n"
+        "Origin: http://localhost:3000\\r\\n"
+        f"Sec-WebSocket-Protocol: mlogly-agent.v1, mlogly-agent-auth.{protocol_token}\\r\\n"
+        "\\r\\n"
+    )
+    sock.sendall(request.encode("ascii"))
+    response = bytearray()
+    while b"\\r\\n\\r\\n" not in response:
+        chunk = sock.recv(1)
+        if not chunk:
+            break
+        response.extend(chunk)
+        assert len(response) < 16384, "handshake response too large"
+    return sock, response.decode("ascii", errors="replace"), key
+
+bad_sock, bad_response, _ = connect("invalid-token")
+bad_sock.close()
+assert " 401 " in bad_response.splitlines()[0], bad_response
+
+sock, response, key = connect(token)
+assert " 101 " in response.splitlines()[0], response
+expected = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()).decode("ascii")
+assert f"Sec-WebSocket-Accept: {expected}" in response, response
+assert "Sec-WebSocket-Protocol: mlogly-agent.v1" in response, response
+
+def send_json(value):
+    payload = json.dumps(value, separators=(",", ":")).encode("utf-8")
+    mask = b"\\x17\\x29\\x3b\\x4d"
+    length = len(payload)
+    if length < 126:
+        header = bytes([0x81, 0x80 | length])
+    elif length <= 0xffff:
+        header = bytes([0x81, 0xfe]) + struct.pack("!H", length)
+    else:
+        raise AssertionError("unexpectedly large test frame")
+    masked = bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
+    sock.sendall(header + mask + masked)
+
+def read_exact(count):
+    result = bytearray()
+    while len(result) < count:
+        chunk = sock.recv(count - len(result))
+        if not chunk:
+            raise EOFError("WebSocket closed before response")
+        result.extend(chunk)
+    return bytes(result)
+
+def read_json():
+    first, second = read_exact(2)
+    assert first & 0x80, "fragmented server frame"
+    assert first & 0x0f == 1, f"expected text frame, got opcode {first & 0x0f}"
+    assert not (second & 0x80), "server frames must not be masked"
+    length = second & 0x7f
+    if length == 126:
+        length = struct.unpack("!H", read_exact(2))[0]
+    elif length == 127:
+        length = struct.unpack("!Q", read_exact(8))[0]
+    return json.loads(read_exact(length).decode("utf-8"))
+
+send_json({
+    "apiVersion": "1.0",
+    "requestId": "ws-subscribe",
+    "op": "debug.subscribeTrace",
+    "payload": {"sessionId": session_id, "afterSequence": 0}
+})
+ack = read_json()
+assert ack["status"] == "ok", ack
+subscription_id = ack["payload"]["subscriptionId"]
+
+send_json({
+    "apiVersion": "1.0",
+    "requestId": "ws-unsubscribe",
+    "op": "debug.unsubscribeTrace",
+    "payload": {"subscriptionId": subscription_id}
+})
+unsubscribed = read_json()
+assert unsubscribed["payload"]["removed"] is True, unsubscribed
+
+sock.close()
+print("Mindustry Agent WebSocket: token/origin handshake, subscribe and unsubscribe OK")
+PY
 trace="$(agent_post "{\"apiVersion\":\"1.0\",\"requestId\":\"00000000-0000-4000-8000-000000000010\",\"op\":\"debug.getTrace\",\"payload\":{\"afterSequence\":0,\"limit\":100},\"meta\":{\"timeoutMs\":10000,\"sessionId\":\"$SESSION_ID\"}}")"
 missing_session="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000011","op":"debug.getTrace","payload":{"afterSequence":0,"limit":100},"meta":{"timeoutMs":10000,"sessionId":"missing"}}')"
 missing_idempotency="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000012","op":"processors.pause","payload":{"processorId":999999},"meta":{}}')"
@@ -127,6 +232,8 @@ assert bootstrap["game"]["revision"] == 5, bootstrap
 assert set(bootstrap["capabilities"]) == {"core.ping", "core.getCapabilities"}, bootstrap
 assert bootstrap["security"]["bindAddress"] == "127.0.0.1", bootstrap
 assert bootstrap["security"]["externalBinding"] is False, bootstrap
+assert "websocket" in bootstrap["transports"], bootstrap
+assert bootstrap["events"]["websocketEndpoint"].startswith("ws://127.0.0.1:"), bootstrap
 
 assert ping["apiVersion"] == "1.0" and ping["status"] == "ok", ping
 assert ping["payload"]["alive"] is True, ping
@@ -134,6 +241,8 @@ assert ping["payload"]["gameVersion"] == "Mindustry v8 build 160.5", ping
 assert caps["status"] == "ok" and "processors" in caps["payload"]["namespaces"], caps
 assert "commands.listCommands" in caps["payload"]["namespaces"]["commands"], caps
 assert "processors.getTopology" in caps["payload"]["namespaces"]["processors"], caps
+assert caps["payload"]["events"]["supported"] is True, caps
+assert caps["payload"]["events"]["websocketEndpoint"].startswith("ws://127.0.0.1:"), caps
 assert version["payload"]["apiVersion"] == "1.0", version
 assert version["payload"]["game"]["revision"] == 5, version
 
