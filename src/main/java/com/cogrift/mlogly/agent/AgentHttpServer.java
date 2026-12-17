@@ -6,9 +6,11 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Locale;
@@ -20,24 +22,28 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 public final class AgentHttpServer implements AutoCloseable {
     public static final String API_PREFIX = "/api/bootstrap/v0.1";
+    public static final String AGENT_API_PATH = AgentApiV1.API_PATH;
     public static final String PROVIDER_ID = "com.cogrift.mlogly.agent";
-    public static final String PROVIDER_VERSION = "0.1.0";
+    public static final String PROVIDER_VERSION = "0.2.0";
+    private static final int MAX_REQUEST_BYTES = 1_048_576;
 
     private final HttpServer server;
     private final ExecutorService executor;
     private final byte[] expectedToken;
     private final GameIdentity game;
+    private final AgentApiV1 agentApi;
 
     public AgentHttpServer(int port, String token, GameIdentity game) throws IOException {
-        if (port < 0 || port > 65535) {
-            throw new IllegalArgumentException("Port must be between 0 and 65535");
-        }
-        if (token == null || token.isBlank()) {
-            throw new IllegalArgumentException("Bearer token must not be empty");
-        }
+        this(port, token, game, new AgentTraceBuffer());
+    }
+
+    public AgentHttpServer(int port, String token, GameIdentity game, AgentTraceBuffer trace) throws IOException {
+        if (port < 0 || port > 65535) throw new IllegalArgumentException("Port must be between 0 and 65535");
+        if (token == null || token.isBlank()) throw new IllegalArgumentException("Bearer token must not be empty");
 
         this.expectedToken = token.getBytes(StandardCharsets.US_ASCII);
         this.game = Objects.requireNonNull(game, "game");
+        this.agentApi = new AgentApiV1(game, Objects.requireNonNull(trace, "trace"));
 
         // Explicit IPv4 loopback binding: the provider is never exposed on LAN interfaces.
         InetAddress loopback = InetAddress.getByName("127.0.0.1");
@@ -49,26 +55,25 @@ public final class AgentHttpServer implements AutoCloseable {
             thread.setDaemon(true);
             return thread;
         };
-        this.executor = Executors.newFixedThreadPool(2, threads);
+        this.executor = Executors.newFixedThreadPool(4, threads);
         this.server.setExecutor(executor);
         this.server.createContext("/", this::handle);
     }
 
-    public void start() {
-        server.start();
-    }
-
-    public int port() {
-        return server.getAddress().getPort();
-    }
-
-    public String baseUrl() {
-        return "http://127.0.0.1:" + port() + API_PREFIX;
-    }
+    public void start() { server.start(); }
+    public int port() { return server.getAddress().getPort(); }
+    public String baseUrl() { return "http://127.0.0.1:" + port() + API_PREFIX; }
+    public String agentApiUrl() { return "http://127.0.0.1:" + port() + AGENT_API_PATH; }
 
     private void handle(HttpExchange exchange) throws IOException {
         try {
             setCommonHeaders(exchange.getResponseHeaders());
+            String path = exchange.getRequestURI().getRawPath();
+
+            if (AGENT_API_PATH.equals(path)) {
+                handleAgentApi(exchange);
+                return;
+            }
 
             if (!authorized(exchange)) {
                 exchange.getResponseHeaders().set("WWW-Authenticate", "Bearer");
@@ -82,13 +87,12 @@ public final class AgentHttpServer implements AutoCloseable {
                 return;
             }
 
-            String path = exchange.getRequestURI().getRawPath();
             if ((API_PREFIX + "/health").equals(path)) {
                 send(exchange, 200, healthJson());
             } else if ((API_PREFIX + "/capabilities").equals(path)) {
                 send(exchange, 200, capabilitiesJson());
             } else {
-                send(exchange, 404, error("NOT_FOUND", "Unknown bootstrap endpoint"));
+                send(exchange, 404, error("NOT_FOUND", "Unknown provider endpoint"));
             }
         } catch (Throwable failure) {
             try {
@@ -101,11 +105,101 @@ public final class AgentHttpServer implements AutoCloseable {
         }
     }
 
-    private boolean authorized(HttpExchange exchange) {
-        String header = exchange.getRequestHeaders().getFirst("Authorization");
-        if (header == null || !header.startsWith("Bearer ")) {
+    private void handleAgentApi(HttpExchange exchange) throws IOException {
+        String origin = exchange.getRequestHeaders().getFirst("Origin");
+        if (origin != null && !applyLocalOrigin(exchange.getResponseHeaders(), origin)) {
+            send(exchange, 403, error("ORIGIN_DENIED", "Only loopback browser origins are allowed"));
+            return;
+        }
+
+        String method = exchange.getRequestMethod();
+        if ("OPTIONS".equalsIgnoreCase(method)) {
+            if (origin == null) {
+                send(exchange, 403, error("ORIGIN_REQUIRED", "CORS preflight requires a loopback Origin"));
+                return;
+            }
+            Headers headers = exchange.getResponseHeaders();
+            headers.set("Allow", "POST, OPTIONS");
+            headers.set("Access-Control-Allow-Methods", "POST, OPTIONS");
+            headers.set("Access-Control-Allow-Headers", "Authorization, Content-Type");
+            headers.set("Access-Control-Max-Age", "300");
+            send(exchange, 204, "");
+            return;
+        }
+
+        if (!"POST".equalsIgnoreCase(method)) {
+            exchange.getResponseHeaders().set("Allow", "POST, OPTIONS");
+            send(exchange, 405, error("METHOD_NOT_ALLOWED", "Agent API v1 accepts POST only"));
+            return;
+        }
+
+        if (!authorized(exchange)) {
+            exchange.getResponseHeaders().set("WWW-Authenticate", "Bearer");
+            send(exchange, 401, error("UNAUTHORIZED", "A valid Bearer token is required"));
+            return;
+        }
+
+        String contentType = exchange.getRequestHeaders().getFirst("Content-Type");
+        if (contentType == null || !contentType.toLowerCase(Locale.ROOT).startsWith("application/json")) {
+            send(exchange, 415, error("UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json"));
+            return;
+        }
+
+        long declaredLength = parseContentLength(exchange.getRequestHeaders().getFirst("Content-Length"));
+        if (declaredLength > MAX_REQUEST_BYTES) {
+            send(exchange, 413, error("REQUEST_TOO_LARGE", "Request body exceeds 1 MiB"));
+            return;
+        }
+
+        byte[] body;
+        try (InputStream input = exchange.getRequestBody()) {
+            body = input.readNBytes(MAX_REQUEST_BYTES + 1);
+        }
+        if (body.length > MAX_REQUEST_BYTES) {
+            send(exchange, 413, error("REQUEST_TOO_LARGE", "Request body exceeds 1 MiB"));
+            return;
+        }
+
+        AgentApiV1.Response response = agentApi.handle(new String(body, StandardCharsets.UTF_8));
+        send(exchange, response.httpStatus(), response.json());
+    }
+
+    private static long parseContentLength(String value) {
+        if (value == null) return -1;
+        try {
+            long length = Long.parseLong(value);
+            return Math.max(-1, length);
+        } catch (NumberFormatException ignored) {
+            return -1;
+        }
+    }
+
+    private static boolean applyLocalOrigin(Headers headers, String origin) {
+        try {
+            URI uri = URI.create(origin);
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            boolean localHost = "localhost".equalsIgnoreCase(host)
+                || "127.0.0.1".equals(host)
+                || "::1".equals(host);
+            boolean valid = ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))
+                && localHost
+                && uri.getUserInfo() == null
+                && (uri.getRawPath() == null || uri.getRawPath().isEmpty() || "/".equals(uri.getRawPath()))
+                && uri.getRawQuery() == null
+                && uri.getRawFragment() == null;
+            if (!valid) return false;
+            headers.set("Access-Control-Allow-Origin", origin);
+            headers.set("Vary", "Origin");
+            return true;
+        } catch (IllegalArgumentException invalid) {
             return false;
         }
+    }
+
+    private boolean authorized(HttpExchange exchange) {
+        String header = exchange.getRequestHeaders().getFirst("Authorization");
+        if (header == null || !header.startsWith("Bearer ")) return false;
         byte[] supplied = header.substring("Bearer ".length()).getBytes(StandardCharsets.US_ASCII);
         return MessageDigest.isEqual(expectedToken, supplied);
     }
@@ -164,11 +258,8 @@ public final class AgentHttpServer implements AutoCloseable {
                 case '\r' -> out.append("\\r");
                 case '\t' -> out.append("\\t");
                 default -> {
-                    if (c < 0x20) {
-                        out.append(String.format(Locale.ROOT, "\\u%04x", (int)c));
-                    } else {
-                        out.append(c);
-                    }
+                    if (c < 0x20) out.append(String.format(Locale.ROOT, "\\u%04x", (int)c));
+                    else out.append(c);
                 }
             }
         }
@@ -185,6 +276,7 @@ public final class AgentHttpServer implements AutoCloseable {
     private static void send(HttpExchange exchange, int status, String body) throws IOException {
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
         exchange.sendResponseHeaders(status, bytes.length);
+        if (status == 204 || bytes.length == 0) return;
         try (OutputStream output = exchange.getResponseBody()) {
             output.write(bytes);
         }
