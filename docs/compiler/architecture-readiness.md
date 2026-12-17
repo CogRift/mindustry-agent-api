@@ -100,11 +100,11 @@ Both static and dynamic polling waits execute a bounded check and yield through 
 - Do not treat version checking as CAS or claim atomicity in MLOG shared memory.
 - Do not call @counter-delta an exact executed-instruction counter or CPU utilization.
 - Do not assume `@second` advances during pause; its accepted Mlogly contract is simulation-time and pauses with vanilla game simulation.
-- Do not treat a cyclic jump alone as Yield. The generated sequence must save modified context, publish the Worker result and transfer to the inbox-checking dispatcher.
+- Do not treat a cyclic jump alone as Yield. A dynamic Yield must persist its compile-time may-write set/control state, publish the Worker result and transfer to the dispatcher; a static safe point must preserve resident execution state and continue the same dedicated instance without a frame save or instance switch.
 
-## 8. Remaining implementation-readiness gates
+## 8. Remaining subsystem acceptance gates
 
-The architecture decisions are recorded in ADR-0016 and the corresponding accepted policy entries in ADR-0011/0012. Before implementation is called ready, the following contracts still need property tests and target validation:
+The architecture decisions are recorded in ADR-0016 and the corresponding accepted policy entries in ADR-0011/0012. These gates do **not** block Phase 1 or other independent foundational work: the base game-side mod/provider core, its test harness, and Project/VFS work are explicitly intended to start first. The list below governs when the dependent compiler/RTOS subsystems may be treated as implementation-ready and when their guarantees may be claimed as validated:
 
 1. Formal IR L1–L4: types, invariants, source mapping, deterministic names and transition rules.
 2. Async lowering: simulation-clock wait polling, dispatcher Yield, spawn/join, loop-safe Yield inside try/catch/finally and cancel/unwind behavior.
@@ -115,7 +115,7 @@ The architecture decisions are recorded in ADR-0016 and the corresponding accept
 7. Static Task data allocator: fixed-array layout, ownership, bounds and lifetime, kept separate from dynamic frames.
 8. The exact Worker-group topology for split dynamic Tasks and target-specific lease/renewal/quorum parameters are explicitly deferred to the final two roadmap items; they are not prerequisites for starting the earlier implementation layers.
 
-Implementation readiness is not implied by accepted architecture wording alone. Each gate requires executable property/contract tests and pinned-game validation where it depends on target behavior.
+Implementation readiness is not implied by accepted architecture wording alone. Each gate requires executable property/contract tests and pinned-game validation where it depends on target behavior. Exact Worker-group topology and lease/renewal/quorum parameters remain deferred to the final two ROADMAP items; they are not prerequisites for Phase 1 or for implementation of independent earlier layers.
 
 ## 9. Acceptance status
 

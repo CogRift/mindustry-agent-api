@@ -1,6 +1,6 @@
 # Task, Task Instance and Worker model
 
-**Status: ACCEPTED.** This is the normative execution model. Static Worker exclusivity, static task-memory allocation and dynamic context multiplexing are distinct contracts. Exact native-Object storage and processor-group sizing remain OPEN where stated.
+**Status: ACCEPTED.** This is the normative execution model. Static Worker exclusivity, static Task data-memory separation, Object affinity and dynamic same-Task context multiplexing are accepted policy. The static-array ABI, exact dynamic Worker-group topology and target-specific low-level validation remain OPEN where stated.
 
 ## 1. Three entities
 

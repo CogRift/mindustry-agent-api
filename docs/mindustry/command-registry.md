@@ -8,9 +8,9 @@ IDE must not ship a permanent hand-maintained production command table. Test fix
 
 ## Provider contract
 
-Registry core calls a provider interface. The eventual Mindustry editor-modification mod is one provider and is scheduled in the last ROADMAP phase. Earlier compiler work may use fixtures or an explicitly marked temporary CLI adapter.
+Registry core calls a provider interface. The minimal game-side mod/provider core and its test harness start in Phase 1, without modifying the built-in Logic Editor. The provider contract is implemented incrementally: early milestones expose version/capability identity and test endpoints, then the live command schema and command validation consumed by compiler work. The built-in Logic Editor bridge and invasive editor integration remain in the final ROADMAP phase.
 
-Provider returns complete schema revision and supports live validation of a command in target game context.
+Before the live provider exposes a required schema surface, compiler work may use fixtures or an explicitly marked temporary CLI adapter. Such data is test-only, carries an explicit fixture/version identity and cannot certify deployment. The production provider returns a complete schema revision and supports live validation of a command in target game context.
 
 ## Command descriptor
 

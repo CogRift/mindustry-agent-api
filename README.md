@@ -25,6 +25,8 @@ Mlogly — проектируемая веб-IDE, компилятор и ген
 
 ## Навигация
 
+- [Старт реализации: preflight и первый vertical slice](docs/implementation/start-here.md)
+- [Mindustry target profile](docs/mindustry/target-profile.md)
 - [Архитектура](docs/architecture/overview.md)
 - [Модульная карта](docs/architecture/module-map.md)
 - [Зависимости](docs/architecture/dependency-rules.md)
@@ -32,11 +34,10 @@ Mlogly — проектируемая веб-IDE, компилятор и ген
 - [ZIP VFS](docs/project-format/vfs-layout.md)
 - [Task / Task Instance / Worker execution](docs/runtime/task-model.md)
 - [PROPOSED: Dynamic Task Instance continuation frame schema](docs/runtime/frame-schema.md)
-- [Static Task-owned data memory](docs/runtime/shared-memory.md)
+- [Static Task-owned data memory and shared-memory inventory](docs/runtime/shared-memory.md)
 - [ADR-0016: Worker context dispatch](docs/architecture/adr/0016-task-instance-worker-context.md)
 - [Переменные и вывод типов](docs/runtime/variables-and-types.md)
 - [Подключённые блоки процессора](docs/runtime/processor-links.md)
-- [Shared memory](docs/runtime/shared-memory.md)
 - [Пайплайн компиляции](docs/compiler/pipeline.md)
 - [L0–L8 contracts](docs/compiler/ir/L0-L8.contracts.md)
 - [IR invariants](docs/compiler/ir/invariants.md)

@@ -291,7 +291,7 @@ Mlogly не требует mod-provided Processor Yield opcode/capability. Backe
 
 ### 4.1. Frame layout
 
-Нормативный контракт размещён в [Task Instance context frame schema](../runtime/frame-schema.md). Он используется для сериализуемого состояния Task Instances обоих execution classes; native Object affinity остаётся отдельным processor-local state.
+Предлагаемая схема dynamic context нормативно описана на уровне layout в [Task Instance context frame schema](../runtime/frame-schema.md). Она применяется **только к dynamic Task Instances**. Static Task Instances не используют serialized continuation frame на Yield: их execution state остаётся processor-resident, а fixed-size arrays размещаются в отдельной Task-owned data allocation. Native Object affinity — отдельное processor-local state.
 
 Краткая модель для L4:
 
