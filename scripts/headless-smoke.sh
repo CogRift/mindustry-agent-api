@@ -13,7 +13,7 @@ actual="$(sha256sum "$SERVER_JAR" | awk '{print $1}')"
 [[ "$actual" == "$EXPECTED_SERVER_SHA256" ]] || { echo "Headless server JAR checksum mismatch" >&2; exit 1; }
 
 mkdir -p "$ROOT/build"
-WORK="$(mktemp -d "$ROOT/build/headless-smoke.XXXXXX")"
+WORK="$(mktemp -d "$ROOT/build/headless-smoke-XXXXXX")"
 PORT="$(python3 - <<'PY'
 import socket
 with socket.socket() as sock:
@@ -131,18 +131,28 @@ if [[ "$server_status" -ne 0 ]]; then
   exit "$server_status"
 fi
 
-if ! grep -q 'Agent bootstrap ready:' "$WORK/server.log"; then
-  echo "Provider startup log entry is missing" >&2
-  exit 1
-fi
-if ! grep -q 'provider=com.cogrift.mlogly.agent' "$WORK/server.log"; then
-  echo "The mlogly-agent-status server command did not produce its expected identity" >&2
-  exit 1
-fi
-if ! grep -q 'state=ready' "$WORK/server.log"; then
-  echo "The provider status command did not report ready state" >&2
-  exit 1
-fi
+python3 - "$WORK/server.log" <<'PY'
+from pathlib import Path
+import re
+import sys
 
-cat "$WORK/server.log"
+log_path = Path(sys.argv[1])
+raw = log_path.read_text(errors="replace")
+# Mindustry inserts ANSI SGR sequences inside formatted console text.
+clean = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", raw)
+log_path.with_suffix(".clean.log").write_text(clean)
+
+required = {
+    "provider startup": "Agent bootstrap ready:",
+    "status command identity": "provider=com.cogrift.mlogy.agent",
+    "status command state": "state=ready",
+}
+missing = [label for label, fragment in required.items() if fragment not in clean]
+if missing:
+    print("Headless server log is missing expected records: " + ", ".join(missing), file=sys.stderr)
+    print(clean, file=sys.stderr)
+    raise SystemExit(1)
+
+print(clean)
+PY
 echo "Mindustry v8 build 160.5 loaded mlogly-agent and passed the headless bootstrap smoke test."
