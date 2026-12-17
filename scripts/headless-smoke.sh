@@ -210,8 +210,27 @@ send_json({
 unsubscribed = read_json()
 assert unsubscribed["payload"]["removed"] is True, unsubscribed
 
+send_json({
+    "apiVersion": "1.0",
+    "requestId": "ws-subscribe-state",
+    "op": "debug.subscribeState",
+    "payload": {"sessionId": session_id, "afterSequence": 0}
+})
+state_ack = read_json()
+assert state_ack["status"] == "ok", state_ack
+state_subscription_id = state_ack["payload"]["subscriptionId"]
+
+send_json({
+    "apiVersion": "1.0",
+    "requestId": "ws-unsubscribe-state",
+    "op": "debug.unsubscribeState",
+    "payload": {"subscriptionId": state_subscription_id}
+})
+state_unsubscribed = read_json()
+assert state_unsubscribed["payload"]["removed"] is True, state_unsubscribed
+
 sock.close()
-print("Mindustry Agent WebSocket: token/origin handshake, subscribe and unsubscribe OK")
+print("Mindustry Agent WebSocket: token/origin handshake, trace/state subscribe and unsubscribe OK")
 PY
 trace="$(agent_post "{\"apiVersion\":\"1.0\",\"requestId\":\"00000000-0000-4000-8000-000000000010\",\"op\":\"debug.getTrace\",\"payload\":{\"afterSequence\":0,\"limit\":100},\"meta\":{\"timeoutMs\":10000,\"sessionId\":\"$SESSION_ID\"}}")"
 missing_session="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000011","op":"debug.getTrace","payload":{"afterSequence":0,"limit":100},"meta":{"timeoutMs":10000,"sessionId":"missing"}}')"
