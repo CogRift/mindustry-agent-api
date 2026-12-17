@@ -275,7 +275,7 @@ public final class AgentHttpServer implements AutoCloseable {
 
     private static void send(HttpExchange exchange, int status, String body) throws IOException {
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
-        exchange.sendResponseHeaders(status, bytes.length);
+        exchange.sendResponseHeaders(status, status == 204 || bytes.length == 0 ? -1 : bytes.length);
         if (status == 204 || bytes.length == 0) return;
         try (OutputStream output = exchange.getResponseBody()) {
             output.write(bytes);
