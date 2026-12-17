@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+SERVER_JAR="$ROOT/build/target/server-release.jar"
+MOD_JAR="$ROOT/build/libs/mlogly-agent-0.1.0.jar"
+EXPECTED_SERVER_SHA256="0bd327c6c3d551e7e8fdab7b695517f809baacca3b1f5cb1c1a8dd74836620e0"
+
+[[ -s "$SERVER_JAR" ]] || { echo "Missing verified Mindustry server JAR; run ./gradlew downloadMindustryServer" >&2; exit 1; }
+[[ -s "$MOD_JAR" ]] || { echo "Missing Mlogly mod JAR; run ./gradlew jar" >&2; exit 1; }
+
+actual="$(sha256sum "$SERVER_JAR" | awk '{print $1}')"
+[[ "$actual" == "$EXPECTED_SERVER_SHA256" ]] || { echo "Headless server JAR checksum mismatch" >&2; exit 1; }
+
+WORK="$(mktemp -d)"
+PORT="$(python3 - <<'PY'
+import socket
+with socket.socket() as sock:
+    sock.bind(("127.0.0.1", 0))
+    print(sock.getsockname()[1])
+PY
+)"
+BASE_URL="http://127.0.0.1:$PORT/api/bootstrap/v0.1"
+SERVER_PID=""
+CONSOLE_FD_OPEN=0
+
+cleanup() {
+  if [[ "$CONSOLE_FD_OPEN" == "1" ]]; then
+    exec 3>&-
+  fi
+  if [[ -n "$SERVER_PID" ]] && kill -0 "$SERVER_PID" 2>/dev/null; then
+    kill "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+  fi
+  if [[ "${KEEP_HEADLESS_LOGS:-0}" == "1" ]]; then
+    echo "Headless test files retained at $WORK"
+  else
+    rm -rf "$WORK"
+  fi
+}
+trap cleanup EXIT
+
+mkdir -p "$WORK/config/mods"
+cp "$MOD_JAR" "$WORK/config/mods/mlogly-agent.jar"
+mkfifo "$WORK/server.stdin"
+
+(
+  cd "$WORK"
+  export TERM=dumb
+  export MLOGLY_AGENT_PORT="$PORT"
+  exec java -jar "$SERVER_JAR"
+) <"$WORK/server.stdin" >"$WORK/server.log" 2>&1 &
+SERVER_PID=$!
+
+exec 3>"$WORK/server.stdin"
+CONSOLE_FD_OPEN=1
+
+TOKEN_FILE=""
+for _ in $(seq 1 120); do
+  TOKEN_FILE="$(find "$WORK/config/mods" -name agent.token -type f -print -quit 2>/dev/null || true)"
+  if [[ -n "$TOKEN_FILE" ]] && curl --silent --fail --max-time 1 "$BASE_URL/health" -H "Authorization: Bearer $(cat "$TOKEN_FILE")" >/dev/null; then
+    break
+  fi
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    cat "$WORK/server.log" >&2
+    echo "Mindustry headless process exited before provider startup" >&2
+    exit 1
+  fi
+  sleep 0.5
+done
+
+[[ -n "$TOKEN_FILE" ]] || { cat "$WORK/server.log" >&2; echo "Agent token was not created" >&2; exit 1; }
+TOKEN="$(tr -d '\r\n' < "$TOKEN_FILE")"
+
+unauthorized="$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 3 "$BASE_URL/health")"
+[[ "$unauthorized" == "401" ]] || { echo "Unauthenticated health probe returned HTTP $unauthorized, expected 401" >&2; exit 1; }
+
+health="$(curl --silent --show-error --fail --max-time 3 "$BASE_URL/health" -H "Authorization: Bearer $TOKEN")"
+capabilities="$(curl --silent --show-error --fail --max-time 3 "$BASE_URL/capabilities" -H "Authorization: Bearer $TOKEN")"
+
+python3 - "$health" "$capabilities" <<'PY'
+import json
+import sys
+
+health = json.loads(sys.argv[1])
+caps = json.loads(sys.argv[2])
+assert health["status"] == "ok", health
+assert health["providerId"] == "com.cogrift.mlogly.agent", health
+assert health["gameVersion"] == "Mindustry v8 build 160.5", health
+assert caps["apiVersion"] == "bootstrap/0.1", caps
+assert caps["game"]["build"] == 160, caps
+assert caps["game"]["revision"] == 5, caps
+assert set(caps["capabilities"]) == {"core.ping", "core.getCapabilities"}, caps
+assert caps["security"]["bindAddress"] == "127.0.0.1", caps
+assert caps["security"]["externalBinding"] is False, caps
+print("Authenticated bootstrap health/capabilities: OK")
+PY
+
+printf 'mlogly-agent-status\nexit\n' >&3
+exec 3>&-
+CONSOLE_FD_OPEN=0
+
+for _ in $(seq 1 50); do
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    break
+  fi
+  sleep 0.2
+done
+if kill -0 "$SERVER_PID" 2>/dev/null; then
+  cat "$WORK/server.log" >&2
+  echo "Mindustry server did not stop after the exit command" >&2
+  exit 1
+fi
+wait "$SERVER_PID"
+SERVER_PID=""
+
+grep -q 'provider=com.cogrift.mlogly.agent' "$WORK/server.log"
+grep -q 'state=ready' "$WORK/server.log"
+echo "Mindustry v8 build 160.5 loaded mlogly-agent and passed the headless bootstrap smoke test."
