@@ -62,8 +62,8 @@ public final class MloglyAgentMod extends Mod {
                 }
             });
 
-            Log.info("[Mlogly] Agent API ready: @ (bootstrap: @, Bearer token file: @)",
-                agentServer.agentApiUrl(), agentServer.baseUrl(), tokenFile.absolutePath());
+            Log.info("[Mlogly] Agent API ready: @ (bootstrap: @, WebSocket events: @, Bearer token file: @)",
+                agentServer.agentApiUrl(), agentServer.baseUrl(), agentServer.webSocketUrl(), tokenFile.absolutePath());
         } catch (IOException | RuntimeException failure) {
             state = "failed";
             failureCode = failure.getClass().getSimpleName();
