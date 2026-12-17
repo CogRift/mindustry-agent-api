@@ -6,6 +6,7 @@ import arc.files.Fi;
 import arc.util.CommandHandler;
 import arc.util.Log;
 import com.cogrift.mlogly.agent.AgentHttpServer;
+import com.cogrift.mlogly.agent.AgentTraceBuffer;
 import mindustry.core.Version;
 import mindustry.mod.Mod;
 
@@ -14,6 +15,7 @@ import java.nio.file.Path;
 
 public final class MloglyAgentMod extends Mod {
     private AgentHttpServer agentServer;
+    private AgentTraceBuffer traceBuffer;
     private GameIdentity identity;
     private String state = "not-started";
     private String failureCode = "";
@@ -42,20 +44,26 @@ public final class MloglyAgentMod extends Mod {
             Fi tokenFile = getConfigFolder().child("agent.token");
             String token = AgentTokenStore.loadOrCreate(Path.of(tokenFile.absolutePath()));
 
-            agentServer = new AgentHttpServer(port, token, identity);
+            traceBuffer = new AgentTraceBuffer();
+            agentServer = new AgentHttpServer(port, token, identity, traceBuffer);
             agentServer.start();
             boundPort = agentServer.port();
             state = "ready";
 
             Core.app.addListener(new ApplicationListener() {
                 @Override
+                public void update() {
+                    if (traceBuffer != null) traceBuffer.sample();
+                }
+
+                @Override
                 public void dispose() {
                     closeServer();
                 }
             });
 
-            Log.info("[Mlogly] Agent bootstrap ready: @ (Bearer token file: @)",
-                agentServer.baseUrl(), tokenFile.absolutePath());
+            Log.info("[Mlogly] Agent API ready: @ (bootstrap: @, Bearer token file: @)",
+                agentServer.agentApiUrl(), agentServer.baseUrl(), tokenFile.absolutePath());
         } catch (IOException | RuntimeException failure) {
             state = "failed";
             failureCode = failure.getClass().getSimpleName();
@@ -68,7 +76,7 @@ public final class MloglyAgentMod extends Mod {
     public void registerServerCommands(CommandHandler handler) {
         handler.register(
             "mlogly-agent-status",
-            "Display Mlogly Agent bootstrap status.",
+            "Display Mlogly Agent provider status.",
             args -> Log.info(
                 "[Mlogly] provider=@ version=@ state=@ game=@ bind=127.0.0.1 port=@ failure=@",
                 AgentHttpServer.PROVIDER_ID,
@@ -83,9 +91,7 @@ public final class MloglyAgentMod extends Mod {
 
     private static int configuredPort() {
         String configured = System.getenv("MLOGLY_AGENT_PORT");
-        if (configured == null || configured.isBlank()) {
-            return 8769;
-        }
+        if (configured == null || configured.isBlank()) return 8769;
 
         try {
             int port = Integer.parseInt(configured);
