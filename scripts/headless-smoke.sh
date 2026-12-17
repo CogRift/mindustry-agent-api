@@ -133,18 +133,35 @@ fi
 
 python3 - "$WORK/server.log" <<'PY'
 from pathlib import Path
-import re
 import sys
 
 log_path = Path(sys.argv[1])
 raw = log_path.read_text(errors="replace")
-# Mindustry inserts ANSI SGR sequences inside formatted console text.
-clean = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", raw)
+
+# Remove ANSI CSI control sequences without relying on regex escape parsing.
+clean_chars = []
+index = 0
+while index < len(raw):
+    if ord(raw[index]) == 27:
+        index += 1
+        if index < len(raw) and raw[index] == "[":
+            index += 1
+            while index < len(raw) and not ("@" <= raw[index] <= "~"):
+                index += 1
+            if index < len(raw):
+                index += 1
+        elif index < len(raw):
+            index += 1
+        continue
+    clean_chars.append(raw[index])
+    index += 1
+
+clean = "".join(clean_chars)
 log_path.with_suffix(".clean.log").write_text(clean)
 
 required = {
     "provider startup": "Agent bootstrap ready:",
-    "status command identity": "provider=com.cogrift.mlogy.agent",
+    "status command identity": "provider=com.cogrift.mlogly.agent",
     "status command state": "state=ready",
 }
 missing = [label for label, fragment in required.items() if fragment not in clean]
