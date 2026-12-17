@@ -119,7 +119,7 @@ token = os.environ["MLOGLY_TOKEN"]
 session_id = os.environ["MLOGLY_SESSION"]
 assert url.scheme == "ws" and url.hostname == "127.0.0.1", url
 
-def connect(protocol_token):
+def connect(protocol_token, origin="http://localhost:3000"):
     sock = socket.create_connection((url.hostname, url.port), timeout=5)
     key = base64.b64encode(b"0123456789abcdef").decode("ascii")
     request = (
@@ -129,7 +129,7 @@ def connect(protocol_token):
         "Connection: Upgrade\r\n"
         f"Sec-WebSocket-Key: {key}\r\n"
         "Sec-WebSocket-Version: 13\r\n"
-        "Origin: http://localhost:3000\r\n"
+        f"Origin: {origin}\r\n"
         f"Sec-WebSocket-Protocol: mlogly-agent.v1, mlogly-agent-auth.{protocol_token}\r\n"
         "\r\n"
     )
@@ -146,6 +146,10 @@ def connect(protocol_token):
 bad_sock, bad_response, _ = connect("invalid-token")
 bad_sock.close()
 assert " 401 " in bad_response.splitlines()[0], bad_response
+
+origin_sock, origin_response, _ = connect(token, "https://not-local.example")
+origin_sock.close()
+assert " 403 " in origin_response.splitlines()[0], origin_response
 
 sock, response, key = connect(token)
 assert " 101 " in response.splitlines()[0], response
