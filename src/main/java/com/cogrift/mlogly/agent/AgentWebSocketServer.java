@@ -218,15 +218,14 @@ public final class AgentWebSocketServer implements AutoCloseable {
 
     private static Map<String, String> readHandshake(InputStream input) throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        int tail = 0;
         while (bytes.size() < MAX_HEADER_BYTES) {
             int value = input.read();
             if (value < 0) return null;
             bytes.write(value);
+            tail = (tail << 8) | (value & 0xff);
 
-            byte[] data = bytes.toByteArray();
-            int size = data.length;
-            if (size >= 4 && data[size - 4] == 13 && data[size - 3] == 10
-                && data[size - 2] == 13 && data[size - 1] == 10) {
+            if (tail == 0x0d0a0d0a) {
                 String raw = bytes.toString(StandardCharsets.US_ASCII);
                 String[] lines = raw.split("\\r\\n");
                 if (lines.length < 2) return null;
