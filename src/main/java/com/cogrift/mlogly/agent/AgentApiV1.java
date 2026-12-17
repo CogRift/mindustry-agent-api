@@ -24,6 +24,7 @@ import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -50,6 +51,9 @@ public final class AgentApiV1 {
     private final GameIdentity game;
     private final AgentTraceBuffer trace;
     private final AgentOperationStore operations = new AgentOperationStore();
+    private final AgentSessionStore sessions = new AgentSessionStore();
+    // All reads/writes happen on the Mindustry application thread.
+    private final Set<Integer> stoppedProcessors = new HashSet<>();
     private volatile String commandSchemaHash = "unavailable";
 
     public AgentApiV1(GameIdentity game, AgentTraceBuffer trace) {
@@ -99,6 +103,8 @@ public final class AgentApiV1 {
             if (!supportedOperation(operation)) {
                 throw new ApiException("UNSUPPORTED_OP", "Unknown operation: " + operation, 404, false);
             }
+
+            validateSession(operation, meta);
 
             boolean mutation = isMutation(operation, payload);
             AgentOperationStore.Operation operationRecord = null;
@@ -152,6 +158,23 @@ public final class AgentApiV1 {
         }
     }
 
+    private void validateSession(String operation, Map<String, Object> meta) {
+        String sessionId = optionalText(meta.get("sessionId"));
+        boolean sessionRequired = operation.startsWith("debug.") && !operation.equals("debug.createSession");
+        if (sessionId.isBlank()) {
+            if (sessionRequired) {
+                throw new ApiException("SESSION_REQUIRED", "meta.sessionId is required for debug operations", 400, false);
+            }
+            return;
+        }
+
+        try {
+            sessions.require(sessionId);
+        } catch (IllegalArgumentException invalid) {
+            throw new ApiException("SESSION_NOT_FOUND", "The debug session is unknown or expired", 404, false);
+        }
+    }
+
     private CompletableFuture<Object> dispatchOnGameThread(String operation, Map<String, Object> payload,
                                                             int timeoutMs,
                                                             AgentOperationStore.Operation operationRecord) {
@@ -194,6 +217,8 @@ public final class AgentApiV1 {
         return switch (operation) {
             case "processors.list" -> listProcessors(payload);
             case "processors.getState" -> processorState(requireProcessor(payload));
+            case "processors.getCapabilities" -> processorCapabilities(requireProcessor(payload));
+            case "processors.getTopology" -> processorTopology(requireProcessor(payload));
             case "processors.getVars" -> processorVariables(requireProcessor(payload));
             case "processors.setVar" -> setProcessorVariable(payload);
             case "processors.pause" -> controlProcessor(payload, "pause");
@@ -220,8 +245,9 @@ public final class AgentApiV1 {
     private Map<String, Object> capabilities() {
         Map<String, Object> namespaces = new LinkedHashMap<>();
         namespaces.put("core", List.of("core.ping", "core.getCapabilities", "core.getVersion", "core.getOperationStatus"));
-        namespaces.put("processors", List.of("processors.list", "processors.getState", "processors.getVars",
-            "processors.setVar", "processors.pause", "processors.resume", "processors.restart", "processors.stop"));
+        namespaces.put("processors", List.of("processors.list", "processors.getState", "processors.getCapabilities",
+            "processors.getTopology", "processors.getVars", "processors.setVar", "processors.pause",
+            "processors.resume", "processors.restart", "processors.stop"));
         namespaces.put("commands", List.of("commands.listCommands", "commands.getCommandArgs", "commands.validateCommand"));
         namespaces.put("memory", List.of("memory.readCell", "memory.writeCell", "memory.readBank", "memory.writeBank"));
         namespaces.put("objects", List.of("objects.getState", "objects.setState"));
@@ -242,6 +268,7 @@ public final class AgentApiV1 {
             ),
             "processorKinds", List.of("micro-processor", "logic-processor", "hyper-processor", "world-processor"),
             "memoryCapacities", AgentJson.object("cell", 64, "bank", 512),
+            "debugSessions", sessions.status(),
             "gameVersion", game.displayVersion(),
             "modVersion", AgentHttpServer.PROVIDER_VERSION,
             "providerId", AgentHttpServer.PROVIDER_ID,
@@ -366,17 +393,72 @@ public final class AgentApiV1 {
             "teamId", processor.team.id,
             "privileged", processor.block.privileged,
             "enabled", processor.enabled,
-            "status", !processor.enabled ? "paused" : processor.executor.stop ? "stopped" :
-                processor.executor.initialized() ? "running" : "empty",
+            "status", stoppedProcessors.contains(processor.id) ? "stopped" :
+                !processor.enabled ? "paused" : processor.executor.initialized() ? "running" : "empty",
             "programCounter", programCounter,
             "instructionCount", instructionCount(processor),
             "instructionsPerTick", processor.ipt,
             "maxInstructions", LExecutor.maxInstructions,
+            "accumulator", processor.accumulator,
             "initialized", processor.executor.initialized(),
             "variableCount", processor.executor.vars.length,
             "linkCount", processor.links.size,
             "programRevision", sha256(processor.code)
         );
+    }
+
+    private Map<String, Object> processorCapabilities(LogicBlock.LogicBuild processor) {
+        LogicBlock logicBlock = (LogicBlock) processor.block;
+        return AgentJson.object(
+            "processorId", processor.id,
+            "blockName", logicBlock.name,
+            "processorKind", processorKind(logicBlock),
+            "privileged", logicBlock.privileged,
+            "accessible", logicBlock.accessible(),
+            "instructionsPerTick", processor.ipt,
+            "maxInstructionsPerTick", logicBlock.maxInstructionsPerTick,
+            "maxInstructionScale", logicBlock.maxInstructionScale,
+            "maxInstructions", LExecutor.maxInstructions,
+            "linkRange", logicBlock.range,
+            "supportsMemoryCell", true,
+            "supportsMemoryBank", true,
+            "supportsProgramUpload", true,
+            "programRevision", sha256(processor.code)
+        );
+    }
+
+    private Map<String, Object> processorTopology(LogicBlock.LogicBuild processor) {
+        List<Map<String, Object>> links = new ArrayList<>();
+        for (LogicBlock.LogicLink link : processor.links) {
+            Building target = link.lastBuild;
+            boolean valid = link.valid && target != null && processor.validLink(target);
+            Map<String, Object> descriptor = AgentJson.object(
+                "name", link.name,
+                "valid", valid,
+                "tileX", link.x,
+                "tileY", link.y
+            );
+            if (valid) {
+                descriptor.put("buildingId", target.id);
+                descriptor.put("blockName", target.block.name);
+                descriptor.put("teamId", target.team.id);
+            }
+            links.add(descriptor);
+        }
+        return AgentJson.object(
+            "processorId", processor.id,
+            "links", links,
+            "linkCount", links.size(),
+            "programRevision", sha256(processor.code)
+        );
+    }
+
+    private static String processorKind(LogicBlock block) {
+        String name = block.name == null ? "" : block.name;
+        if (name.contains("micro")) return "micro-processor";
+        if (name.contains("hyper")) return "hyper-processor";
+        if (name.contains("world")) return "world-processor";
+        return "logic-processor";
     }
 
     private static int instructionCount(LogicBlock.LogicBuild processor) {
@@ -412,7 +494,9 @@ public final class AgentApiV1 {
         if (newValue instanceof Number number) {
             if (!Double.isFinite(number.doubleValue())) throw new ApiException("INVALID_ARGUMENT", "value must be finite", 400, false);
             variable.setnum(number.doubleValue());
-        } else if (newValue instanceof String || newValue == null || newValue instanceof Boolean) {
+        } else if (newValue instanceof Boolean bool) {
+            variable.setbool(bool);
+        } else if (newValue instanceof String || newValue == null) {
             variable.setobj(newValue);
         } else {
             throw new ApiException("UNSUPPORTED_VALUE_TYPE", "setVar accepts only number, string, boolean or null", 400, false);
@@ -430,16 +514,27 @@ public final class AgentApiV1 {
         LogicBlock.LogicBuild processor = requireProcessor(payload);
         boolean previous = processor.enabled;
         switch (action) {
-            case "pause", "stop" -> processor.enabled = false;
-            case "resume" -> processor.enabled = true;
+            case "pause" -> {
+                stoppedProcessors.remove(processor.id);
+                processor.enabled = false;
+            }
+            case "stop" -> {
+                stoppedProcessors.add(processor.id);
+                processor.enabled = false;
+                if (processor.executor.counter != null) processor.executor.counter.setnum(0);
+            }
+            case "resume" -> {
+                stoppedProcessors.remove(processor.id);
+                processor.enabled = true;
+            }
             case "restart" -> {
+                stoppedProcessors.remove(processor.id);
                 if (processor.executor.counter != null) processor.executor.counter.setnum(0);
                 processor.executor.stop = false;
                 processor.enabled = true;
             }
             default -> throw new IllegalStateException("Unknown processor action " + action);
         }
-        if (action.equals("stop") && processor.executor.counter != null) processor.executor.counter.setnum(0);
         return AgentJson.object(
             "processorId", processor.id,
             "action", action,
@@ -658,12 +753,18 @@ public final class AgentApiV1 {
 
         LVar position = new LVar("mlogly-address");
         position.setnum(address);
+        LVar previous = new LVar("mlogly-previous");
+        memory.read(position, previous);
+        Object oldValue = previous.isobj ? objectDescriptor(previous.objval) : previous.numval;
+
         LVar value = new LVar("mlogly-value");
         Object newValue = payload.get("value");
         if (newValue instanceof Number number) {
             if (!Double.isFinite(number.doubleValue())) throw new ApiException("INVALID_ARGUMENT", "value must be finite", 400, false);
             value.setnum(number.doubleValue());
-        } else if (newValue instanceof String || newValue == null || newValue instanceof Boolean) {
+        } else if (newValue instanceof Boolean bool) {
+            value.setbool(bool);
+        } else if (newValue instanceof String || newValue == null) {
             value.setobj(newValue);
         } else {
             throw new ApiException("UNSUPPORTED_VALUE_TYPE", "Memory writes accept only number, string, boolean or null", 400, false);
@@ -676,7 +777,8 @@ public final class AgentApiV1 {
             "address", address,
             "capacity", capacity,
             "written", true,
-            "value", value.isobj ? objectDescriptor(value.objval) : value.numval,
+            "oldValue", oldValue,
+            "newValue", value.isobj ? objectDescriptor(value.objval) : value.numval,
             "valueType", value.isobj ? "object" : "number"
         );
     }
@@ -827,15 +929,7 @@ public final class AgentApiV1 {
     }
 
     private Map<String, Object> createDebugSession() {
-        String sessionId = UUID.randomUUID().toString();
-        long createdAt = System.currentTimeMillis();
-        return AgentJson.object(
-            "sessionId", sessionId,
-            "createdAt", createdAt,
-            "expiresAt", createdAt + 30 * 60 * 1000L,
-            "gameVersion", game.displayVersion(),
-            "providerVersion", AgentHttpServer.PROVIDER_VERSION
-        );
+        return sessions.create(game.displayVersion(), AgentHttpServer.PROVIDER_VERSION).toJson();
     }
 
     private Map<String, Object> debugState(Map<String, Object> payload) {
@@ -894,7 +988,8 @@ public final class AgentApiV1 {
     private static boolean supportedOperation(String operation) {
         return Set.of(
             "core.ping", "core.getCapabilities", "core.getVersion", "core.getOperationStatus",
-            "processors.list", "processors.getState", "processors.getVars", "processors.setVar",
+            "processors.list", "processors.getState", "processors.getCapabilities", "processors.getTopology",
+            "processors.getVars", "processors.setVar",
             "processors.pause", "processors.resume", "processors.restart", "processors.stop",
             "commands.listCommands", "commands.getCommandArgs", "commands.validateCommand",
             "memory.readCell", "memory.writeCell", "memory.readBank", "memory.writeBank",
