@@ -7,7 +7,9 @@
 - Mindustry v8 build 160.5, strict runtime gate.
 - Java 17 bytecode; provider version 0.2.0.
 - HTTP JSON endpoint: `POST /api/v1/agent`.
+- WebSocket endpoint: `ws://127.0.0.1:<ephemeral-port>/api/v1/events`, published by bootstrap and Agent capabilities.
 - Existing bootstrap endpoints remain available under `/api/bootstrap/v0.1`.
+- WebSocket authentication uses the `mlogly-agent.v1` and `mlogly-agent-auth.<token>` subprotocols; credentials are not placed in the URL. Loopback Origin and Host checks are enforced. Max 16 connections and 16 subscriptions per connection.
 - Listener binds only to `127.0.0.1`. Every API request requires Bearer authentication.
 - Browser CORS is restricted to exact loopback origins: `localhost`, `127.0.0.1` and `::1` over HTTP(S). No wildcard origin is emitted.
 - Request body limit: 1 MiB. JSON parser enforces nesting depth, duplicate-key rejection and finite numeric values.
@@ -21,7 +23,7 @@
 | commands | `listCommands`, `getCommandArgs`, `validateCommand` |
 | memory | `readCell`, `writeCell`, `readBank`, `writeBank` |
 | objects | `getState`, `setState` (currently only `Building.enabled`) |
-| debug | `createSession`, `getState`, `getTrace` |
+| debug | `createSession`, `getState`, `getTrace`; WebSocket: `subscribeTrace`, `subscribeState`, `unsubscribeTrace`, `unsubscribeState` |
 | build | `buildBlock` (preview by default; mutation requires explicit commit and expected revision) |
 
 All world-facing operations are marshalled onto the Mindustry application thread. The HTTP handler does not access mutable processor/world state directly.
@@ -44,7 +46,7 @@ Validation uses `LAssembler.read/assemble` from the running game. It does not us
 
 ## Trace semantics
 
-Mindustry v160.5 does not expose a public per-instruction observer through the vanilla processor API. The provider therefore exposes a bounded, application-update sampled trace with sequence numbers and explicit `coverage: sampled` metadata. It observes program-counter/enabled-state changes; it is not an instruction-complete trace and must not be used to infer unobserved instructions.
+Mindustry v160.5 does not expose a public per-instruction observer through the vanilla processor API. The provider therefore exposes a bounded, application-update sampled trace with sequence numbers and explicit `coverage: sampled` metadata. A 5000-event ring buffer supports `afterSequence` replay while events remain retained; clients receive `debug.trace.gap` when their cursor predates the oldest retained event. WebSocket subscriptions publish `debug.trace` or `debug.state` events and expire with their debug session. The trace observes program-counter/enabled-state changes; it is not instruction-complete and must not be used to infer unobserved instructions.
 
 ## Explicitly not implemented in this candidate
 
@@ -54,7 +56,7 @@ Mindustry v160.5 does not expose a public per-instruction observer through the v
 - Full object-property catalog and mutation beyond `Building.enabled`.
 - A full structured program representation/patch API; `buildBlock` currently accepts source text and preserves existing links.
 - A persisted operation journal across provider restarts.
-- Full session lifecycle/expiry enforcement beyond issuing debug-session IDs.
+- Persistent session and operation state across provider restarts.
 - The built-in Logic Editor bridge and editor UI modifications.
 - Compiler, RTOS, Worker orchestration, VFS/IDE and firmware pipeline.
 
