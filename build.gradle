@@ -8,11 +8,7 @@ plugins {
 group = 'com.cogrift.mlogly'
 version = '0.1.0'
 
-java {
-    toolchain {
-        languageVersion = JavaLanguageVersion.of(17)
-    }
-}
+// Compile Java 17-compatible bytecode. The wrapper can run on JDK 17 or newer.
 
 def mindustryJar = layout.buildDirectory.file('target/Mindustry.jar').get().asFile
 def serverJar = layout.buildDirectory.file('target/server-release.jar').get().asFile

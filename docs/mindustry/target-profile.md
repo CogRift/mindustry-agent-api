@@ -25,7 +25,7 @@ Headless launch: `java -jar server-release.jar` from an isolated working directo
 | Field | Selected value | Evidence |
 |---|---|---|
 | Mod entry point / packaging mechanism | Java JAR + root `mod.hjson`; main class extends `mindustry.mod.Mod` | Mindustry v160.5 `Mod.java`, `Mods.ModMeta`, and server loader |
-| JDK vendor and version | Java 17 (vendor unspecified) | Mindustry v160.5 build.gradle sets Java source/target/release 17 |
+| JDK vendor and version | JDK 17 or newer; output bytecode is Java 17 (`--release 17`) | Gradle can run on JDK 17+; CI pins Temurin 17; native Arch may use JDK 21+ |
 | Build system and wrapper version | Gradle Wrapper 9.3.1 | Mindustry v160.5 `gradle-wrapper.properties`; wrapper distribution checksum pinned |
 | Mod API dependency | Official v160.5 `Mindustry.jar`, downloaded at build time and SHA-256 verified | Pinned release asset; not bundled into the mod JAR |
 | Mod artifact naming/version scheme | `mlogly-agent-0.1.0.jar` | Gradle `jar` task + `mod.hjson` version |

@@ -76,7 +76,7 @@ The repository now contains the first Java game-side provider module. It targets
 
 ### Native Arch build
 
-Requirements: JDK 17, curl, unzip, and a POSIX shell. Gradle 9.3.1 is pinned by the committed wrapper.
+Requirements: JDK 17 or newer, curl, unzip, and a POSIX shell. Compile output targets Java 17; the wrapper also runs on JDK 21. Gradle 9.3.1 is pinned by the committed wrapper.
 
 ```sh
 ./gradlew clean test jar
