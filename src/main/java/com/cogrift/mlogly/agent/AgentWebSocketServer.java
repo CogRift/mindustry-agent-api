@@ -172,11 +172,11 @@ public final class AgentWebSocketServer implements AutoCloseable {
             }
 
             String accept = websocketAccept(key);
-            String response = "HTTP/1.1 101 Switching Protocols\\r\\n"
-                + "Upgrade: websocket\\r\\n"
-                + "Connection: Upgrade\\r\\n"
-                + "Sec-WebSocket-Accept: " + accept + "\\r\\n"
-                + "Sec-WebSocket-Protocol: " + VERSION_PROTOCOL + "\\r\\n"
+            String response = "HTTP/1.1 101 Switching Protocols\r\n"
+                + "Upgrade: websocket\r\n"
+                + "Connection: Upgrade\r\n"
+                + "Sec-WebSocket-Accept: " + accept + "\r\n"
+                + "Sec-WebSocket-Protocol: " + VERSION_PROTOCOL + "\r\n"
                 + "\\r\\n";
             output.write(response.getBytes(StandardCharsets.US_ASCII));
             output.flush();
