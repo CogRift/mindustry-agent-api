@@ -93,7 +93,7 @@ Both static and dynamic polling waits execute a bounded check and yield through 
 - Do not begin Scheduler before the single-writer dispatch/mailbox and timer-queue contracts are defined.
 - Do not introduce temporary IR structures without a typed boundary and migration/version policy.
 - Do not hardcode commands, costs or effects in compiler passes; use the versioned command registry.
-- Never emit native `WaitI`. Do not require a mod-provided Processor Yield capability; use the compiler-generated context-save/outbox/dispatcher sequence in vanilla MLOG.
+- Never emit native `WaitI` or require a mod-provided Processor Yield capability. Dynamic Yield uses the compiler-generated context-save/outbox/dispatcher sequence in vanilla MLOG; static safe points preserve resident execution state and continue the same dedicated instance without a frame save.
 - Do not convert an Object-bearing static task into dynamic merely because no dedicated Worker is available.
 - Never multiplex a static Worker across Task Instances or unrelated Tasks.
 - Do not serialize static execution context at Yield; fixed-size static arrays use Task-owned data memory, not continuation frames.
