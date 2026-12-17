@@ -103,7 +103,7 @@ public final class AgentApiV1 {
             boolean mutation = isMutation(operation, payload);
             AgentOperationStore.Operation operationRecord = null;
             if (mutation) {
-                String idempotencyKey = text(meta.get("idempotencyKey"), "meta.idempotencyKey");
+                String idempotencyKey = optionalText(meta.get("idempotencyKey"));
                 if (idempotencyKey.isBlank() || idempotencyKey.length() > 128) {
                     throw new ApiException("MISSING_IDEMPOTENCY_KEY",
                         "meta.idempotencyKey is mandatory for every mutation", 400, false);
