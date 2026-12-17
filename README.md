@@ -4,7 +4,7 @@ Mlogly — проектируемая веб-IDE, компилятор и ген
 
 ## Статус
 
-**Архитектурное проектирование; первый vertical slice game-side provider реализуется.** IDE, compiler, RTOS и полный Agent API v1 ещё не реализованы. Этот репозиторий содержит спецификацию и начальный мод-провайдер, а не готовую систему.
+**Архитектура и game-side provider в разработке.** Ветка `feat/agent-api-v1-provider` содержит реализацию-кандидат Agent API v1 для Mindustry 160.5. Это ещё не готовый релиз: ADR-0015 остаётся PROPOSED; WebSocket events, полноценная session/idempotency persistence, расширенные object/build операции и встроенный Logic Editor bridge не завершены. IDE, compiler и RTOS также не реализованы.
 
 Метки решений: **ACCEPTED** — подтверждено владельцем проекта; **PROPOSED** — архитектурная рекомендация; **OPEN** — требуется решение или проверка; **DEFERRED** — сознательно отложено.
 
@@ -28,6 +28,7 @@ Mlogly — проектируемая веб-IDE, компилятор и ген
 - [Старт реализации: preflight и первый vertical slice](docs/implementation/start-here.md)
 - [Mindustry target profile](docs/mindustry/target-profile.md)
 - [Phase 1 provider implementation](docs/implementation/phase-1-provider-slice.md)
+- [Agent API v1 candidate and remaining gaps](docs/implementation/agent-api-v1-candidate.md)
 - [Архитектура](docs/architecture/overview.md)
 - [Модульная карта](docs/architecture/module-map.md)
 - [Зависимости](docs/architecture/dependency-rules.md)
@@ -70,35 +71,27 @@ Mlogly — проектируемая веб-IDE, компилятор и ген
 Активная игра/мод — источник командной схемы, аргументов, значений и runtime-валидации. Исходники Mindustry и официальная Logic Wiki объясняют поведение конкретной версии; Fandom и community wiki — вторичные справочники, требующие проверки версии. См. [исследование источников](docs/research/mindustry-sources.md).
 
 
-## First implementation slice
+## Current game-side provider
 
-The repository now contains the first Java game-side provider module. It targets **Mindustry v8 build 160.5** and **Java 17**. The built-in Logic Editor is not modified.
+The game-side mod targets **Mindustry v8 build 160.5** and **Java 17**. Current development branch version: **0.2.0**. The built-in Logic Editor remains unchanged.
 
 ### Native Arch build
 
-Requirements: JDK 17 or newer, curl, unzip, and a POSIX shell. Compile output targets Java 17; the wrapper also runs on JDK 21. Gradle 9.3.1 is pinned by the committed wrapper.
+Requirements: JDK 17 or newer, curl, unzip, and a POSIX shell. Gradle 9.3.1 is pinned by the committed wrapper.
 
 ```sh
 ./gradlew clean test jar
-```
-
-The build downloads the official v160.5 Mindustry.jar into build/target, verifies its SHA-256, compiles against it as compileOnly, and does not package the game classes into the mod.
-
-### Headless integration smoke test
-
-```sh
 ./gradlew headlessSmoke
 ```
 
-This downloads the official v160.5 server-release.jar, verifies its SHA-256, launches it in a temporary working directory with the built mod, probes the authenticated bootstrap endpoints, checks the server command, and shuts the process down.
+The build downloads the official v160.5 API/server JARs, verifies SHA-256, compiles against the game JAR as compileOnly, and does not package Mindustry classes into the mod.
 
-### Bootstrap provider
+### Local endpoints
 
-The first provisional protocol is bootstrap/0.1, not Agent API v1:
+- `GET /api/bootstrap/v0.1/health`
+- `GET /api/bootstrap/v0.1/capabilities`
+- `POST /api/v1/agent`
 
-- GET /api/bootstrap/v0.1/health
-- GET /api/bootstrap/v0.1/capabilities
+Agent API v1 candidate currently covers core, processors, commands, memory, supported objects, sampled debug trace and guarded source upload. It binds only to `127.0.0.1`, requires Bearer authentication, restricts browser CORS to loopback origins and caps JSON request bodies at 1 MiB. Mutations require an idempotency key. Program updates require explicit commit plus expected revision.
 
-The HTTP listener binds only to 127.0.0.1. Every endpoint requires a Bearer token stored in the mod's private configuration directory. The token is generated on first launch and the file is restricted to owner read/write on POSIX filesystems. The port defaults to 8769 and can be overridden with MLOGLY_AGENT_PORT.
-
-No CORS origins, external bind address, arbitrary proxy, command execution endpoint, or filesystem API is exposed in this slice.
+The live headless test runs the actual Mindustry v160.5 server and exercises API discovery/validation. See [the candidate contract and precise gaps](docs/implementation/agent-api-v1-candidate.md); do not treat this candidate as the completed final mod or full IDE/compiler/RTOS release.
