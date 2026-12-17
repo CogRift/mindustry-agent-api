@@ -22,6 +22,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -181,6 +183,7 @@ public final class AgentWebSocketServer implements AutoCloseable {
 
             client = new Client(socket, input, output);
             clients.put(socket, client);
+            client.startWriter();
             client.readLoop();
         } catch (Throwable ignored) {
             // Client disconnects and malformed frames are isolated to the individual socket.
@@ -319,12 +322,38 @@ public final class AgentWebSocketServer implements AutoCloseable {
         private final InputStream input;
         private final OutputStream output;
         private final Map<String, Subscription> subscriptions = new ConcurrentHashMap<>();
+        private final BlockingQueue<Frame> outbound = new ArrayBlockingQueue<>(128);
+        private final AgentRateLimiter messageRateLimiter = new AgentRateLimiter(120, 2d);
         private volatile boolean open = true;
+        private volatile boolean closeAfterDrain;
+        private Thread writerThread;
 
         private Client(Socket socket, InputStream input, OutputStream output) {
             this.socket = socket;
             this.input = input;
             this.output = output;
+        }
+
+        private void startWriter() {
+            writerThread = new Thread(this::writeLoop, "mlogly-agent-ws-writer");
+            writerThread.setDaemon(true);
+            writerThread.start();
+        }
+
+        private void writeLoop() {
+            try {
+                while (open && !closed) {
+                    Frame frame = outbound.poll(1, TimeUnit.SECONDS);
+                    if (frame != null) sendFrame(frame.opcode, frame.payload);
+                    if (closeAfterDrain && outbound.isEmpty()) {
+                        close();
+                        return;
+                    }
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                close();
+            }
         }
 
         private void readLoop() throws IOException {
@@ -352,6 +381,12 @@ public final class AgentWebSocketServer implements AutoCloseable {
             try {
                 Map<String, Object> request = AgentJson.parseObject(message);
                 requestId = request.get("requestId") instanceof String id ? id : "";
+                AgentRateLimiter.Decision rate = messageRateLimiter.acquire("client");
+                if (!rate.allowed()) {
+                    sendError(requestId, "RATE_LIMITED", "WebSocket message rate limit exceeded", true,
+                        AgentJson.object("retryAfterMs", rate.retryAfterMs()));
+                    return;
+                }
                 if (!AgentApiV1.API_VERSION.equals(request.get("apiVersion"))) {
                     sendError(requestId, "UNSUPPORTED_API_VERSION", "Supported API version is 1.0");
                     return;
@@ -461,12 +496,23 @@ public final class AgentWebSocketServer implements AutoCloseable {
         }
 
         private void sendError(String requestId, String code, String message) {
+            sendError(requestId, code, message, false, Map.of());
+        }
+
+        private void sendError(String requestId, String code, String message, boolean retryable,
+                               Map<String, Object> details) {
+            Map<String, Object> error = AgentJson.object(
+                "code", code,
+                "message", message,
+                "retryable", retryable
+            );
+            if (!details.isEmpty()) error.put("details", details);
             sendText(AgentJson.stringify(AgentJson.object(
                 "apiVersion", AgentApiV1.API_VERSION,
                 "requestId", requestId,
                 "status", "error",
                 "payload", null,
-                "error", AgentJson.object("code", code, "message", message, "retryable", false),
+                "error", error,
                 "meta", AgentJson.object("providerId", AgentHttpServer.PROVIDER_ID,
                     "modVersion", AgentHttpServer.PROVIDER_VERSION)
             )));
@@ -483,7 +529,32 @@ public final class AgentWebSocketServer implements AutoCloseable {
         }
 
         private void sendText(String message) {
-            sendFrame(0x1, message.getBytes(StandardCharsets.UTF_8));
+            enqueueFrame(0x1, message.getBytes(StandardCharsets.UTF_8));
+        }
+
+        private void enqueueFrame(int opcode, byte[] payload) {
+            if (!open) return;
+            if (outbound.offer(new Frame(opcode, payload))) return;
+
+            // Do not block the publisher on a slow client. Discard its stale queue,
+            // report an explicit retryable backpressure error, then close the connection.
+            outbound.clear();
+            Map<String, Object> backpressure = AgentJson.object(
+                "apiVersion", AgentApiV1.API_VERSION,
+                "status", "error",
+                "payload", null,
+                "error", AgentJson.object(
+                    "code", "BACKPRESSURE",
+                    "message", "The WebSocket client is not consuming events quickly enough",
+                    "retryable", true,
+                    "details", AgentJson.object("retryAfterMs", 250)
+                ),
+                "meta", AgentJson.object("providerId", AgentHttpServer.PROVIDER_ID,
+                    "modVersion", AgentHttpServer.PROVIDER_VERSION)
+            );
+            outbound.offer(new Frame(0x1, AgentJson.stringify(backpressure).getBytes(StandardCharsets.UTF_8)));
+            closeAfterDrain = true;
+            publisher.schedule(this::close, 2, TimeUnit.SECONDS);
         }
 
         private synchronized void sendFrame(int opcode, byte[] payload) {
@@ -520,8 +591,10 @@ public final class AgentWebSocketServer implements AutoCloseable {
             if (!open) return;
             open = false;
             subscriptions.clear();
+            outbound.clear();
             clients.remove(socket);
             closeSocket(socket);
+            if (writerThread != null && writerThread != Thread.currentThread()) writerThread.interrupt();
         }
     }
 
