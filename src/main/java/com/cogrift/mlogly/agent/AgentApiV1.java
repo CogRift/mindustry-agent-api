@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -93,6 +94,10 @@ public final class AgentApiV1 {
             }
             if (operation.equals("core.getOperationStatus")) {
                 return operationStatus(requestId, payload);
+            }
+
+            if (!supportedOperation(operation)) {
+                throw new ApiException("UNSUPPORTED_OP", "Unknown operation: " + operation, 404, false);
             }
 
             boolean mutation = isMutation(operation, payload);
@@ -539,10 +544,13 @@ public final class AgentApiV1 {
             type == int.class || type == Integer.class ? "integer" :
             type == float.class || type == Float.class || type == double.class || type == Double.class ? "number" :
             "native";
+        Object jsonDefault = defaultValue == null || defaultValue instanceof String
+            || defaultValue instanceof Number || defaultValue instanceof Boolean
+            ? defaultValue : String.valueOf(defaultValue);
         return AgentJson.object(
             "name", field.getName(),
             "type", argumentType,
-            "defaultValue", defaultValue
+            "defaultValue", jsonDefault
         );
     }
 
@@ -883,6 +891,19 @@ public final class AgentApiV1 {
         );
     }
 
+    private static boolean supportedOperation(String operation) {
+        return Set.of(
+            "core.ping", "core.getCapabilities", "core.getVersion", "core.getOperationStatus",
+            "processors.list", "processors.getState", "processors.getVars", "processors.setVar",
+            "processors.pause", "processors.resume", "processors.restart", "processors.stop",
+            "commands.listCommands", "commands.getCommandArgs", "commands.validateCommand",
+            "memory.readCell", "memory.writeCell", "memory.readBank", "memory.writeBank",
+            "objects.getState", "objects.setState",
+            "debug.createSession", "debug.getState", "debug.getTrace",
+            "build.buildBlock"
+        ).contains(operation);
+    }
+
     private static boolean isMutation(String operation, Map<String, Object> payload) {
         return switch (operation) {
             case "processors.setVar", "processors.pause", "processors.resume", "processors.restart", "processors.stop",
@@ -903,10 +924,6 @@ public final class AgentApiV1 {
         int end = 0;
         while (end < trimmed.length() && !Character.isWhitespace(trimmed.charAt(end))) end++;
         return trimmed.substring(0, end).toLowerCase(Locale.ROOT);
-    }
-
-    private static Object findObjectPlaceholder() {
-        return null;
     }
 
     private Response ok(String requestId, Map<String, Object> payload) {
