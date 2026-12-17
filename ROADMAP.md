@@ -1,6 +1,6 @@
 # Mlogly Roadmap
 
-Этапы описывают зависимости и критерии выхода, не календарные обещания. Разработка базового Mindustry-мода и его автоматическая проверка начинаются вместе с реализацией; финальным остаётся подключение/модификация встроенного Logic Editor и выпуск интегрированного мода.
+Этапы описывают зависимости и критерии выхода, не календарные обещания. Разработка базового Mindustry-мода, provider core и его автоматическая проверка начинаются вместе с реализацией; финальным остаётся подключение/модификация встроенного Logic Editor и выпуск интегрированного мода. Перед первым implementation PR используется [стартовый checklist](docs/implementation/start-here.md) и заполняется [Mindustry target profile](docs/mindustry/target-profile.md).
 
 ## Phase 0 — Architecture baseline
 - Утвердить Task / Task Instance / Task-bound Worker model, static Worker exclusivity, dynamic same-Task multiplexing, threadCount, Yield и правила split.
@@ -15,7 +15,8 @@
 
 **С первого дня реализации:** начать разработку базового Mindustry-мода и его автоматического test harness. Это не требует ждать финального этапа модификации встроенного редактора.
 
-- Создать минимальный загружаемый game-side mod core, version handshake, capability discovery и тестовые endpoints/providers для Agent API и command registry.
+- Зафиксировать точный Mindustry target/build/toolchain в `docs/mindustry/target-profile.md` и создать воспроизводимые mod build/test команды, запускаемые в CI.
+- Создать минимальный загружаемый game-side mod/provider core без изменения встроенного Logic Editor; начать version handshake, capability discovery и тестовые endpoints/providers для Agent API и command registry.
 - Настроить headless/integration test runner для выбранной версии Mindustry и отдельный набор unit/contract/property tests для модовых компонентов.
 - На каждом изменении многократно автоматически прогонять регрессионные сценарии: загрузка/выгрузка мода, версии и capabilities, command schema, processor discovery/control, Cell/Bank inventory/read/write, object access, Agent API, permissions, disconnect/reconnect, stale events и error paths.
 - Добавить стресс- и негативные проверки: повреждённые/неподдерживаемые данные, неверные индексы/границы, недоступные links, повторные команды, задержки/потери событий, переподключения, несколько processors и длительные запуски.

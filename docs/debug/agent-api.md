@@ -100,11 +100,11 @@ The client calls `core.getCapabilities` before using optional operations. The re
 - `supportedVersions[]`;
 - `namespaces` mapping each namespace to operation IDs and request/response schema references;
 - `limits`, including `maxTraceEvents`, `maxBulkRead`, `maxTimeoutMs` and `idempotencyTtlMs`;
-- processor kinds/capabilities;
+- processor kinds and capabilities actually exposed by the active game/provider;
 - `gameVersion`, `modVersion`, provider identity and schema revision;
-- target capabilities such as `clock.second.monotonic-wall` and per-processor `processor.yield`.
+- optional descriptive runtime-clock metadata, if exposed by the provider. When present, it describes rather than changes the language contract and identifies `@second` as a simulation clock with game-tick granularity that pauses with simulation.
 
-A target implementing Mlogly wait semantics must advertise `clock.second.monotonic-wall` and each supported processor profile must advertise `processor.yield`. A target without it is incompatible with the language wait contract and returns/raises `CLOCK_SOURCE_NOT_WALLCLOCK`; the client must not silently substitute vanilla simulation-time `@second`. Cached capabilities are invalidated on provider/game/mod/schema changes, including `core.versionChanged`.
+The Agent API does not impose a separate wall-clock source or a target-specific Yield instruction. Mlogly waits use vanilla simulation-time `@second`; compiler-generated Yield uses ordinary vanilla MLOG control flow. The provider's capability list describes optional API/provider operations and actual game/processor features only; it does not redefine language execution semantics. A provider must not reject an otherwise compatible target because it lacks a wall-clock timer or a special Yield instruction. Cached capabilities are invalidated on provider/game/mod/schema changes, including `core.versionChanged`.
 
 ### Idempotency, timeouts and retry
 

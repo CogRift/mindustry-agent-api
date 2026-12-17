@@ -14,4 +14,4 @@ Embedded tables inevitably drift when game or mods change commands, values or se
 - Compile-only validation — insufficient for world/context-dependent rules.
 
 ## Cost/risk
-Live discovery depends on the later game integration provider. Offline editing uses stale/unverified cache only.
+Live discovery is supplied incrementally by the base game-side provider core introduced in Phase 1; modification of the built-in Logic Editor remains the final integration phase. Offline editing may use a stale/unverified cache, which cannot certify deployment.

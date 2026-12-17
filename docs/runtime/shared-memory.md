@@ -1,5 +1,7 @@
 # Shared memory: cell and bank
 
+**Status split:** logical ownership and the separation between static Task data regions and dynamic continuation frames are ACCEPTED by ADR-0016. The concrete allocator layouts below remain PROPOSED until their ABI, bounds, initialization and lifetime rules pass the required tests.
+
 ## Физические ёмкости
 
 - Memory Cell: 64 числовых позиции, индексы 0–63.
@@ -84,7 +86,7 @@ Shared records use fixed schemas and explicit owner. Multi-position records incl
 MLOG memory is numeric. Native Object references are never stored as pointers.
 
 
-## Static Task data allocator — PROPOSED
+## Static Task data allocator ABI — PROPOSED
 
 Static Task data is separate from dynamic continuation frames.
 

@@ -10,7 +10,7 @@ The IDE must integrate with a game-side Agent through a stable protocol while tr
 
 - Requests, responses and events use a common versioned envelope with apiVersion, requestId, namespace-qualified op/event, payload and metadata.
 - API operations are grouped under core, processors, commands, memory, objects, debug and build namespaces.
-- core.getCapabilities advertises supported versions, operation names, limits, game/mod versions and provider schema.
+- core.getCapabilities advertises supported versions, operation names, limits, game/mod versions and provider schema. It describes actual provider/game capabilities; it does not require a wall-clock `@second` source or a special processor-yield instruction. Language wait/Yield semantics remain governed by ADR-0011.
 - HTTP/JSON is the MVP request/response transport; WebSocket carries events/subscriptions using the same API version.
 - Every mutation requires idempotencyKey. Mutation timeout is ambiguous and must be resolved using operation status before retry.
 - Events carry monotonic sequence numbers; gaps and backpressure are explicit.
