@@ -519,7 +519,7 @@ public final class AgentApiV1 {
             "source", "mindustry-v160.5",
             "sourceClass", type.getName(),
             "displayName", statement.name(),
-            "category", category == null ? "unknown" : category.name(),
+            "category", category == null ? "unknown" : category.name,
             "privileged", statement.privileged(),
             "nonPrivileged", statement.nonPrivileged(),
             "schemaAvailable", true,
