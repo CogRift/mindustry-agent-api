@@ -223,14 +223,14 @@ public final class AgentWebSocketServer implements AutoCloseable {
             int value = input.read();
             if (value < 0) return null;
             bytes.write(value);
-            if ((matched == 0 && value == '\\r') ||
-                (matched == 1 && value == '\\n') ||
-                (matched == 2 && value == '\\r') ||
-                (matched == 3 && value == '\\n')) {
+            if ((matched == 0 && value == '\r') ||
+                (matched == 1 && value == '\n') ||
+                (matched == 2 && value == '\r') ||
+                (matched == 3 && value == '\n')) {
                 matched++;
                 if (matched == 4) break;
             } else {
-                matched = value == '\\r' ? 1 : 0;
+                matched = value == '\r' ? 1 : 0;
             }
         }
         if (matched != 4 || bytes.size() > MAX_HEADER_BYTES) return null;
