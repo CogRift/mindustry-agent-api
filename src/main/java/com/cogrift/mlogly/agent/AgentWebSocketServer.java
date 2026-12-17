@@ -133,7 +133,7 @@ public final class AgentWebSocketServer implements AutoCloseable {
             }
 
             String requestLine = headers.get(":request");
-            if (requestLine == null || !requestLine.matches("GET " + PATH + " HTTP/1\\\\.[01]")) {
+            if (requestLine == null || !requestLine.matches("GET " + PATH + " HTTP/1\\.[01]")) {
                 reject(socket, 404, "Not Found");
                 return;
             }
@@ -236,7 +236,7 @@ public final class AgentWebSocketServer implements AutoCloseable {
         if (matched != 4 || bytes.size() > MAX_HEADER_BYTES) return null;
 
         String raw = bytes.toString(StandardCharsets.US_ASCII);
-        String[] lines = raw.split("\\\\r\\\\n");
+        String[] lines = raw.split("\\r\\n");
         if (lines.length < 2) return null;
         Map<String, String> headers = new HashMap<>();
         headers.put(":request", lines[0]);
