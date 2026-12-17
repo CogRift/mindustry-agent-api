@@ -50,13 +50,13 @@ Mindustry v160.5 does not expose a public per-instruction observer through the v
 
 ## Explicitly not implemented in this candidate
 
-- WebSocket event transport, push subscriptions, unsubscribe, server event retention and reconnect replay.
+- Durable event retention/replay across provider restarts; current 5000-event ring is in-memory only.
 - Per-instruction trace instrumentation or exact instruction history.
 - Rich typed schemas and authoritative semantic validators for every mod-defined MLOG parser.
 - Full object-property catalog and mutation beyond `Building.enabled`.
 - A full structured program representation/patch API; `buildBlock` currently accepts source text and preserves existing links.
-- A persisted operation journal across provider restarts.
-- Persistent session and operation state across provider restarts.
+- Persistent operation and session state across provider restarts.
+- Explicit WebSocket backpressure/rate-limit signaling and delivery guarantees for slow clients.
 - The built-in Logic Editor bridge and editor UI modifications.
 - Compiler, RTOS, Worker orchestration, VFS/IDE and firmware pipeline.
 
