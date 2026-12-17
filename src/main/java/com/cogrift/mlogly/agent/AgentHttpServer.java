@@ -34,6 +34,7 @@ public final class AgentHttpServer implements AutoCloseable {
     private final AgentSessionStore sessions;
     private final AgentWebSocketServer webSocketServer;
     private final AgentApiV1 agentApi;
+    private final AgentRateLimiter rateLimiter = new AgentRateLimiter(60, 1d);
 
     public AgentHttpServer(int port, String token, GameIdentity game) throws IOException {
         this(port, token, game, new AgentTraceBuffer());
@@ -97,6 +98,8 @@ public final class AgentHttpServer implements AutoCloseable {
                 return;
             }
 
+            if (!allowRequest(exchange)) return;
+
             if ((API_PREFIX + "/health").equals(path)) {
                 send(exchange, 200, healthJson());
             } else if ((API_PREFIX + "/capabilities").equals(path)) {
@@ -149,6 +152,8 @@ public final class AgentHttpServer implements AutoCloseable {
             return;
         }
 
+        if (!allowRequest(exchange)) return;
+
         String contentType = exchange.getRequestHeaders().getFirst("Content-Type");
         if (contentType == null || !contentType.toLowerCase(Locale.ROOT).startsWith("application/json")) {
             send(exchange, 415, error("UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json"));
@@ -172,6 +177,25 @@ public final class AgentHttpServer implements AutoCloseable {
 
         AgentApiV1.Response response = agentApi.handle(new String(body, StandardCharsets.UTF_8));
         send(exchange, response.httpStatus(), response.json());
+    }
+
+    private boolean allowRequest(HttpExchange exchange) throws IOException {
+        String peer = exchange.getRemoteAddress().getAddress().getHostAddress();
+        AgentRateLimiter.Decision decision = rateLimiter.acquire(peer);
+        if (decision.allowed()) return true;
+
+        long retryAfterMs = decision.retryAfterMs();
+        exchange.getResponseHeaders().set("Retry-After", Long.toString(Math.max(1L, (retryAfterMs + 999L) / 1000L)));
+        Map<String, Object> response = AgentJson.object(
+            "error", AgentJson.object(
+                "code", "RATE_LIMITED",
+                "message", "The local Agent API request rate limit was exceeded",
+                "retryable", true,
+                "details", AgentJson.object("retryAfterMs", retryAfterMs)
+            )
+        );
+        send(exchange, 429, AgentJson.stringify(response));
+        return false;
     }
 
     private static long parseContentLength(String value) {
@@ -243,6 +267,7 @@ public final class AgentHttpServer implements AutoCloseable {
             + "\"capabilities\":[\"core.ping\",\"core.getCapabilities\"],"
             + "\"transports\":[\"http-json\",\"websocket\"],"
             + "\"events\":{\"websocketEndpoint\":" + quote(webSocketServer.url()) + ",\"coverage\":\"sampled\"},"
+            + "\"rateLimit\":{\"capacity\":60,\"refillPerSecond\":1,\"retryHeader\":\"Retry-After\"},"
             + "\"security\":{"
                 + "\"authentication\":\"bearer\","
                 + "\"bindAddress\":\"127.0.0.1\","
