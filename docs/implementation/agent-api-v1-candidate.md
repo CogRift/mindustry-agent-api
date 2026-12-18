@@ -62,3 +62,5 @@ Mindustry v160.5 does not expose a public per-instruction observer through the v
 - Compiler, RTOS, Worker orchestration, VFS/IDE and firmware pipeline.
 
 These are release blockers for the final ROADMAP exit; they are not hidden by capability advertising.
+
+The headless smoke test creates a dedicated native world fixture (Micro Processor, Logic Processor, Memory Cell and Memory Bank) only when MLOGLY_TEST_FIXTURES=1. It exercises real processor discovery/state/topology/variables/lifecycle, linked memory read/write and bounds/permission errors, optimistic object mutation, native assembler build and patch preview/commit, and sampled debug trace. The fixture command is not exposed as an Agent API operation.

@@ -930,7 +930,10 @@ public final class AgentApiV1 {
         if (!(target instanceof MemoryBlock.MemoryBuild memory)) {
             throw new ApiException("MEMORY_NOT_FOUND", "The selected link/ID is not a valid memory block", 404, false);
         }
-        if (!processor.validLink(memory)) throw new ApiException("LINK_NOT_AVAILABLE", "The memory block is not a valid link for this processor", 403, false);
+        if (!processor.validLink(memory) || !hasConfiguredMemoryLink(processor, memory)) {
+            throw new ApiException("LINK_NOT_AVAILABLE",
+                "The memory block is not linked to this processor", 403, false);
+        }
 
         int capacity = ((MemoryBlock) memory.block).memoryCapacity;
         if (capacity != expectedCapacity) {
@@ -941,6 +944,14 @@ public final class AgentApiV1 {
             throw new ApiException("PERMISSION_DENIED", "The processor cannot access this memory block", 403, false);
         }
         return memory;
+    }
+
+    private static boolean hasConfiguredMemoryLink(LogicBlock.LogicBuild processor, MemoryBlock.MemoryBuild memory) {
+        for (LogicBlock.LogicLink link : processor.links) {
+            if (!link.valid || link.x != memory.tileX() || link.y != memory.tileY()) continue;
+            if (link.lastBuild == null || link.lastBuild == memory) return true;
+        }
+        return false;
     }
 
     private Map<String, Object> objectState(Map<String, Object> payload) {
@@ -1197,6 +1208,7 @@ public final class AgentApiV1 {
                 "processorId", processor.id,
                 "previousProgramRevision", currentRevision,
                 "programRevision", sha256(patch.source()),
+                "previewSource", commit ? null : patch.source(),
                 "originalLineCount", patch.originalLineCount(),
                 "resultingLineCount", patch.resultingLineCount(),
                 "insertedLineCount", patch.insertedLineCount(),
@@ -1217,6 +1229,7 @@ public final class AgentApiV1 {
             "processorId", processor.id,
             "previousProgramRevision", currentRevision,
             "programRevision", sha256(finalCode),
+            "previewSource", commit ? null : patch.source(),
             "originalLineCount", patch.originalLineCount(),
             "resultingLineCount", patch.resultingLineCount(),
             "insertedLineCount", patch.insertedLineCount(),

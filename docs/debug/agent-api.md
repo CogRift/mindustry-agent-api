@@ -164,7 +164,7 @@ Stop terminates execution but does not imply clearing memory. Pause suspends acc
 
 ### Structured program patches
 
-`build.patchProgram` applies a bounded list of line edits to a processor program. Payload:
+`build.patchProgram` applies a bounded list of line edits to a processor program. Patch previews include `previewSource` so clients can inspect the complete resulting program before commit. Payload:
 
 - `processorId`, `expectedProgramRevision`
 - `edits[]` entries: `startLine` (0-based), `deleteLineCount`, `insertText`
