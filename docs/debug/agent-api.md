@@ -87,7 +87,7 @@ Event sequence is monotonically increasing within its stream/subscription. A seq
 | `memory` | `readCell`, `writeCell`, `readBank`, `writeBank` | `bulkRead`, `bulkWrite`, `watchMemory`, `unwatchMemory` |
 | `objects` | `getState`, `setState` for provider-exposed fields | property discovery and revision inspection |
 | `debug` | `createSession`, `getState`, `getTrace` | `subscribeTrace`, `unsubscribeTrace`, `setBreakpoint` |
-| `build` | `buildBlock` | `destroyBlock`, `buildProgram`, `patchProgram` |
+| `build` | `buildBlock`, `patchProgram` | `destroyBlock`, `buildProgram`, `patchProgram` |
 | `schematics` | `inspectBase64`, `importBase64`, `exportBase64` | selection preview, batch import/export |
 
 Namespace-qualified operation IDs use `<namespace>.<operation>`, for example `commands.validateCommand` or `memory.readCell`. The table defines namespaces and operation families; the versioned API registry supplies exact payload schemas and permission requirements.
@@ -150,6 +150,16 @@ Object operations declare object identity, field/property and expected revision.
 ### Processor control
 
 Stop terminates execution but does not imply clearing memory. Pause suspends according to game-side capability; restart follows actual game semantics. API reports observed status only after game confirms it.
+
+### Structured program patches
+
+`build.patchProgram` applies a bounded list of line edits to a processor program. Payload:
+
+- `processorId`, `expectedProgramRevision`
+- `edits[]` entries: `startLine` (0-based), `deleteLineCount`, `insertText`
+- optional `commit` (defaults to `false`)
+
+Edits are interpreted against the original source, must be non-overlapping and have unique insertion points, and are applied bottom-up. The patcher preserves the source newline convention and final-newline bit. The resulting source is reassembled with Mindustry's active processor privilege level. Preview never changes processor state; `commit=true` requires an idempotency key and performs optimistic revision checking. Limits: 256 edits, 10,000 lines and the provider's 100,000-character source ceiling.
 
 ### Build block/program
 

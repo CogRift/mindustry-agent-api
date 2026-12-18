@@ -24,7 +24,7 @@
 | memory | `readCell`, `writeCell`, `readBank`, `writeBank` |
 | objects | `getState`, `setState` (currently only `Building.enabled`) |
 | debug | `createSession`, `getState`, `getTrace`; WebSocket: `subscribeTrace`, `subscribeState`, `unsubscribeTrace`, `unsubscribeState` |
-| build | `buildBlock` (preview by default; mutation requires explicit commit and expected revision) |
+| build | `buildBlock`, `patchProgram` (preview-first, optimistic revisions, idempotent commit) |
 | schematics | `inspectBase64`, `importBase64`, `exportBase64` (native `.msch`, bounded, preview-first, explicit/idempotent commit) |
 
 All world-facing operations are marshalled onto the Mindustry application thread. The HTTP handler does not access mutable processor/world state directly.

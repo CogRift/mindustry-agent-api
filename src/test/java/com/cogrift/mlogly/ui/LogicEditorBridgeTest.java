@@ -1,10 +1,27 @@
 package com.cogrift.mlogly.ui;
 
+import mindustry.Vars;
+import mindustry.logic.GlobalVars;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class LogicEditorBridgeTest {
+    private GlobalVars previousLogicVars;
+
+    @BeforeEach
+    void initializeAssemblerGlobals() {
+        previousLogicVars = Vars.logicVars;
+        Vars.logicVars = new GlobalVars();
+    }
+
+    @AfterEach
+    void restoreAssemblerGlobals() {
+        Vars.logicVars = previousLogicVars;
+    }
+
     @Test
     void validatesProgramUsingMindustryNativeAssembler() {
         LogicEditorBridge.Validation result = LogicEditorBridge.validate("set mlogly_value 1", false);

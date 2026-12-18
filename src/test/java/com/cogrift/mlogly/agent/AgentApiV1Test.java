@@ -37,6 +37,9 @@ class AgentApiV1Test {
         assertTrue(((java.util.List<?>) namespaces.get("schematics")).contains("schematics.inspectBase64"));
         assertTrue(((java.util.List<?>) namespaces.get("schematics")).contains("schematics.importBase64"));
         assertTrue(((java.util.List<?>) namespaces.get("schematics")).contains("schematics.exportBase64"));
+        assertTrue(((java.util.List<?>) namespaces.get("build")).contains("build.patchProgram"));
+        Map<?, ?> limits = (Map<?, ?>) payload.get("limits");
+        assertEquals(256, limits.get("maxProgramPatchEdits"));
         Map<?, ?> limits = (Map<?, ?>) payload.get("limits");
         assertEquals(128 * 128, limits.get("maxSchematicTiles"));
         assertEquals(64, limits.get("maxSchematicExportDimension"));

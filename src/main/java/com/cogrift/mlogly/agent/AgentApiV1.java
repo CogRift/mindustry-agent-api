@@ -260,6 +260,7 @@ public final class AgentApiV1 {
             case "debug.getState" -> debugState(payload);
             case "debug.getTrace" -> getTrace(payload);
             case "build.buildBlock" -> buildBlock(payload);
+            case "build.patchProgram" -> patchProgram(payload);
             case "schematics.inspectBase64" -> inspectSchematicBase64(payload);
             case "schematics.importBase64" -> importSchematicBase64(payload);
             case "schematics.exportBase64" -> exportSchematicBase64(payload);
@@ -278,7 +279,7 @@ public final class AgentApiV1 {
         namespaces.put("objects", List.of("objects.getState", "objects.setState"));
         namespaces.put("debug", List.of("debug.createSession", "debug.getState", "debug.getTrace",
             "debug.subscribeTrace", "debug.subscribeState", "debug.unsubscribeTrace", "debug.unsubscribeState"));
-        namespaces.put("build", List.of("build.buildBlock"));
+        namespaces.put("build", List.of("build.buildBlock", "build.patchProgram"));
         namespaces.put("schematics", List.of("schematics.inspectBase64", "schematics.importBase64", "schematics.exportBase64"));
 
         refreshCommandSchemaHash();
@@ -289,6 +290,8 @@ public final class AgentApiV1 {
             "limits", AgentJson.object(
                 "maxRequestBytes", 1_048_576,
                 "maxCodeChars", MAX_CODE_CHARS,
+                "maxProgramPatchEdits", ProgramPatchEngine.MAX_EDITS,
+                "maxProgramLines", ProgramPatchEngine.MAX_LINES,
                 "maxSchematicBase64Chars", SchematicBase64Support.MAX_BASE64_CHARS,
                 "maxSchematicTiles", SchematicBase64Support.MAX_TILES,
                 "maxSchematicImportDimension", SchematicBase64Support.MAX_DIMENSION,
@@ -1033,6 +1036,92 @@ public final class AgentApiV1 {
         );
     }
 
+    private Map<String, Object> patchProgram(Map<String, Object> payload) {
+        LogicBlock.LogicBuild processor = requireProcessor(payload);
+        String currentCode = processor.code == null ? "" : processor.code;
+        String currentRevision = sha256(currentCode);
+        String expectedRevision = requiredText(payload.get("expectedProgramRevision"), "expectedProgramRevision");
+        if (!currentRevision.equals(expectedRevision)) {
+            throw new ApiException("STALE_PROGRAM_REVISION",
+                "Processor program changed since it was read", 409, false,
+                AgentJson.object("expectedProgramRevision", expectedRevision,
+                    "actualProgramRevision", currentRevision));
+        }
+        if (payload.containsKey("commit") && !(payload.get("commit") instanceof Boolean)) {
+            throw new ApiException("INVALID_REQUEST", "commit must be a boolean", 400, false);
+        }
+        boolean commit = payload.get("commit") instanceof Boolean enabled && enabled;
+        Object editsValue = payload.get("edits");
+        if (!(editsValue instanceof List<?> rawEdits)) {
+            throw new ApiException("INVALID_PATCH", "edits must be an array", 400, false);
+        }
+
+        List<ProgramPatchEngine.Edit> edits = new ArrayList<>(rawEdits.size());
+        try {
+            for (int i = 0; i < rawEdits.size(); i++) {
+                Object raw = rawEdits.get(i);
+                if (!(raw instanceof Map<?, ?> edit)) {
+                    throw new IllegalArgumentException("edits[" + i + "] must be an object");
+                }
+                Object insert = edit.get("insertText");
+                if (!(insert instanceof String insertText)) {
+                    throw new IllegalArgumentException("edits[" + i + "].insertText must be a string");
+                }
+                int startLine = requiredInt(edit.get("startLine"), "edits[" + i + "].startLine");
+                int deleteLineCount = requiredInt(edit.get("deleteLineCount"), "edits[" + i + "].deleteLineCount");
+                edits.add(new ProgramPatchEngine.Edit(startLine, deleteLineCount, insertText));
+            }
+        } catch (IllegalArgumentException invalid) {
+            throw new ApiException("INVALID_PATCH", invalid.getMessage(), 400, false);
+        }
+
+        ProgramPatchEngine.Result patch;
+        try {
+            patch = ProgramPatchEngine.apply(currentCode, edits);
+        } catch (IllegalArgumentException invalid) {
+            throw new ApiException("INVALID_PATCH", invalid.getMessage(), 400, false);
+        }
+        if (patch.source().length() > MAX_CODE_CHARS) {
+            throw new ApiException("CODE_TOO_LARGE", "Patched MLOG source exceeds maxCodeChars", 413, false);
+        }
+
+        Map<String, Object> validation = validateCode(patch.source(), processor.block.privileged);
+        if (!Boolean.TRUE.equals(validation.get("valid"))) {
+            return AgentJson.object(
+                "accepted", false,
+                "committed", false,
+                "processorId", processor.id,
+                "previousProgramRevision", currentRevision,
+                "programRevision", sha256(patch.source()),
+                "originalLineCount", patch.originalLineCount(),
+                "resultingLineCount", patch.resultingLineCount(),
+                "insertedLineCount", patch.insertedLineCount(),
+                "deletedLineCount", patch.deletedLineCount(),
+                "instructionCount", validation.get("instructionCount"),
+                "diagnostics", validation.get("diagnostics")
+            );
+        }
+
+        if (commit && patch.changed()) {
+            processor.updateCode(patch.source());
+        }
+        String finalCode = commit ? processor.code : patch.source();
+        return AgentJson.object(
+            "accepted", true,
+            "committed", commit && patch.changed(),
+            "changed", patch.changed(),
+            "processorId", processor.id,
+            "previousProgramRevision", currentRevision,
+            "programRevision", sha256(finalCode),
+            "originalLineCount", patch.originalLineCount(),
+            "resultingLineCount", patch.resultingLineCount(),
+            "insertedLineCount", patch.insertedLineCount(),
+            "deletedLineCount", patch.deletedLineCount(),
+            "instructionCount", validation.get("instructionCount"),
+            "diagnostics", validation.get("diagnostics")
+        );
+    }
+
     private Map<String, Object> inspectSchematicBase64(Map<String, Object> payload) {
         Schematic schematic = decodeSchematic(payload);
         Map<String, Object> result = new LinkedHashMap<>(SchematicBase64Support.metadata(schematic));
@@ -1267,7 +1356,7 @@ public final class AgentApiV1 {
             "memory.readCell", "memory.writeCell", "memory.readBank", "memory.writeBank",
             "objects.getState", "objects.setState",
             "debug.createSession", "debug.getState", "debug.getTrace",
-            "build.buildBlock",
+            "build.buildBlock", "build.patchProgram",
             "schematics.inspectBase64", "schematics.importBase64", "schematics.exportBase64"
         ).contains(operation);
     }
@@ -1276,7 +1365,8 @@ public final class AgentApiV1 {
         return switch (operation) {
             case "processors.setVar", "processors.pause", "processors.resume", "processors.restart", "processors.stop",
                  "memory.writeCell", "memory.writeBank", "objects.setState" -> true;
-            case "build.buildBlock", "schematics.importBase64" -> payload.get("commit") instanceof Boolean commit && commit;
+            case "build.buildBlock", "build.patchProgram", "schematics.importBase64" ->
+                payload.get("commit") instanceof Boolean commit && commit;
             default -> false;
         };
     }
