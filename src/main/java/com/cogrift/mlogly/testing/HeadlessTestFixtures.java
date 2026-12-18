@@ -16,6 +16,7 @@ public final class HeadlessTestFixtures {
 
     public static Fixture createProcessorMemoryWorld() {
         Vars.world.loadGenerator(16, 16, tiles -> {
+            tiles.fill();
             for (int x = 0; x < 16; x++) {
                 for (int y = 0; y < 16; y++) {
                     tiles.get(x, y).setFloor((mindustry.world.blocks.environment.Floor) Blocks.stone);
