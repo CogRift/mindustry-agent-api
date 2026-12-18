@@ -255,6 +255,7 @@ public final class AgentApiV1 {
             case "memory.readBank" -> readMemory(payload, 512);
             case "memory.writeBank" -> writeMemory(payload, 512);
             case "objects.getState" -> objectState(payload);
+            case "objects.getSchema" -> objectSchema(payload);
             case "objects.setState" -> setObjectState(payload);
             case "debug.createSession" -> createDebugSession();
             case "debug.getState" -> debugState(payload);
@@ -276,7 +277,7 @@ public final class AgentApiV1 {
             "processors.resume", "processors.restart", "processors.stop"));
         namespaces.put("commands", List.of("commands.listCommands", "commands.getCommandArgs", "commands.validateCommand"));
         namespaces.put("memory", List.of("memory.readCell", "memory.writeCell", "memory.readBank", "memory.writeBank"));
-        namespaces.put("objects", List.of("objects.getState", "objects.setState"));
+        namespaces.put("objects", List.of("objects.getState", "objects.getSchema", "objects.setState"));
         namespaces.put("debug", List.of("debug.createSession", "debug.getState", "debug.getTrace",
             "debug.subscribeTrace", "debug.subscribeState", "debug.unsubscribeTrace", "debug.unsubscribeState"));
         namespaces.put("build", List.of("build.buildBlock", "build.patchProgram"));
@@ -286,6 +287,7 @@ public final class AgentApiV1 {
         return AgentJson.object(
             "supportedVersions", List.of(API_VERSION),
             "namespaces", namespaces,
+            "objectSchemaRevisions", ObjectPropertyCatalog.revisions(),
             "transports", webSocketUrl == null ? List.of("http-json") : List.of("http-json", "websocket"),
             "limits", AgentJson.object(
                 "maxRequestBytes", 1_048_576,
@@ -293,6 +295,7 @@ public final class AgentApiV1 {
                 "maxProgramPatchEdits", ProgramPatchEngine.MAX_EDITS,
                 "maxProgramLines", ProgramPatchEngine.MAX_LINES,
                 "maxSchematicBase64Chars", SchematicBase64Support.MAX_BASE64_CHARS,
+                "maxSchematicDecompressedBytes", SchematicBase64Support.MAX_DECOMPRESSED_BYTES,
                 "maxSchematicTiles", SchematicBase64Support.MAX_TILES,
                 "maxSchematicImportDimension", SchematicBase64Support.MAX_DIMENSION,
                 "maxSchematicExportDimension", MAX_SCHEMATIC_EXPORT_DIMENSION,
@@ -344,7 +347,8 @@ public final class AgentApiV1 {
                 "buildModifier", game.buildModifier(),
                 "commitHash", game.commitHash()
             ),
-            "schemaRevision", commandSchemaRevision()
+            "schemaRevision", commandSchemaRevision(),
+            "objectSchemaRevisions", ObjectPropertyCatalog.revisions()
         );
     }
 
@@ -867,13 +871,30 @@ public final class AgentApiV1 {
         throw new ApiException("OBJECT_NOT_FOUND", "The requested exposed object is not available", 404, false);
     }
 
+    private Map<String, Object> objectSchema(Map<String, Object> payload) {
+        String objectType = optionalText(payload.get("objectType")).strip().toLowerCase(Locale.ROOT);
+        if (objectType.isEmpty() && payload.get("objectId") != null) {
+            Object object = findObject(requiredText(payload.get("objectId"), "objectId"));
+            if (object instanceof Building) objectType = "building";
+            else if (object instanceof Unit) objectType = "unit";
+            else throw new ApiException("OBJECT_NOT_FOUND",
+                "A live supported objectId or objectType is required", 404, false);
+        }
+        if (!objectType.equals("building") && !objectType.equals("unit")) {
+            throw new ApiException("INVALID_OBJECT_TYPE", "objectType must be building or unit", 400, false);
+        }
+        return new LinkedHashMap<>(ObjectPropertyCatalog.schema(objectType));
+    }
+
     private Map<String, Object> setObjectState(Map<String, Object> payload) {
         Object object = findObject(requiredText(payload.get("objectId"), "objectId"));
         if (!(object instanceof Building building) || !building.isValid()) {
             throw new ApiException("OBJECT_NOT_FOUND", "Only a live Building object can be changed", 404, false);
         }
         String property = requiredText(payload.get("property"), "property");
-        if (!property.equals("enabled")) throw new ApiException("READ_ONLY_FIELD", "Only Building.enabled is writable in this provider revision", 403, false);
+        if (!ObjectPropertyCatalog.isWritable("building", property)) {
+            throw new ApiException("READ_ONLY_FIELD", "The selected property is not writable in the active object schema", 403, false);
+        }
         String expectedRevision = requiredText(payload.get("expectedRevision"), "expectedRevision");
         String actualRevision = String.valueOf(buildingState(building).get("revision"));
         if (!expectedRevision.equals(actualRevision)) {
@@ -906,6 +927,8 @@ public final class AgentApiV1 {
             "maxHealth", building.maxHealth,
             "enabled", building.enabled
         );
+        base.put("properties", ObjectPropertyCatalog.values(building));
+        base.put("schemaRevision", ObjectPropertyCatalog.schemaRevision("building"));
         base.put("revision", sha256(AgentJson.stringify(base)).substring(0, 16));
         return base;
     }
@@ -921,6 +944,8 @@ public final class AgentApiV1 {
             "health", unit.health,
             "rotation", unit.rotation
         );
+        base.put("properties", ObjectPropertyCatalog.values(unit));
+        base.put("schemaRevision", ObjectPropertyCatalog.schemaRevision("unit"));
         base.put("revision", sha256(AgentJson.stringify(base)).substring(0, 16));
         return base;
     }
@@ -1354,7 +1379,7 @@ public final class AgentApiV1 {
             "processors.pause", "processors.resume", "processors.restart", "processors.stop",
             "commands.listCommands", "commands.getCommandArgs", "commands.validateCommand",
             "memory.readCell", "memory.writeCell", "memory.readBank", "memory.writeBank",
-            "objects.getState", "objects.setState",
+            "objects.getState", "objects.getSchema", "objects.setState",
             "debug.createSession", "debug.getState", "debug.getTrace",
             "build.buildBlock", "build.patchProgram",
             "schematics.inspectBase64", "schematics.importBase64", "schematics.exportBase64"

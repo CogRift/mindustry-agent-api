@@ -6,14 +6,19 @@ import mindustry.game.Schematic;
 import mindustry.game.Schematics;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.util.Base64;
+import java.util.zip.DeflaterOutputStream;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class SchematicBase64SupportTest {
     private static String encodedHeader(int version) {
-        byte[] bytes = {'m', 's', 'c', 'h', (byte) version};
+        Schematic source = new Schematic(new Seq<>(), new StringMap(), 1, 1);
+        byte[] bytes = Base64.getDecoder().decode(new Schematics().writeBase64(source));
+        bytes[4] = (byte) version;
         return Base64.getEncoder().encodeToString(bytes);
     }
 
@@ -57,6 +62,22 @@ class SchematicBase64SupportTest {
         assertEquals(1, metadata.get("width"));
         assertEquals(1, metadata.get("height"));
         assertEquals(0, metadata.get("tileCount"));
+    }
+
+    @Test
+    void rejectsHighlyCompressedPayloadBeforeNativeDecoderCanExpandIt() throws IOException {
+        ByteArrayOutputStream encoded = new ByteArrayOutputStream();
+        encoded.write(new byte[]{'m', 's', 'c', 'h', 1});
+        try (DeflaterOutputStream deflater = new DeflaterOutputStream(encoded)) {
+            byte[] repetitive = new byte[32 * 1024];
+            for (int i = 0; i < (SchematicBase64Support.MAX_DECOMPRESSED_BYTES / repetitive.length) + 1; i++) {
+                deflater.write(repetitive);
+            }
+        }
+        String base64 = Base64.getEncoder().encodeToString(encoded.toByteArray());
+        assertTrue(base64.length() < SchematicBase64Support.MAX_BASE64_CHARS);
+        assertThrows(IllegalArgumentException.class,
+            () -> SchematicBase64Support.validateEncoded(base64));
     }
 
     @Test

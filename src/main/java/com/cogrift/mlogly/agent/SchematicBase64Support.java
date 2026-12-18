@@ -3,12 +3,15 @@ package com.cogrift.mlogly.agent;
 import mindustry.Vars;
 import mindustry.game.Schematic;
 
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.zip.InflaterInputStream;
 
 /**
  * Bounded validation and metadata extraction for the native Mindustry .msch Base64 format.
@@ -18,6 +21,7 @@ public final class SchematicBase64Support {
     public static final int MAX_BASE64_CHARS = 950_000;
     public static final int MAX_DIMENSION = 128;
     public static final int MAX_TILES = MAX_DIMENSION * MAX_DIMENSION;
+    public static final int MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024;
 
     private SchematicBase64Support() {}
 
@@ -47,7 +51,28 @@ public final class SchematicBase64Support {
         if (version > 1) {
             throw new IllegalArgumentException("schematic format version " + version + " is newer than Mindustry 160.5");
         }
+        validateDecompressedSize(bytes);
         return encoded;
+    }
+
+    private static void validateDecompressedSize(byte[] bytes) {
+        try (InflaterInputStream input = new InflaterInputStream(
+            new ByteArrayInputStream(bytes, 5, bytes.length - 5))) {
+            byte[] buffer = new byte[8192];
+            int read;
+            long total = 0;
+            while ((read = input.read(buffer)) != -1) {
+                total += read;
+                if (total > MAX_DECOMPRESSED_BYTES) {
+                    throw new IllegalArgumentException(
+                        "schematic decompressed payload exceeds " + MAX_DECOMPRESSED_BYTES + " bytes");
+                }
+            }
+        } catch (IllegalArgumentException invalid) {
+            throw invalid;
+        } catch (IOException invalid) {
+            throw new IllegalArgumentException("schematic compressed payload is invalid", invalid);
+        }
     }
 
     public static Map<String, Object> metadata(Schematic schematic) {

@@ -85,7 +85,7 @@ Event sequence is monotonically increasing within its stream/subscription. A seq
 | `processors` | `list`, `getState`, `getVars`, `setVar`, `pause`, `resume`, `restart`, `stop` | `step`, `trace`, `getInstructionCount` |
 | `commands` | `listCommands`, `getCommandArgs`, `validateCommand` | `subscribeCommandChanges`, `unsubscribeCommandChanges` |
 | `memory` | `readCell`, `writeCell`, `readBank`, `writeBank` | `bulkRead`, `bulkWrite`, `watchMemory`, `unwatchMemory` |
-| `objects` | `getState`, `setState` for provider-exposed fields | property discovery and revision inspection |
+| `objects` | `getState`, `getSchema`, `setState` for provider-exposed fields | property subscriptions and revision inspection |
 | `debug` | `createSession`, `getState`, `getTrace` | `subscribeTrace`, `unsubscribeTrace`, `setBreakpoint` |
 | `build` | `buildBlock`, `patchProgram` | `destroyBlock`, `buildProgram`, `patchProgram` |
 | `schematics` | `inspectBase64`, `importBase64`, `exportBase64` | selection preview, batch import/export |
@@ -143,6 +143,10 @@ Read/write requests identify processor, logicalMemoryId or concrete link ID, kin
 
 Variables use stable symbol/native name and processor target. Native Object results return typed descriptors/session-scoped object IDs, never raw pointers. Get/set reports unsupported variables, non-writable symbols and stale object IDs.
 
+### Object property schemas
+
+`objects.getSchema` accepts `objectType` (`building` or `unit`) or a live `objectId`. `objects.getState` returns the same versioned `schemaRevision` plus a `properties[]` list with typed values and explicit `readable`/`writable` flags. The allow-list is pinned to Mindustry 160.5 and its revisions are advertised under `objectSchemaRevisions` in capabilities. Building exposes identity, block, tile, team and health fields plus writable `enabled`; Unit exposes identity, type, world position, team, health and rotation as read-only fields. Unknown native internals are never exposed through reflection. A field not explicitly marked writable is rejected even if the underlying Java object happens to have a public field.
+
 ### Object state
 
 Object operations declare object identity, field/property and expected revision. Only provider-exposed writable properties may be modified. Stale revision and invalid field return structured errors.
@@ -173,7 +177,7 @@ Schematic operations use Mindustry's native `.msch` codec, not a Mlogly-specific
 - `schematics.importBase64`: accepts `base64`, optional `name`, and optional `commit` (default `false`). Preview is read-only. `commit=true` persists the native `.msch` file; it is a mutation and requires `meta.idempotencyKey`. Headless servers write atomically into Mindustry's configured schematic directory so the client can load it later.
 - `schematics.exportBase64`: accepts either inclusive world-selection coordinates `x`, `y`, `x2`, `y2`, or a plain `libraryFile` filename ending in `.msch`; it returns native Base64 plus metadata and hash. Coordinates, selection dimensions and library path resolution are bounded before scanning or reading.
 
-Provider limits are advertised through `core.getCapabilities`: 950,000 Base64 characters, at most 128×128 imported dimensions / 16,384 tiles, and Mindustry's active `maxSchematicSize` (64 on the pinned 160.5 target) for world exports. Invalid alphabets, magic headers, unsupported format versions, oversized payloads, and malformed native schematics fail before persistence. The native Mindustry `Schematics.readBase64` / `writeBase64` methods remain authoritative for binary decoding and encoding.
+Provider limits are advertised through `core.getCapabilities`: 950,000 Base64 characters, at most 16 MiB of decompressed data, at most 128×128 imported dimensions / 16,384 tiles, and Mindustry's active `maxSchematicSize` (64 on the pinned 160.5 target) for world exports. Invalid alphabets, magic headers, unsupported format versions, oversized payloads, and malformed native schematics fail before persistence. The native Mindustry `Schematics.readBase64` / `writeBase64` methods remain authoritative for binary decoding and encoding.
 
 ### Trace schema
 
