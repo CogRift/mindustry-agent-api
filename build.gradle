@@ -6,7 +6,7 @@ plugins {
 }
 
 group = 'com.cogrift.mlogly'
-version = '0.2.0'
+version = '0.3.0'
 
 // Compile Java 17-compatible bytecode. The wrapper can run on JDK 17 or newer.
 

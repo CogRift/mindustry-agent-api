@@ -61,7 +61,7 @@ public final class AgentApiV1 {
 
     private final GameIdentity game;
     private final AgentTraceBuffer trace;
-    private final AgentOperationStore operations = new AgentOperationStore();
+    private final AgentOperationStore operations;
     private final AgentSessionStore sessions;
     private final String webSocketUrl;
     // All reads/writes happen on the Mindustry application thread.
@@ -69,14 +69,20 @@ public final class AgentApiV1 {
     private volatile String commandSchemaHash = "unavailable";
 
     public AgentApiV1(GameIdentity game, AgentTraceBuffer trace) {
-        this(game, trace, new AgentSessionStore(), null);
+        this(game, trace, new AgentSessionStore(), null, null);
     }
 
     public AgentApiV1(GameIdentity game, AgentTraceBuffer trace, AgentSessionStore sessions, String webSocketUrl) {
+        this(game, trace, sessions, webSocketUrl, null);
+    }
+
+    public AgentApiV1(GameIdentity game, AgentTraceBuffer trace, AgentSessionStore sessions,
+                      String webSocketUrl, Path operationJournalFile) {
         this.game = game;
         this.trace = trace;
         this.sessions = sessions;
         this.webSocketUrl = webSocketUrl;
+        this.operations = new AgentOperationStore(operationJournalFile);
     }
 
     public Response handle(String body) {
@@ -138,7 +144,14 @@ public final class AgentApiV1 {
                 }
 
                 String fingerprint = sha256(operation + "\n" + AgentJson.stringify(payload));
-                AgentOperationStore.Begin begin = operations.begin(idempotencyKey, requestId, operation, fingerprint);
+                AgentOperationStore.Begin begin;
+                try {
+                    begin = operations.begin(idempotencyKey, requestId, operation, fingerprint);
+                } catch (IllegalStateException unavailable) {
+                    throw new ApiException("IDEMPOTENCY_JOURNAL_UNAVAILABLE",
+                        "The mutation was not dispatched because its idempotency reservation could not be persisted",
+                        503, true, AgentJson.object("reason", safeMessage(unavailable)));
+                }
                 if (begin.conflict()) {
                     throw new ApiException("IDEMPOTENCY_CONFLICT",
                         "The idempotency key is already associated with a different operation or payload", 409, false);
@@ -309,6 +322,7 @@ public final class AgentApiV1 {
             "processorKinds", List.of("micro-processor", "logic-processor", "hyper-processor", "world-processor"),
             "memoryCapacities", AgentJson.object("cell", 64, "bank", 512),
             "debugSessions", sessions.status(),
+            "operationJournal", operations.status(),
             "runtimeClock", AgentJson.object(
                 "symbol", "@second",
                 "kind", "simulation",
@@ -348,7 +362,8 @@ public final class AgentApiV1 {
                 "commitHash", game.commitHash()
             ),
             "schemaRevision", commandSchemaRevision(),
-            "objectSchemaRevisions", ObjectPropertyCatalog.revisions()
+            "objectSchemaRevisions", ObjectPropertyCatalog.revisions(),
+            "operationJournal", operations.status()
         );
     }
 
@@ -371,8 +386,14 @@ public final class AgentApiV1 {
             ), errorValue("OPERATION_IN_PROGRESS", "The original mutation is still running", true,
                 AgentJson.object("operationId", operation.operationId())));
         }
-        if ("FAILED".equals(state)) {
+        if ("FAILED".equals(state) || "ABORTED".equals(state)) {
             Map<String, Object> previousError = operation.error();
+            if ("ABORTED".equals(state)) {
+                previousError = previousError == null ? AgentJson.object(
+                    "code", "PROVIDER_RESTARTED",
+                    "message", "The operation outcome is unknown after provider restart; it will not be re-executed.",
+                    "retryable", false) : previousError;
+            }
             return new Response(409, envelope(requestId, "error", null, previousError,
                 AgentJson.object("idempotencyReplay", true)));
         }

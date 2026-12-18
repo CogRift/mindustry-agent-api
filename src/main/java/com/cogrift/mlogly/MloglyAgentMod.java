@@ -53,7 +53,9 @@ public final class MloglyAgentMod extends Mod {
             String token = AgentTokenStore.loadOrCreate(Path.of(tokenFile.absolutePath()));
 
             traceBuffer = new AgentTraceBuffer();
-            agentServer = new AgentHttpServer(port, token, identity, traceBuffer);
+            Fi operationJournal = getConfigFolder().child("operation-journal.json");
+            agentServer = new AgentHttpServer(port, token, identity, traceBuffer,
+                Path.of(operationJournal.absolutePath()));
             agentServer.start();
             boundPort = agentServer.port();
             state = "ready";

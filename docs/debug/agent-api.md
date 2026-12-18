@@ -109,6 +109,9 @@ The Agent API does not impose a separate wall-clock source or a target-specific 
 
 ### Idempotency, timeouts and retry
 
+The mutation journal persists in the mod config directory. It is bounded to 1,024 entries / 8 MiB with a five-minute retention window. Each mutation reservation is atomically saved before dispatch. Completed and failed operations survive provider restarts; any entry recovered in RUNNING state becomes ABORTED with `PROVIDER_RESTARTED` and is never executed again. A corrupt journal fails startup closed. Debug sessions remain ephemeral and must be recreated after restart.
+
+
 - `meta.idempotencyKey` is mandatory for every mutating operation: memory writes, variable/object writes, processor lifecycle changes, build/destroy/patch and runtime state transitions.
 - Provider stores completed write outcomes for at least the advertised `idempotencyTtlMs`; a duplicate key returns the original outcome and does not execute the mutation twice within that retention period.
 - Read operations are naturally idempotent; a key is optional.
