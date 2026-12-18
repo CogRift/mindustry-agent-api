@@ -448,7 +448,24 @@ fi
 python3 - "$WORK/server-restart.log" <<'PY'
 from pathlib import Path
 import sys
-log = Path(sys.argv[1]).read_text(errors="replace")
+raw = Path(sys.argv[1]).read_text(errors="replace")
+clean = []
+index = 0
+while index < len(raw):
+    if ord(raw[index]) == 27:
+        index += 1
+        if index < len(raw) and raw[index] == "[":
+            index += 1
+            while index < len(raw) and not ("@" <= raw[index] <= "~"):
+                index += 1
+            if index < len(raw):
+                index += 1
+        elif index < len(raw):
+            index += 1
+        continue
+    clean.append(raw[index])
+    index += 1
+log = "".join(clean)
 assert "Agent API ready:" in log, log
 assert "provider=com.cogrift.mlogly.agent" in log, log
 assert "state=ready" in log, log
