@@ -2,12 +2,15 @@ package com.cogrift.mlogly;
 
 import arc.ApplicationListener;
 import arc.Core;
+import arc.Events;
 import arc.files.Fi;
 import arc.util.CommandHandler;
 import arc.util.Log;
 import com.cogrift.mlogly.agent.AgentHttpServer;
 import com.cogrift.mlogly.agent.AgentTraceBuffer;
+import com.cogrift.mlogly.ui.LogicEditorBridge;
 import mindustry.core.Version;
+import mindustry.game.EventType.ClientLoadEvent;
 import mindustry.mod.Mod;
 
 import java.io.IOException;
@@ -38,6 +41,11 @@ public final class MloglyAgentMod extends Mod {
                 TargetBuild.expected(), identity.displayVersion());
             return;
         }
+
+        Events.on(ClientLoadEvent.class, event -> LogicEditorBridge.install(
+            () -> state,
+            () -> agentServer == null ? "" : agentServer.agentApiUrl()
+        ));
 
         try {
             int port = configuredPort();
