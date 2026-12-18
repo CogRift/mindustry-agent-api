@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 SERVER_JAR="$ROOT/build/target/server-release.jar"
-MOD_JAR="$ROOT/build/libs/mlogly-agent-0.1.0.jar"
+MOD_JAR="$ROOT/build/libs/mlogly-agent-0.2.0.jar"
 EXPECTED_SERVER_SHA256="0bd327c6c3d551e7e8fdab7b695517f809baacca3b1f5cb1c1a8dd74836620e0"
 
 [[ -s "$SERVER_JAR" ]] || { echo "Missing verified Mindustry server JAR; run ./gradlew downloadMindustryServer" >&2; exit 1; }
@@ -22,6 +22,7 @@ with socket.socket() as sock:
 PY
 )"
 BASE_URL="http://127.0.0.1:$PORT/api/bootstrap/v0.1"
+AGENT_URL="http://127.0.0.1:$PORT/api/v1/agent"
 SERVER_PID=""
 CONSOLE_FD_OPEN=0
 
@@ -82,24 +83,216 @@ unauthorized="$(curl --silent --output /dev/null --write-out '%{http_code}' --ma
 [[ "$unauthorized" == "401" ]] || { echo "Unauthenticated health probe returned HTTP $unauthorized, expected 401" >&2; exit 1; }
 
 health="$(curl --silent --show-error --fail --max-time 3 "$BASE_URL/health" -H "Authorization: Bearer $TOKEN")"
-capabilities="$(curl --silent --show-error --fail --max-time 3 "$BASE_URL/capabilities" -H "Authorization: Bearer $TOKEN")"
+bootstrap_caps="$(curl --silent --show-error --fail --max-time 3 "$BASE_URL/capabilities" -H "Authorization: Bearer $TOKEN")"
 
-python3 - "$health" "$capabilities" <<'PY'
+agent_post() {
+  local request="$1"
+  curl --silent --show-error --max-time 15 \
+    -X POST "$AGENT_URL" \
+    -H "Authorization: Bearer $TOKEN" \
+    -H "Content-Type: application/json" \
+    --data-binary "$request"
+}
+
+ping="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000001","op":"core.ping","payload":{},"meta":{}}')"
+capabilities="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000002","op":"core.getCapabilities","payload":{},"meta":{}}')"
+version="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000003","op":"core.getVersion","payload":{},"meta":{}}')"
+commands="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000004","op":"commands.listCommands","payload":{},"meta":{"timeoutMs":10000}}')"
+command_args="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000005","op":"commands.getCommandArgs","payload":{"commandId":"set"},"meta":{"timeoutMs":10000}}')"
+validation="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000006","op":"commands.validateCommand","payload":{"code":"set mlogly_smoke 1"},"meta":{"timeoutMs":10000}}')"
+invalid_validation="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000007","op":"commands.validateCommand","payload":{"code":"not-a-real-mlog-command x"},"meta":{"timeoutMs":10000}}')"
+processors="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000008","op":"processors.list","payload":{"offset":0,"limit":100},"meta":{"timeoutMs":10000}}')"
+debug_session="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000009","op":"debug.createSession","payload":{},"meta":{"timeoutMs":10000}}')"
+SESSION_ID="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["payload"]["sessionId"])' "$debug_session")"
+WS_URL="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["events"]["websocketEndpoint"])' "$bootstrap_caps")"
+MLOGLY_WS_URL="$WS_URL" MLOGLY_TOKEN="$TOKEN" MLOGLY_SESSION="$SESSION_ID" python3 - <<'PY'
+import base64
+import hashlib
+import json
+import os
+import socket
+import struct
+from urllib.parse import urlsplit
+
+url = urlsplit(os.environ["MLOGLY_WS_URL"])
+token = os.environ["MLOGLY_TOKEN"]
+session_id = os.environ["MLOGLY_SESSION"]
+assert url.scheme == "ws" and url.hostname == "127.0.0.1", url
+
+def connect(protocol_token, origin="http://localhost:3000"):
+    sock = socket.create_connection((url.hostname, url.port), timeout=5)
+    key = base64.b64encode(b"0123456789abcdef").decode("ascii")
+    request = (
+        f"GET {url.path} HTTP/1.1\r\n"
+        f"Host: {url.hostname}:{url.port}\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {key}\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
+        f"Origin: {origin}\r\n"
+        f"Sec-WebSocket-Protocol: mlogly-agent.v1, mlogly-agent-auth.{protocol_token}\r\n"
+        "\r\n"
+    )
+    sock.sendall(request.encode("ascii"))
+    response = bytearray()
+    while b"\r\n\r\n" not in response:
+        chunk = sock.recv(1)
+        if not chunk:
+            break
+        response.extend(chunk)
+        assert len(response) < 16384, "handshake response too large"
+    return sock, response.decode("ascii", errors="replace"), key
+
+bad_sock, bad_response, _ = connect("invalid-token")
+bad_sock.close()
+assert " 401 " in bad_response.splitlines()[0], bad_response
+
+origin_sock, origin_response, _ = connect(token, "https://not-local.example")
+origin_sock.close()
+assert " 403 " in origin_response.splitlines()[0], origin_response
+
+sock, response, key = connect(token)
+assert " 101 " in response.splitlines()[0], response
+expected = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()).decode("ascii")
+assert f"Sec-WebSocket-Accept: {expected}" in response, response
+assert "Sec-WebSocket-Protocol: mlogly-agent.v1" in response, response
+
+def send_json(value):
+    payload = json.dumps(value, separators=(",", ":")).encode("utf-8")
+    mask = b"\x17\x29\x3b\x4d"
+    length = len(payload)
+    if length < 126:
+        header = bytes([0x81, 0x80 | length])
+    elif length <= 0xffff:
+        header = bytes([0x81, 0xfe]) + struct.pack("!H", length)
+    else:
+        raise AssertionError("unexpectedly large test frame")
+    masked = bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
+    sock.sendall(header + mask + masked)
+
+def read_exact(count):
+    result = bytearray()
+    while len(result) < count:
+        chunk = sock.recv(count - len(result))
+        if not chunk:
+            raise EOFError("WebSocket closed before response")
+        result.extend(chunk)
+    return bytes(result)
+
+def read_json():
+    first, second = read_exact(2)
+    assert first & 0x80, "fragmented server frame"
+    assert first & 0x0f == 1, f"expected text frame, got opcode {first & 0x0f}"
+    assert not (second & 0x80), "server frames must not be masked"
+    length = second & 0x7f
+    if length == 126:
+        length = struct.unpack("!H", read_exact(2))[0]
+    elif length == 127:
+        length = struct.unpack("!Q", read_exact(8))[0]
+    return json.loads(read_exact(length).decode("utf-8"))
+
+send_json({
+    "apiVersion": "1.0",
+    "requestId": "ws-subscribe",
+    "op": "debug.subscribeTrace",
+    "payload": {"sessionId": session_id, "afterSequence": 0}
+})
+ack = read_json()
+assert ack["status"] == "ok", ack
+subscription_id = ack["payload"]["subscriptionId"]
+
+send_json({
+    "apiVersion": "1.0",
+    "requestId": "ws-unsubscribe",
+    "op": "debug.unsubscribeTrace",
+    "payload": {"subscriptionId": subscription_id}
+})
+unsubscribed = read_json()
+assert unsubscribed["payload"]["removed"] is True, unsubscribed
+
+send_json({
+    "apiVersion": "1.0",
+    "requestId": "ws-subscribe-state",
+    "op": "debug.subscribeState",
+    "payload": {"sessionId": session_id, "afterSequence": 0}
+})
+state_ack = read_json()
+assert state_ack["status"] == "ok", state_ack
+state_subscription_id = state_ack["payload"]["subscriptionId"]
+
+send_json({
+    "apiVersion": "1.0",
+    "requestId": "ws-unsubscribe-state",
+    "op": "debug.unsubscribeState",
+    "payload": {"subscriptionId": state_subscription_id}
+})
+state_unsubscribed = read_json()
+assert state_unsubscribed["payload"]["removed"] is True, state_unsubscribed
+
+sock.close()
+print("Mindustry Agent WebSocket: token/origin handshake, trace/state subscribe and unsubscribe OK")
+PY
+trace="$(agent_post "{\"apiVersion\":\"1.0\",\"requestId\":\"00000000-0000-4000-8000-000000000010\",\"op\":\"debug.getTrace\",\"payload\":{\"afterSequence\":0,\"limit\":100},\"meta\":{\"timeoutMs\":10000,\"sessionId\":\"$SESSION_ID\"}}")"
+missing_session="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000011","op":"debug.getTrace","payload":{"afterSequence":0,"limit":100},"meta":{"timeoutMs":10000,"sessionId":"missing"}}')"
+missing_idempotency="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000012","op":"processors.pause","payload":{"processorId":999999},"meta":{}}')"
+
+python3 - "$health" "$bootstrap_caps" "$ping" "$capabilities" "$version" "$commands" "$command_args" "$validation" "$invalid_validation" "$processors" "$debug_session" "$trace" "$missing_session" "$missing_idempotency" <<'PY'
 import json
 import sys
 
-health = json.loads(sys.argv[1])
-caps = json.loads(sys.argv[2])
+(
+    health, bootstrap, ping, caps, version, commands, command_args,
+    validation, invalid_validation, processors, debug_session, trace,
+    missing_session, missing_idempotency
+) = map(json.loads, sys.argv[1:])
+
 assert health["status"] == "ok", health
 assert health["providerId"] == "com.cogrift.mlogly.agent", health
 assert health["gameVersion"] == "Mindustry v8 build 160.5", health
-assert caps["apiVersion"] == "bootstrap/0.1", caps
-assert caps["game"]["build"] == 160, caps
-assert caps["game"]["revision"] == 5, caps
-assert set(caps["capabilities"]) == {"core.ping", "core.getCapabilities"}, caps
-assert caps["security"]["bindAddress"] == "127.0.0.1", caps
-assert caps["security"]["externalBinding"] is False, caps
-print("Authenticated bootstrap health/capabilities: OK")
+assert bootstrap["apiVersion"] == "bootstrap/0.1", bootstrap
+assert bootstrap["game"]["build"] == 160, bootstrap
+assert bootstrap["game"]["revision"] == 5, bootstrap
+assert set(bootstrap["capabilities"]) == {"core.ping", "core.getCapabilities"}, bootstrap
+assert bootstrap["security"]["bindAddress"] == "127.0.0.1", bootstrap
+assert bootstrap["security"]["externalBinding"] is False, bootstrap
+assert "websocket" in bootstrap["transports"], bootstrap
+assert bootstrap["events"]["websocketEndpoint"].startswith("ws://127.0.0.1:"), bootstrap
+
+assert ping["apiVersion"] == "1.0" and ping["status"] == "ok", ping
+assert ping["payload"]["alive"] is True, ping
+assert ping["payload"]["gameVersion"] == "Mindustry v8 build 160.5", ping
+assert caps["status"] == "ok" and "processors" in caps["payload"]["namespaces"], caps
+assert "commands.listCommands" in caps["payload"]["namespaces"]["commands"], caps
+assert "processors.getTopology" in caps["payload"]["namespaces"]["processors"], caps
+assert "debug.subscribeTrace" in caps["payload"]["namespaces"]["debug"], caps
+assert "debug.unsubscribeTrace" in caps["payload"]["namespaces"]["debug"], caps
+assert caps["payload"]["runtimeClock"]["symbol"] == "@second", caps
+assert caps["payload"]["runtimeClock"]["pausesWithSimulation"] is True, caps
+assert caps["payload"]["events"]["supported"] is True, caps
+assert caps["payload"]["events"]["websocketEndpoint"].startswith("ws://127.0.0.1:"), caps
+assert version["payload"]["apiVersion"] == "1.0", version
+assert version["payload"]["game"]["revision"] == 5, version
+
+command_list = commands["payload"]["commands"]
+ids = {item["commandId"] for item in command_list}
+assert len(command_list) >= 10, commands
+assert {"set", "op", "read", "write"}.issubset(ids), sorted(ids)
+assert command_args["payload"]["command"]["commandId"] == "set", command_args
+assert debug_session["payload"]["sessionId"], debug_session
+assert debug_session["payload"]["expiresAt"] > debug_session["payload"]["createdAt"], debug_session
+assert missing_session["error"]["code"] == "SESSION_NOT_FOUND", missing_session
+assert validation["payload"]["valid"] is True, validation
+assert validation["payload"]["instructionCount"] == 1, validation
+assert validation["payload"]["effectClass"] == "unclassified", validation
+assert invalid_validation["payload"]["valid"] is False, invalid_validation
+assert isinstance(processors["payload"]["processors"], list), processors
+assert processors["payload"]["total"] >= 0, processors
+assert trace["payload"]["coverage"] == "sampled", trace
+assert trace["payload"]["samplingMode"] == "application-update", trace
+assert missing_idempotency["error"]["code"] == "MISSING_IDEMPOTENCY_KEY", missing_idempotency
+
+print("Mindustry Agent API v1: ping/capabilities/version/commands/validation/processors/session/trace OK")
+print(f"Discovered {len(command_list)} live LML commands; processors in headless world: {processors['payload']['total']}")
 PY
 
 printf 'mlogly-agent-status\nexit\n' >&3
@@ -160,7 +353,7 @@ clean = "".join(clean_chars)
 log_path.with_suffix(".clean.log").write_text(clean)
 
 required = {
-    "provider startup": "Agent bootstrap ready:",
+    "provider startup": "Agent API ready:",
     "status command identity": "provider=com.cogrift.mlogly.agent",
     "status command state": "state=ready",
 }
@@ -172,4 +365,4 @@ if missing:
 
 print(clean)
 PY
-echo "Mindustry v8 build 160.5 loaded mlogly-agent and passed the headless bootstrap smoke test."
+echo "Mindustry v8 build 160.5 loaded mlogly-agent and passed the Agent API v1 integration smoke test."
