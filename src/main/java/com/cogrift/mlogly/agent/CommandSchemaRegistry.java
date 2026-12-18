@@ -137,7 +137,8 @@ public final class CommandSchemaRegistry {
 
     private static boolean supports(String capability, ValidationContext context) {
         return switch (capability) {
-            case "logic-processor" -> context.processorKind().endsWith("processor");
+            case "logic-processor" -> context.processorKind() != null
+                && context.processorKind().endsWith("processor");
             case "micro-processor", "hyper-processor", "world-processor" ->
                 capability.equals(context.processorKind());
             case "privileged-processor" -> context.privileged();

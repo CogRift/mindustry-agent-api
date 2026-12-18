@@ -69,6 +69,13 @@ class ProgramPatchEngineTest {
     }
 
     @Test
+    void rejectsSourceWithTooManyLinesEvenWhenNoLinesAreInserted() {
+        String source = ("x\n").repeat(ProgramPatchEngine.MAX_LINES + 1);
+        assertThrows(IllegalArgumentException.class, () -> ProgramPatchEngine.apply(source,
+            List.of(new ProgramPatchEngine.Edit(0, 1, "y"))));
+    }
+
+    @Test
     void rejectsOversizedPatchSetsAndResultingPrograms() {
         var tooMany = java.util.Collections.nCopies(ProgramPatchEngine.MAX_EDITS + 1,
             new ProgramPatchEngine.Edit(0, 0, "x"));

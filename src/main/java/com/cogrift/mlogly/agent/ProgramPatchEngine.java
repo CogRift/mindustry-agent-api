@@ -38,6 +38,9 @@ public final class ProgramPatchEngine {
         boolean finalNewline = endsWithSeparator(source);
         List<String> lines = splitLines(source, finalNewline);
         int originalLineCount = lines.size();
+        if (originalLineCount > MAX_LINES) {
+            throw new IllegalArgumentException("source exceeds maxProgramLines");
+        }
 
         List<Edit> ordered = new ArrayList<>(edits);
         ordered.sort(Comparator.comparingInt(Edit::startLine));
