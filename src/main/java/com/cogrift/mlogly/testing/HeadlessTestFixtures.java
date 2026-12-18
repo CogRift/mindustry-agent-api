@@ -3,7 +3,7 @@ package com.cogrift.mlogly.testing;
 import mindustry.Vars;
 import mindustry.content.Blocks;
 import mindustry.game.Team;
-import mindustry.world.Building;
+import mindustry.gen.Building;
 import mindustry.world.blocks.logic.LogicBlock;
 import mindustry.world.blocks.logic.MemoryBlock;
 
@@ -18,7 +18,7 @@ public final class HeadlessTestFixtures {
         Vars.world.loadGenerator(16, 16, tiles -> {
             for (int x = 0; x < 16; x++) {
                 for (int y = 0; y < 16; y++) {
-                    tiles.get(x, y).setFloor(Blocks.stone);
+                    tiles.get(x, y).setFloor((mindustry.world.blocks.environment.Floor) Blocks.stone);
                 }
             }
 

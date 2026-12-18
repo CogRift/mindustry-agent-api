@@ -66,6 +66,7 @@ assert not micro["enabled"] and not logic["enabled"], (micro, logic)
 assert micro["instructionCount"] >= 1 and logic["instructionCount"] >= 1, (micro, logic)
 topology = request("processors.getTopology", {"processorId": micro_id})
 assert topology["linkCount"] == 1 and topology["links"][0]["valid"], topology
+cell_link_name = topology["links"][0]["name"]
 variables = request("processors.getVars", {"processorId": micro_id})
 assert any(item["name"] == "mlogly_probe" for item in variables["variables"]), variables
 
@@ -82,7 +83,9 @@ cell_payload = {"processorId": micro_id, "memoryId": cell_id, "address": 7, "val
 cell_write = request("memory.writeCell", cell_payload, "world-smoke-cell-write-1")
 assert cell_write["written"] and cell_write["newValue"] == 42.5, cell_write
 assert request("memory.writeCell", cell_payload, "world-smoke-cell-write-1") == cell_write
-cell_read = request("memory.readCell", {k: v for k, v in cell_payload.items() if k != "value"})
+cell_read = request("memory.readCell", {
+    "processorId": micro_id, "linkName": cell_link_name, "address": 7
+})
 assert cell_read["value"] == 42.5 and cell_read["capacity"] == 64, cell_read
 
 bank_payload = {"processorId": logic_id, "memoryId": bank_id, "address": 17, "value": 512.25}

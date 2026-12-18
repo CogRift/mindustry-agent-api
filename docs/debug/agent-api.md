@@ -146,7 +146,7 @@ Mods that already register an `LAssembler.customParsers` entry can register a ty
 
 ### Memory and variables
 
-Read/write requests identify processor, logicalMemoryId or concrete link ID, kind and address index. Bounds come from provider schema (Cell 0–63, Bank 0–511 in the current baseline). Writes report observed old/new values where supported.
+Read/write requests identify processorId, either memoryId or linkName, and an address. The target must be an actual configured link of that processor; being on the same team and within link range is not sufficient. Bounds come from provider schema (Cell 0–63, Bank 0–511 in the current baseline). Writes report observed old/new values where supported.
 
 Variables use stable symbol/native name and processor target. Native Object results return typed descriptors/session-scoped object IDs, never raw pointers. Get/set reports unsupported variables, non-writable symbols and stale object IDs.
 
