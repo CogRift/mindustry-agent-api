@@ -47,7 +47,7 @@ class AgentTraceBufferPersistenceTest {
     }
 
     @Test
-    void boundsHistoryAndReportsGapAfterOldEventsAreEvicted(@TempDir Path directory) {
+    void boundsHistoryAndReportsGapAfterOldEventsAreEvicted(@TempDir Path directory) throws java.io.IOException {
         Path file = directory.resolve("trace-history.json");
         try (AgentTraceBuffer trace = new AgentTraceBuffer(file)) {
             for (int i = 0; i < 5002; i++) trace.record("processor.sample", 1, i, true);
