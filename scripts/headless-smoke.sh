@@ -373,6 +373,87 @@ if [[ "$server_status" -ne 0 ]]; then
   exit "$server_status"
 fi
 
+# Relaunch the real game process against the same config directory. The operation
+# journal must restore the committed import result and replay the same idempotency key.
+mkfifo "$WORK/server-restart.stdin"
+(
+  cd "$WORK"
+  export TERM=dumb
+  export MLOGLY_AGENT_PORT="$PORT"
+  exec java -jar "$SERVER_JAR"
+) <"$WORK/server-restart.stdin" >"$WORK/server-restart.log" 2>&1 &
+SERVER_PID=$!
+exec 3>"$WORK/server-restart.stdin"
+CONSOLE_FD_OPEN=1
+
+for _ in $(seq 1 120); do
+  if curl --silent --fail --max-time 1 "$BASE_URL/health" \
+      -H "Authorization: Bearer $TOKEN" >/dev/null; then
+    break
+  fi
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    cat "$WORK/server-restart.log" >&2
+    echo "Mindustry restart exited before provider startup" >&2
+    exit 1
+  fi
+  sleep 0.5
+done
+
+restart_replay="$(agent_post "$schematic_import_request")"
+restart_operation_status="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000021","op":"core.getOperationStatus","payload":{"idempotencyKey":"smoke-schematic-import-1"},"meta":{}}')"
+restart_capabilities="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000022","op":"core.getCapabilities","payload":{},"meta":{}}')"
+python3 - "$restart_replay" "$restart_operation_status" "$restart_capabilities" <<'PY'
+import json
+import sys
+replay, operation_status, capabilities = map(json.loads, sys.argv[1:])
+assert replay["status"] == "ok", replay
+assert replay["payload"]["committed"] is True, replay
+assert replay["payload"]["libraryFile"].endswith(".msch"), replay
+assert operation_status["status"] == "ok", operation_status
+assert operation_status["payload"]["operation"]["state"] == "COMPLETED", operation_status
+assert operation_status["payload"]["operation"]["payload"]["libraryFile"] == replay["payload"]["libraryFile"], operation_status
+assert capabilities["status"] == "ok", capabilities
+assert capabilities["payload"]["operationJournal"]["durable"] is True, capabilities
+assert capabilities["payload"]["operationJournal"]["healthy"] is True, capabilities
+assert capabilities["payload"]["traceHistory"]["durable"] is True, capabilities
+assert capabilities["payload"]["traceHistory"]["healthy"] is True, capabilities
+print("Mindustry restart: durable operation replay and trace-history bootstrap OK")
+PY
+
+printf 'mlogly-agent-status\nexit\n' >&3
+exec 3>&-
+CONSOLE_FD_OPEN=0
+
+for _ in $(seq 1 50); do
+  process_state="$(ps -o stat= -p "$SERVER_PID" 2>/dev/null | tr -d '[:space:]' || true)"
+  if [[ -z "$process_state" || "$process_state" == Z* ]]; then break; fi
+  sleep 0.2
+done
+process_state="$(ps -o stat= -p "$SERVER_PID" 2>/dev/null | tr -d '[:space:]' || true)"
+if [[ -n "$process_state" && "$process_state" != Z* ]]; then
+  echo "Mindustry restarted server did not stop after exit (state: $process_state)" >&2
+  kill "$SERVER_PID" 2>/dev/null || true
+  wait "$SERVER_PID" 2>/dev/null || true
+  SERVER_PID=""
+  exit 1
+fi
+restart_status=0
+wait "$SERVER_PID" || restart_status=$?
+SERVER_PID=""
+if [[ "$restart_status" -ne 0 ]]; then
+  echo "Mindustry restarted server exited with status $restart_status" >&2
+  exit "$restart_status"
+fi
+
+python3 - "$WORK/server-restart.log" <<'PY'
+from pathlib import Path
+import sys
+log = Path(sys.argv[1]).read_text(errors="replace")
+assert "Agent API ready:" in log, log
+assert "provider=com.cogrift.mlogly.agent" in log, log
+assert "state=ready" in log, log
+PY
+
 python3 - "$WORK/server.log" <<'PY'
 from pathlib import Path
 import sys
