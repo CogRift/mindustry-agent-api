@@ -49,6 +49,29 @@ class AgentOperationStoreTest {
         assertEquals("FAILED", store.find("request-1").status().get("state"));
     }
     @Test
+    void ambiguousClientTimeoutCanBeResolvedWithoutReexecutingMutation() {
+        AgentOperationStore store = new AgentOperationStore();
+        AgentOperationStore.Operation dispatched = store.begin(
+            "timeout-key", "request-timeout", "processors.pause", "fingerprint").operation();
+
+        // Simulate the HTTP caller timing out while the game-thread mutation is still running.
+        assertEquals("RUNNING", store.find("request-timeout").state());
+        AgentOperationStore.Begin retry = store.begin(
+            "timeout-key", "request-retry", "processors.pause", "fingerprint");
+        assertFalse(retry.created());
+        assertSame(dispatched, retry.operation());
+        assertEquals("RUNNING", retry.operation().state());
+
+        // The original dispatched operation eventually reports its outcome.
+        dispatched.complete(AgentJson.object("paused", true));
+        AgentOperationStore.Begin resolved = store.begin(
+            "timeout-key", "request-replay", "processors.pause", "fingerprint");
+        assertFalse(resolved.created());
+        assertEquals("COMPLETED", resolved.operation().state());
+        assertEquals(Boolean.TRUE, resolved.operation().payload().get("paused"));
+    }
+
+    @Test
     void persistsCompletedMutationAcrossProviderRestart(@TempDir Path directory) {
         Path journal = directory.resolve("operation-journal.json");
         AgentOperationStore first = new AgentOperationStore(journal);
