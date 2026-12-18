@@ -34,6 +34,12 @@ class AgentApiV1Test {
         Map<?, ?> namespaces = (Map<?, ?>) payload.get("namespaces");
         assertTrue(((java.util.List<?>) namespaces.get("processors")).contains("processors.list"));
         assertTrue(((java.util.List<?>) namespaces.get("memory")).contains("memory.writeBank"));
+        assertTrue(((java.util.List<?>) namespaces.get("schematics")).contains("schematics.inspectBase64"));
+        assertTrue(((java.util.List<?>) namespaces.get("schematics")).contains("schematics.importBase64"));
+        assertTrue(((java.util.List<?>) namespaces.get("schematics")).contains("schematics.exportBase64"));
+        Map<?, ?> limits = (Map<?, ?>) payload.get("limits");
+        assertEquals(128 * 128, limits.get("maxSchematicTiles"));
+        assertEquals(64, limits.get("maxSchematicExportDimension"));
         assertEquals("Mindustry v8 build 160.5", payload.get("gameVersion"));
     }
 
@@ -67,6 +73,25 @@ class AgentApiV1Test {
             AgentJson.object("sessionId", "not-a-session"));
         assertEquals(404, unknown.httpStatus());
         assertEquals("SESSION_NOT_FOUND", ((Map<?, ?>) unknown.body().get("error")).get("code"));
+    }
+
+    @Test
+    void rejectsMalformedSchematicBase64BeforeGameThreadDispatch() {
+        AgentApiV1.Response response = call("schematics.inspectBase64",
+            AgentJson.object("base64", "not-a-mindustry-schematic"), Map.of());
+
+        assertEquals(400, response.httpStatus());
+        assertEquals("INVALID_SCHEMATIC_BASE64",
+            ((Map<?, ?>) response.body().get("error")).get("code"));
+    }
+
+    @Test
+    void requiresBase64PayloadForSchematicImport() {
+        AgentApiV1.Response response = call("schematics.importBase64", Map.of(), Map.of());
+
+        assertEquals(400, response.httpStatus());
+        assertEquals("INVALID_SCHEMATIC_BASE64",
+            ((Map<?, ?>) response.body().get("error")).get("code"));
     }
 
     @Test

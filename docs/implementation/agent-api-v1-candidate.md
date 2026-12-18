@@ -25,6 +25,7 @@
 | objects | `getState`, `setState` (currently only `Building.enabled`) |
 | debug | `createSession`, `getState`, `getTrace`; WebSocket: `subscribeTrace`, `subscribeState`, `unsubscribeTrace`, `unsubscribeState` |
 | build | `buildBlock` (preview by default; mutation requires explicit commit and expected revision) |
+| schematics | `inspectBase64`, `importBase64`, `exportBase64` (native `.msch`, bounded, preview-first, explicit/idempotent commit) |
 
 All world-facing operations are marshalled onto the Mindustry application thread. The HTTP handler does not access mutable processor/world state directly.
 
@@ -56,7 +57,7 @@ Mindustry v160.5 does not expose a public per-instruction observer through the v
 - Full object-property catalog and mutation beyond `Building.enabled`.
 - A full structured program representation/patch API; `buildBlock` currently accepts source text and preserves existing links.
 - Persistent operation and session state across provider restarts.
-- Explicit WebSocket backpressure/rate-limit signaling and delivery guarantees for slow clients.
+- Durable WebSocket event retention across provider restarts; current slow-client isolation uses bounded outbound queues and explicit gap/backpressure signals.
 - The built-in Logic Editor bridge and editor UI modifications.
 - Compiler, RTOS, Worker orchestration, VFS/IDE and firmware pipeline.
 

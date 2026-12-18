@@ -88,6 +88,7 @@ Event sequence is monotonically increasing within its stream/subscription. A seq
 | `objects` | `getState`, `setState` for provider-exposed fields | property discovery and revision inspection |
 | `debug` | `createSession`, `getState`, `getTrace` | `subscribeTrace`, `unsubscribeTrace`, `setBreakpoint` |
 | `build` | `buildBlock` | `destroyBlock`, `buildProgram`, `patchProgram` |
+| `schematics` | `inspectBase64`, `importBase64`, `exportBase64` | selection preview, batch import/export |
 
 Namespace-qualified operation IDs use `<namespace>.<operation>`, for example `commands.validateCommand` or `memory.readCell`. The table defines namespaces and operation families; the versioned API registry supplies exact payload schemas and permission requirements.
 
@@ -153,6 +154,16 @@ Stop terminates execution but does not imply clearing memory. Pause suspends acc
 ### Build block/program
 
 Accepts a validated structured block/program representation and target processor. Result includes accepted/rejected, generated/normalized MLOG if available, required links, instruction count and diagnostics. **OPEN:** whether “build block” replaces full processor program or updates a bounded structure; destructive replacement semantics must not be assumed.
+
+### Mindustry schematic Base64
+
+Schematic operations use Mindustry's native `.msch` codec, not a Mlogly-specific container:
+
+- `schematics.inspectBase64`: validates and decodes `payload.base64`, returning name, description, dimensions, tile count, block counts and SHA-256. It never writes to the schematic library.
+- `schematics.importBase64`: accepts `base64`, optional `name`, and optional `commit` (default `false`). Preview is read-only. `commit=true` persists the native `.msch` file; it is a mutation and requires `meta.idempotencyKey`. Headless servers write atomically into Mindustry's configured schematic directory so the client can load it later.
+- `schematics.exportBase64`: accepts either inclusive world-selection coordinates `x`, `y`, `x2`, `y2`, or a plain `libraryFile` filename ending in `.msch`; it returns native Base64 plus metadata and hash. Coordinates, selection dimensions and library path resolution are bounded before scanning or reading.
+
+Provider limits are advertised through `core.getCapabilities`: 950,000 Base64 characters, at most 128×128 imported dimensions / 16,384 tiles, and Mindustry's active `maxSchematicSize` (64 on the pinned 160.5 target) for world exports. Invalid alphabets, magic headers, unsupported format versions, oversized payloads, and malformed native schematics fail before persistence. The native Mindustry `Schematics.readBase64` / `writeBase64` methods remain authoritative for binary decoding and encoding.
 
 ### Trace schema
 

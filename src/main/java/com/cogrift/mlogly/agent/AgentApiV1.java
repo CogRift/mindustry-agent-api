@@ -1,6 +1,7 @@
 package com.cogrift.mlogly.agent;
 
 import arc.Core;
+import arc.files.Fi;
 import mindustry.Vars;
 import mindustry.gen.Building;
 import mindustry.gen.Groups;
@@ -11,6 +12,8 @@ import mindustry.logic.LExecutor;
 import mindustry.logic.LStatement;
 import mindustry.logic.LStatements;
 import mindustry.logic.LVar;
+import mindustry.game.Schematic;
+import mindustry.game.Schematics;
 import mindustry.world.blocks.logic.LogicBlock;
 import mindustry.world.blocks.logic.MemoryBlock;
 
@@ -20,8 +23,13 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -47,6 +55,8 @@ public final class AgentApiV1 {
     private static final int MAX_PAGE_SIZE = 200;
     private static final int MAX_TRACE_PAGE_SIZE = 1000;
     private static final int MAX_TIMEOUT_MS = 30_000;
+    private static final int MAX_SCHEMATIC_EXPORT_DIMENSION = Vars.maxSchematicSize;
+    private Schematics schematicCodec;
 
     private final GameIdentity game;
     private final AgentTraceBuffer trace;
@@ -109,6 +119,10 @@ public final class AgentApiV1 {
 
             if (!supportedOperation(operation)) {
                 throw new ApiException("UNSUPPORTED_OP", "Unknown operation: " + operation, 404, false);
+            }
+
+            if (operation.equals("schematics.inspectBase64") || operation.equals("schematics.importBase64")) {
+                validateSchematicBase64(payload);
             }
 
             validateSession(operation, meta);
@@ -245,6 +259,9 @@ public final class AgentApiV1 {
             case "debug.getState" -> debugState(payload);
             case "debug.getTrace" -> getTrace(payload);
             case "build.buildBlock" -> buildBlock(payload);
+            case "schematics.inspectBase64" -> inspectSchematicBase64(payload);
+            case "schematics.importBase64" -> importSchematicBase64(payload);
+            case "schematics.exportBase64" -> exportSchematicBase64(payload);
             default -> throw new ApiException("UNSUPPORTED_OP", "Unknown operation: " + operation, 404, false);
         };
     }
@@ -261,6 +278,7 @@ public final class AgentApiV1 {
         namespaces.put("debug", List.of("debug.createSession", "debug.getState", "debug.getTrace",
             "debug.subscribeTrace", "debug.subscribeState", "debug.unsubscribeTrace", "debug.unsubscribeState"));
         namespaces.put("build", List.of("build.buildBlock"));
+        namespaces.put("schematics", List.of("schematics.inspectBase64", "schematics.importBase64", "schematics.exportBase64"));
 
         refreshCommandSchemaHash();
         return AgentJson.object(
@@ -270,6 +288,10 @@ public final class AgentApiV1 {
             "limits", AgentJson.object(
                 "maxRequestBytes", 1_048_576,
                 "maxCodeChars", MAX_CODE_CHARS,
+                "maxSchematicBase64Chars", SchematicBase64Support.MAX_BASE64_CHARS,
+                "maxSchematicTiles", SchematicBase64Support.MAX_TILES,
+                "maxSchematicImportDimension", SchematicBase64Support.MAX_DIMENSION,
+                "maxSchematicExportDimension", MAX_SCHEMATIC_EXPORT_DIMENSION,
                 "maxProcessorPageSize", MAX_PAGE_SIZE,
                 "maxTraceEvents", MAX_TRACE_PAGE_SIZE,
                 "maxWebSocketConnections", 16,
@@ -1010,6 +1032,230 @@ public final class AgentApiV1 {
         );
     }
 
+    private Map<String, Object> inspectSchematicBase64(Map<String, Object> payload) {
+        Schematic schematic = decodeSchematic(payload);
+        Map<String, Object> result = new LinkedHashMap<>(SchematicBase64Support.metadata(schematic));
+        result.put("valid", true);
+        result.put("committed", false);
+        result.put("base64Sha256", SchematicBase64Support.sha256(
+            SchematicBase64Support.validateEncoded(requiredText(payload.get("base64"), "base64"))));
+        return result;
+    }
+
+    private Map<String, Object> importSchematicBase64(Map<String, Object> payload) {
+        Schematic schematic = decodeSchematic(payload);
+        if (payload.containsKey("name") && !(payload.get("name") instanceof String)) {
+            throw new ApiException("INVALID_SCHEMATIC_NAME", "name must be a string", 400, false);
+        }
+        if (payload.containsKey("commit") && !(payload.get("commit") instanceof Boolean)) {
+            throw new ApiException("INVALID_REQUEST", "commit must be a boolean", 400, false);
+        }
+        String requestedName = optionalText(payload.get("name")).strip();
+        if (!requestedName.isEmpty()) {
+            if (requestedName.length() > 100 || requestedName.chars().anyMatch(Character::isISOControl)) {
+                throw new ApiException("INVALID_SCHEMATIC_NAME",
+                    "Schematic name must be at most 100 characters and contain no control characters", 400, false);
+            }
+            schematic.tags.put("name", requestedName);
+        }
+
+        boolean commit = payload.get("commit") instanceof Boolean enabled && enabled;
+        Map<String, Object> result = new LinkedHashMap<>(SchematicBase64Support.metadata(schematic));
+        result.put("accepted", true);
+        result.put("committed", false);
+        result.put("base64Sha256", SchematicBase64Support.sha256(
+            SchematicBase64Support.validateEncoded(requiredText(payload.get("base64"), "base64"))));
+
+        if (commit) {
+            String libraryFile;
+            if (!Vars.headless && Vars.schematics != null) {
+                Vars.schematics.add(schematic);
+                if (schematic.file == null || !schematic.file.exists()) {
+                    throw new ApiException("SCHEMATIC_IMPORT_FAILED",
+                        "Mindustry did not persist the imported schematic to its library", 500, true);
+                }
+                libraryFile = schematic.file.name();
+            } else {
+                libraryFile = persistHeadlessSchematic(
+                    SchematicBase64Support.validateEncoded(requiredText(payload.get("base64"), "base64")),
+                    schematic.name());
+            }
+            result.put("committed", true);
+            result.put("libraryFile", libraryFile);
+            result.put("storage", "mindustry-schematic-directory");
+        }
+        return result;
+    }
+
+    private Map<String, Object> exportSchematicBase64(Map<String, Object> payload) {
+        if (payload.containsKey("libraryFile") && !(payload.get("libraryFile") instanceof String)) {
+            throw new ApiException("INVALID_SCHEMATIC_LIBRARY_FILE", "libraryFile must be a string", 400, false);
+        }
+        String libraryFile = optionalText(payload.get("libraryFile")).strip();
+        if (!libraryFile.isEmpty() && (payload.containsKey("x") || payload.containsKey("y")
+            || payload.containsKey("x2") || payload.containsKey("y2"))) {
+            throw new ApiException("INVALID_SCHEMATIC_SELECTION",
+                "Use either libraryFile or world-selection coordinates, not both", 400, false);
+        }
+        Schematic schematic;
+        String source;
+        if (!libraryFile.isEmpty()) {
+            schematic = readSchematicFromLibrary(libraryFile);
+            source = "library";
+        } else {
+            schematic = createSchematicFromWorldSelection(payload);
+            source = "world-selection";
+        }
+
+        Schematics codec = schematicCodec();
+        String base64 = codec.writeBase64(schematic);
+        Map<String, Object> result = new LinkedHashMap<>(SchematicBase64Support.metadata(schematic));
+        result.put("base64", base64);
+        result.put("base64Length", base64.length());
+        result.put("base64Sha256", SchematicBase64Support.sha256(base64));
+        result.put("format", "mindustry-msch-base64");
+        result.put("source", source);
+        if (!libraryFile.isEmpty()) result.put("libraryFile", libraryFile);
+        return result;
+    }
+
+    private Schematic createSchematicFromWorldSelection(Map<String, Object> payload) {
+        if (Vars.world == null) {
+            throw new ApiException("WORLD_UNAVAILABLE", "Mindustry world is not initialized", 503, true);
+        }
+        if (!Vars.headless && Vars.player == null) {
+            throw new ApiException("WORLD_NOT_READY", "A playable world is required for schematic export", 409, false);
+        }
+
+        int x = requiredInt(payload.get("x"), "x");
+        int y = requiredInt(payload.get("y"), "y");
+        int x2 = requiredInt(payload.get("x2"), "x2");
+        int y2 = requiredInt(payload.get("y2"), "y2");
+        if (x < 0 || y < 0 || x2 < x || y2 < y || x2 > Short.MAX_VALUE || y2 > Short.MAX_VALUE) {
+            throw new ApiException("INVALID_SCHEMATIC_SELECTION",
+                "Selection coordinates must be non-negative, ordered and fit Mindustry's signed 16-bit coordinate space", 400, false);
+        }
+        long width = (long) x2 - x + 1L;
+        long height = (long) y2 - y + 1L;
+        if (width > MAX_SCHEMATIC_EXPORT_DIMENSION || height > MAX_SCHEMATIC_EXPORT_DIMENSION) {
+            throw new ApiException("SCHEMATIC_SELECTION_TOO_LARGE",
+                "Selection exceeds Mindustry's current maxSchematicSize", 413, false,
+                AgentJson.object("maxDimension", MAX_SCHEMATIC_EXPORT_DIMENSION,
+                    "requestedWidth", width, "requestedHeight", height));
+        }
+        if (Vars.world.width() > 0 && Vars.world.height() > 0
+            && (x2 >= Vars.world.width() || y2 >= Vars.world.height())) {
+            throw new ApiException("SCHEMATIC_SELECTION_OUT_OF_BOUNDS",
+                "Selection extends beyond the active world", 400, false,
+                AgentJson.object("worldWidth", Vars.world.width(), "worldHeight", Vars.world.height()));
+        }
+        return schematicCodec().create(x, y, x2, y2);
+    }
+
+    private Schematic readSchematicFromLibrary(String fileName) {
+        if (Vars.schematicDirectory == null) {
+            throw new ApiException("SCHEMATIC_LIBRARY_UNAVAILABLE",
+                "Mindustry schematic directory is not initialized", 503, false);
+        }
+        if (fileName.length() > 180 || fileName.indexOf('/') >= 0 || fileName.indexOf('\\') >= 0
+            || !fileName.endsWith(".msch") || fileName.chars().anyMatch(Character::isISOControl)) {
+            throw new ApiException("INVALID_SCHEMATIC_LIBRARY_FILE",
+                "libraryFile must be a plain .msch filename, not a path", 400, false);
+        }
+        try {
+            Path directory = Path.of(Vars.schematicDirectory.absolutePath()).toAbsolutePath().normalize();
+            Path candidate = directory.resolve(fileName).normalize();
+            if (!directory.equals(candidate.getParent()) || Files.isSymbolicLink(candidate)
+                || !Files.isRegularFile(candidate)) {
+                throw new ApiException("SCHEMATIC_NOT_FOUND",
+                    "The requested schematic file does not exist in Mindustry's schematic directory", 404, false);
+            }
+            return Schematics.read(new Fi(candidate.toFile()));
+        } catch (ApiException known) {
+            throw known;
+        } catch (Exception failure) {
+            throw new ApiException("SCHEMATIC_READ_FAILED",
+                "Mindustry could not read the requested .msch file: " + safeMessage(failure), 400, false);
+        }
+    }
+
+    private String persistHeadlessSchematic(String encoded, String schematicName) {
+        if (Vars.schematicDirectory == null) {
+            throw new ApiException("SCHEMATIC_LIBRARY_UNAVAILABLE",
+                "Mindustry schematic directory is not initialized", 503, false);
+        }
+        try {
+            Path directory = Path.of(Vars.schematicDirectory.absolutePath());
+            Files.createDirectories(directory);
+            String slug = schematicName == null ? "" : schematicName.toLowerCase(Locale.ROOT)
+                .replaceAll("[^a-z0-9_-]+", "-").replaceAll("^-+|-+$", "");
+            if (slug.isBlank()) slug = "schematic";
+            if (slug.length() > 48) slug = slug.substring(0, 48);
+            String digest = SchematicBase64Support.sha256(encoded);
+            String fileName = "mlogly-" + slug + "-" + digest.substring(0, 16) + ".msch";
+            Path destination = directory.resolve(fileName);
+            byte[] bytes = java.util.Base64.getDecoder().decode(encoded);
+
+            if (Files.exists(destination)) {
+                if (!Arrays.equals(Files.readAllBytes(destination), bytes)) {
+                    throw new ApiException("SCHEMATIC_IMPORT_CONFLICT",
+                        "A different schematic already uses the generated library filename", 409, false);
+                }
+                return fileName;
+            }
+
+            Path temporary = Files.createTempFile(directory, ".mlogly-schematic-", ".tmp");
+            try {
+                Files.write(temporary, bytes);
+                try {
+                    Files.move(temporary, destination, StandardCopyOption.ATOMIC_MOVE);
+                } catch (AtomicMoveNotSupportedException unsupported) {
+                    Files.move(temporary, destination);
+                } catch (java.nio.file.FileAlreadyExistsException raced) {
+                    if (!Arrays.equals(Files.readAllBytes(destination), bytes)) throw raced;
+                }
+            } finally {
+                Files.deleteIfExists(temporary);
+            }
+            if (!Files.isRegularFile(destination) || Files.size(destination) != bytes.length) {
+                throw new IOException("Atomic schematic save did not produce the expected file");
+            }
+            return fileName;
+        } catch (ApiException known) {
+            throw known;
+        } catch (Exception failure) {
+            throw new ApiException("SCHEMATIC_IMPORT_FAILED",
+                "Could not atomically save schematic to the Mindustry library: " + safeMessage(failure), 500, true);
+        }
+    }
+
+    private Schematic decodeSchematic(Map<String, Object> payload) {
+        String encoded = SchematicBase64Support.validateEncoded(
+            requiredText(payload.get("base64"), "base64"));
+        try {
+            Schematic schematic = Schematics.readBase64(encoded);
+            SchematicBase64Support.metadata(schematic);
+            return schematic;
+        } catch (Exception invalid) {
+            throw new ApiException("INVALID_SCHEMATIC_BASE64",
+                "Mindustry rejected the schematic payload: " + safeMessage(invalid), 400, false);
+        }
+    }
+
+    private Schematics schematicCodec() {
+        if (Vars.schematics != null) return Vars.schematics;
+        if (schematicCodec == null) schematicCodec = new Schematics();
+        return schematicCodec;
+    }
+
+    private static void validateSchematicBase64(Map<String, Object> payload) {
+        try {
+            SchematicBase64Support.validateEncoded(requiredText(payload.get("base64"), "base64"));
+        } catch (IllegalArgumentException invalid) {
+            throw new ApiException("INVALID_SCHEMATIC_BASE64", invalid.getMessage(), 400, false);
+        }
+    }
+
     private static boolean supportedOperation(String operation) {
         return Set.of(
             "core.ping", "core.getCapabilities", "core.getVersion", "core.getOperationStatus",
@@ -1020,7 +1266,8 @@ public final class AgentApiV1 {
             "memory.readCell", "memory.writeCell", "memory.readBank", "memory.writeBank",
             "objects.getState", "objects.setState",
             "debug.createSession", "debug.getState", "debug.getTrace",
-            "build.buildBlock"
+            "build.buildBlock",
+            "schematics.inspectBase64", "schematics.importBase64", "schematics.exportBase64"
         ).contains(operation);
     }
 
@@ -1028,7 +1275,7 @@ public final class AgentApiV1 {
         return switch (operation) {
             case "processors.setVar", "processors.pause", "processors.resume", "processors.restart", "processors.stop",
                  "memory.writeCell", "memory.writeBank", "objects.setState" -> true;
-            case "build.buildBlock" -> payload.get("commit") instanceof Boolean commit && commit;
+            case "build.buildBlock", "schematics.importBase64" -> payload.get("commit") instanceof Boolean commit && commit;
             default -> false;
         };
     }

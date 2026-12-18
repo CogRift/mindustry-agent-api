@@ -102,6 +102,18 @@ command_args="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-
 validation="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000006","op":"commands.validateCommand","payload":{"code":"set mlogly_smoke 1"},"meta":{"timeoutMs":10000}}')"
 invalid_validation="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000007","op":"commands.validateCommand","payload":{"code":"not-a-real-mlog-command x"},"meta":{"timeoutMs":10000}}')"
 processors="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000008","op":"processors.list","payload":{"offset":0,"limit":100},"meta":{"timeoutMs":10000}}')"
+schematic_export="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000013","op":"schematics.exportBase64","payload":{"x":0,"y":0,"x2":0,"y2":0},"meta":{"timeoutMs":10000}}')"
+schematic_base64="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["payload"]["base64"])' "$schematic_export")"
+schematic_inspect="$(python3 -c 'import json,sys; print(json.dumps({"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000014","op":"schematics.inspectBase64","payload":{"base64":sys.argv[1]},"meta":{"timeoutMs":10000}}))' "$schematic_base64")"
+schematic_inspect="$(agent_post "$schematic_inspect")"
+schematic_import_preview="$(python3 -c 'import json,sys; print(json.dumps({"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000015","op":"schematics.importBase64","payload":{"base64":sys.argv[1],"name":"headless-roundtrip","commit":false},"meta":{"timeoutMs":10000}}))' "$schematic_base64")"
+schematic_import_preview="$(agent_post "$schematic_import_preview")"
+schematic_import_request="$(python3 -c 'import json,sys; print(json.dumps({"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000016","op":"schematics.importBase64","payload":{"base64":sys.argv[1],"name":"headless-roundtrip","commit":true},"meta":{"timeoutMs":10000,"idempotencyKey":"smoke-schematic-import-1"}}))' "$schematic_base64")"
+schematic_import="$(agent_post "$schematic_import_request")"
+schematic_import_replay="$(agent_post "$schematic_import_request")"
+schematic_library_export="$(python3 -c 'import json,sys; f=json.loads(sys.argv[1])["payload"]["libraryFile"]; print(json.dumps({"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000018","op":"schematics.exportBase64","payload":{"libraryFile":f},"meta":{"timeoutMs":10000}}))' "$schematic_import")"
+schematic_library_export="$(agent_post "$schematic_library_export")"
+schematic_invalid="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000017","op":"schematics.inspectBase64","payload":{"base64":"not-a-schematic"},"meta":{}}')"
 debug_session="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000009","op":"debug.createSession","payload":{},"meta":{"timeoutMs":10000}}')"
 SESSION_ID="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["payload"]["sessionId"])' "$debug_session")"
 WS_URL="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["events"]["websocketEndpoint"])' "$bootstrap_caps")"
@@ -236,14 +248,16 @@ trace="$(agent_post "{\"apiVersion\":\"1.0\",\"requestId\":\"00000000-0000-4000-
 missing_session="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000011","op":"debug.getTrace","payload":{"afterSequence":0,"limit":100},"meta":{"timeoutMs":10000,"sessionId":"missing"}}')"
 missing_idempotency="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000012","op":"processors.pause","payload":{"processorId":999999},"meta":{}}')"
 
-python3 - "$health" "$bootstrap_caps" "$ping" "$capabilities" "$version" "$commands" "$command_args" "$validation" "$invalid_validation" "$processors" "$debug_session" "$trace" "$missing_session" "$missing_idempotency" <<'PY'
+python3 - "$health" "$bootstrap_caps" "$ping" "$capabilities" "$version" "$commands" "$command_args" "$validation" "$invalid_validation" "$processors" "$debug_session" "$trace" "$missing_session" "$missing_idempotency" "$schematic_export" "$schematic_inspect" \
+    "$schematic_import_preview" "$schematic_import" "$schematic_import_replay" "$schematic_library_export" "$schematic_invalid" <<'PY'
 import json
 import sys
 
 (
     health, bootstrap, ping, caps, version, commands, command_args,
     validation, invalid_validation, processors, debug_session, trace,
-    missing_session, missing_idempotency
+    missing_session, missing_idempotency, schematic_export, schematic_inspect,
+    schematic_import_preview, schematic_import, schematic_import_replay, schematic_library_export, schematic_invalid
 ) = map(json.loads, sys.argv[1:])
 
 assert health["status"] == "ok", health
@@ -290,8 +304,25 @@ assert processors["payload"]["total"] >= 0, processors
 assert trace["payload"]["coverage"] == "sampled", trace
 assert trace["payload"]["samplingMode"] == "application-update", trace
 assert missing_idempotency["error"]["code"] == "MISSING_IDEMPOTENCY_KEY", missing_idempotency
+assert "schematics" in caps["payload"]["namespaces"], caps
+assert set(caps["payload"]["namespaces"]["schematics"]) == {"schematics.inspectBase64", "schematics.importBase64", "schematics.exportBase64"}, caps
+assert schematic_export["status"] == "ok", schematic_export
+assert schematic_export["payload"]["format"] == "mindustry-msch-base64", schematic_export
+assert schematic_export["payload"]["base64"].startswith("bXNjaA"), schematic_export
+assert schematic_export["payload"]["width"] == 1 and schematic_export["payload"]["height"] == 1, schematic_export
+assert schematic_inspect["status"] == "ok" and schematic_inspect["payload"]["valid"] is True, schematic_inspect
+assert schematic_inspect["payload"]["tileCount"] == schematic_export["payload"]["tileCount"], schematic_inspect
+assert schematic_import_preview["status"] == "ok" and schematic_import_preview["payload"]["committed"] is False, schematic_import_preview
+assert schematic_import["status"] == "ok" and schematic_import["payload"]["committed"] is True, schematic_import
+assert schematic_import["payload"]["libraryFile"].endswith(".msch"), schematic_import
+assert schematic_import_replay["status"] == "ok", schematic_import_replay
+assert schematic_import_replay["payload"]["libraryFile"] == schematic_import["payload"]["libraryFile"], schematic_import_replay
+assert schematic_library_export["status"] == "ok" and schematic_library_export["payload"]["source"] == "library", schematic_library_export
+assert schematic_library_export["payload"]["width"] == schematic_export["payload"]["width"], schematic_library_export
+assert schematic_library_export["payload"]["height"] == schematic_export["payload"]["height"], schematic_library_export
+assert schematic_invalid["status"] == "error" and schematic_invalid["error"]["code"] == "INVALID_SCHEMATIC_BASE64", schematic_invalid
 
-print("Mindustry Agent API v1: ping/capabilities/version/commands/validation/processors/session/trace OK")
+print("Mindustry Agent API v1: ping/capabilities/commands/processors/debug and schematic Base64 round-trip OK")
 print(f"Discovered {len(command_list)} live LML commands; processors in headless world: {processors['payload']['total']}")
 PY
 
