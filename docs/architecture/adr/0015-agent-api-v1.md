@@ -1,6 +1,6 @@
 # ADR-0015: Namespaced Agent API v1 wire contract
 
-**Status: PROPOSED. Not accepted and not implemented.**
+**Status: PROPOSED. Candidate implementation exists; owner acceptance is pending.**
 
 ## Context
 
