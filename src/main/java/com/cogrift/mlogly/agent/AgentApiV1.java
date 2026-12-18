@@ -301,7 +301,8 @@ public final class AgentApiV1 {
             "supportedVersions", List.of(API_VERSION),
             "namespaces", namespaces,
             "objectSchemaRevisions", ObjectPropertyCatalog.revisions(),
-            "modCommandSchemaApiVersion", 1,
+            "modCommandSchemaApiVersion", CommandSchemaRegistry.API_VERSION,
+            "effectSchemaVersion", CommandSchemaRegistry.EFFECT_SCHEMA_VERSION,
             "transports", webSocketUrl == null ? List.of("http-json") : List.of("http-json", "websocket"),
             "limits", AgentJson.object(
                 "maxRequestBytes", 1_048_576,
@@ -759,8 +760,14 @@ public final class AgentApiV1 {
         validation.put("command", command);
         validation.put("effectClass", "unclassified");
         validation.put("effectClasses", List.of("unclassified"));
-        validation.put("effectSchemaVersion", "mindustry-v160.5-unclassified");
+        validation.put("effectSchemaVersion", CommandSchemaRegistry.EFFECT_SCHEMA_VERSION);
+        validation.put("effectMetadataAvailable", false);
+        validation.put("safePointAfter", "unknown");
+        validation.put("replayPolicy", "unknown");
+        validation.put("costModel", AgentJson.object(
+            "available", false, "scope", "whole-program", "instructionCount", validation.get("instructionCount")));
         validation.put("estimatedCost", validation.get("instructionCount"));
+        validation.put("estimatedCostScope", "whole-program");
         List<String> requiredCapabilities = privileged ? List.of("privileged-processor") : List.of("logic-processor");
         validation.put("requiredCapabilities", requiredCapabilities);
         if (command != null && "active-mod-parser".equals(command.get("source"))) {
@@ -781,6 +788,19 @@ public final class AgentApiV1 {
                 validation.put("semanticDiagnostics", semantic.diagnostics());
                 validation.put("requiredCapabilitiesKnown", true);
                 validation.put("requiredCapabilities", requiredCapabilities);
+                boolean effectMetadataAvailable = Boolean.TRUE.equals(command.get("effectMetadataAvailable"));
+                validation.put("effectMetadataAvailable", effectMetadataAvailable);
+                if (effectMetadataAvailable) {
+                    @SuppressWarnings("unchecked")
+                    List<String> effects = (List<String>) command.getOrDefault("effectClasses", List.of());
+                    validation.put("effectClasses", effects);
+                    validation.put("effectClass", effects.size() == 1 ? effects.get(0) : "composite");
+                    validation.put("safePointAfter", command.get("safePointAfter"));
+                    validation.put("replayPolicy", command.get("replayPolicy"));
+                    validation.put("costModel", command.get("costModel"));
+                    validation.put("effectSchemaVersion", command.get("effectSchemaVersion"));
+                }
+                validation.put("outputType", command.getOrDefault("outputType", "unknown"));
                 if (!semantic.diagnostics().isEmpty()) validation.put("valid", false);
             } else {
                 validation.put("semanticValidatorAvailable", false);

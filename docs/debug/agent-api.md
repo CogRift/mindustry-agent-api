@@ -132,7 +132,7 @@ Mods that already register an `LAssembler.customParsers` entry can register a ty
 
 ### Command validation
 
-`commands.validateCommand` validates against the active game/mod command registry, not an IDE-hardcoded table. A successful response includes `valid`, normalized operation/arguments, `effectClass` or `effectClasses[]`, `effectSchemaVersion`, estimated cost and required capabilities. Invalid responses identify `argIndex`, expected type and allowed values where applicable.
+`commands.validateCommand` validates against the active game/mod command registry, not an IDE-hardcoded table. A successful response includes valid, normalized operation/arguments, effectClass or effectClasses[], effectSchemaVersion, effectMetadataAvailable, safePointAfter, replayPolicy, cost-model provenance and required capabilities. The v2 mod parser schema API validates parameter types, defaults, enum membership, numeric bounds and effect metadata. Unknown native command effects remain explicitly unclassified; the whole-program assembler instruction count is labelled as such and is not represented as a per-command cost. Invalid responses identify `argIndex`, expected type and allowed values where applicable.
 
 ### Versioning, transport and security
 

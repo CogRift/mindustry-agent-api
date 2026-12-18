@@ -281,6 +281,8 @@ assert caps["status"] == "ok" and "processors" in caps["payload"]["namespaces"],
 assert "build.patchProgram" in caps["payload"]["namespaces"]["build"], caps
 assert "objects.getSchema" in caps["payload"]["namespaces"]["objects"], caps
 assert caps["payload"]["objectSchemaRevisions"]["building"].startswith("mindustry-160.5"), caps
+assert caps["payload"]["modCommandSchemaApiVersion"] == 2, caps
+assert caps["payload"]["effectSchemaVersion"] == 1, caps
 assert caps["payload"]["operationJournal"]["durable"] is True, caps
 assert caps["payload"]["operationJournal"]["healthy"] is True, caps
 assert caps["payload"]["traceHistory"]["durable"] is True, caps

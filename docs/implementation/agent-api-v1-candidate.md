@@ -32,7 +32,7 @@ All world-facing operations are marshalled onto the Mindustry application thread
 
 ## Runtime-derived command schema
 
-The provider enumerates native `LStatements` and mod parsers at runtime. Built-in statement descriptors are derived from the exact game classes and their exposed fields/defaults. Mod parsers without a public argument schema are advertised as discovered but schema-incomplete; they are not falsely represented as fully typed.
+The provider enumerates native `LStatements` and mod parsers at runtime. The public custom-parser registration extension is schema API v2 and validates a closed argument type catalog, positional arity/default consistency, enum values, numeric bounds, output type, normalized ADR-0014 effect metadata, safe-point/replay policy and optional cost-model provenance. Legacy registrations remain source-compatible but advertise effect/cost facts as unknown. Native commands without an authoritative versioned effect manifest are reported as unclassified rather than inferred.  Built-in statement descriptors are derived from the exact game classes and their exposed fields/defaults. Mod parsers without a public argument schema are advertised as discovered but schema-incomplete; they are not falsely represented as fully typed.
 
 Validation uses `LAssembler.read/assemble` from the running game. It does not use an IDE-maintained command table. Exact dynamic semantic validation that depends on a world, processor links, privilege or target state still needs dedicated validation cases.
 
