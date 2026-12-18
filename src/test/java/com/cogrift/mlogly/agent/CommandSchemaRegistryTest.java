@@ -168,19 +168,19 @@ class CommandSchemaRegistryTest {
     @Test
     void validatesParsedArgumentFieldsEnumsRangesAndDynamicExpressionCompleteness() {
         CommandSchemaRegistry.register(descriptor(null));
-        var valid = CommandSchemaRegistry.validateArguments("mlogly_example", new TypedStatement("core", "safe"));
+        var valid = CommandSchemaRegistry.validateArguments(COMMAND, new TypedStatement("core", "safe"));
         assertTrue(valid.complete());
         assertTrue(valid.diagnostics().isEmpty());
 
         var invalidEnum = CommandSchemaRegistry.validateArguments(
-            "mlogly_example", new TypedStatement("core", "turbo"));
+            COMMAND, new TypedStatement("core", "turbo"));
         assertFalse(invalidEnum.diagnostics().isEmpty());
 
         var missingField = CommandSchemaRegistry.validateArguments(
-            "mlogly_example", new MissingTypedStatement());
+            COMMAND, new MissingTypedStatement());
         assertFalse(missingField.complete());
         assertFalse(missingField.diagnostics().isEmpty());
-        CommandSchemaRegistry.unregister("mlogly_example");
+        CommandSchemaRegistry.unregister(COMMAND);
 
         var numeric = new CommandSchemaRegistry.Descriptor(
             "mlogly_numeric", "test-mod", "numeric", "Numeric", "test",
