@@ -4,7 +4,7 @@ Mlogly — проектируемая веб-IDE, компилятор и ген
 
 ## Статус
 
-**Архитектура и game-side provider в разработке.** Ветка `feat/agent-api-v1-provider` содержит реализацию-кандидат Agent API v1 для Mindustry 160.5. Это ещё не готовый релиз: ADR-0015 остаётся PROPOSED; session/idempotency state пока не переживают рестарт, object/build surface остаётся ограниченным, встроенный Logic Editor bridge не завершён. IDE, compiler и RTOS также не реализованы.
+**Game-side provider в разработке.** В `main` находится базовый Agent API v1 provider для Mindustry 160.5; ветка `feat/schematic-base64` добавляет нативный импорт/экспорт схем. Это ещё не интегрированный релиз: ADR-0015 остаётся PROPOSED; session/idempotency state пока не переживают рестарт, object/build surface остаётся ограниченным, встроенный Logic Editor bridge не завершён. IDE, compiler и RTOS также не реализованы.
 
 Метки решений: **ACCEPTED** — подтверждено владельцем проекта; **PROPOSED** — архитектурная рекомендация; **OPEN** — требуется решение или проверка; **DEFERRED** — сознательно отложено.
 

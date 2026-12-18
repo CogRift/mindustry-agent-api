@@ -1193,7 +1193,7 @@ public final class AgentApiV1 {
             if (slug.isBlank()) slug = "schematic";
             if (slug.length() > 48) slug = slug.substring(0, 48);
             String digest = SchematicBase64Support.sha256(encoded);
-            String fileName = "mlogly-" + slug + "-" + digest.substring(0, 16) + ".msch";
+            String fileName = "mlogly-" + slug + "-" + digest + ".msch";
             Path destination = directory.resolve(fileName);
             byte[] bytes = java.util.Base64.getDecoder().decode(encoded);
 
