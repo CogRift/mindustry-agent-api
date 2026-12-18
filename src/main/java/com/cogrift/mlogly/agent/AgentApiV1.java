@@ -786,6 +786,22 @@ public final class AgentApiV1 {
                 validation.put("semanticValidatorAvailable", semantic.validatorAvailable());
                 validation.put("semanticValidationComplete", semantic.validatorAvailable());
                 validation.put("semanticDiagnostics", semantic.diagnostics());
+                CommandSchemaRegistry.ArgumentValidation typedArguments;
+                if (((Number) validation.getOrDefault("statementCount", 0)).intValue() == 1) {
+                    arc.struct.Seq<LStatement> parsed = LAssembler.read(code, privileged);
+                    typedArguments = parsed.size == 1
+                        ? CommandSchemaRegistry.validateArguments(commandId, parsed.first())
+                        : new CommandSchemaRegistry.ArgumentValidation(false, List.of());
+                } else {
+                    typedArguments = new CommandSchemaRegistry.ArgumentValidation(false, List.of(
+                        AgentJson.object("code", "SINGLE_COMMAND_REQUIRED",
+                            "message", "Typed command validation accepts exactly one statement")));
+                }
+                validation.put("typedArgumentValidationComplete", typedArguments.complete());
+                validation.put("argumentValidationComplete",
+                    typedArguments.complete() || (semantic.validatorAvailable() && typedArguments.diagnostics().isEmpty()));
+                validation.put("argumentDiagnostics", typedArguments.diagnostics());
+                if (!typedArguments.diagnostics().isEmpty()) validation.put("valid", false);
                 validation.put("requiredCapabilitiesKnown", true);
                 validation.put("requiredCapabilities", requiredCapabilities);
                 boolean effectMetadataAvailable = Boolean.TRUE.equals(command.get("effectMetadataAvailable"));

@@ -166,6 +166,56 @@ class CommandSchemaRegistryTest {
     }
 
     @Test
+    void validatesParsedArgumentFieldsEnumsRangesAndDynamicExpressionCompleteness() {
+        CommandSchemaRegistry.register(descriptor(null));
+        var valid = CommandSchemaRegistry.validateArguments("mlogly_example", new TypedStatement("core", "safe"));
+        assertTrue(valid.complete());
+        assertTrue(valid.diagnostics().isEmpty());
+
+        var invalidEnum = CommandSchemaRegistry.validateArguments(
+            "mlogly_example", new TypedStatement("core", "turbo"));
+        assertFalse(invalidEnum.diagnostics().isEmpty());
+
+        var missingField = CommandSchemaRegistry.validateArguments(
+            "mlogly_example", new MissingTypedStatement());
+        assertFalse(missingField.complete());
+        assertFalse(missingField.diagnostics().isEmpty());
+        CommandSchemaRegistry.unregister("mlogly_example");
+
+        var numeric = new CommandSchemaRegistry.Descriptor(
+            "mlogly_numeric", "test-mod", "numeric", "Numeric", "test",
+            1, 1, List.of(new CommandSchemaRegistry.Argument(
+                "amount", "number", true, null, List.of(), 1.0, 10.0, "")),
+            List.of(), "numeric-v1", "", "void",
+            CommandSchemaRegistry.EffectMetadata.unknown(), null);
+        CommandSchemaRegistry.register(numeric);
+        var outOfRange = CommandSchemaRegistry.validateArguments(
+            "mlogly_numeric", new NumericStatement("11"));
+        assertTrue(outOfRange.diagnostics().stream().anyMatch(d -> "VALUE_OUT_OF_RANGE".equals(d.get("code"))));
+
+        var dynamic = CommandSchemaRegistry.validateArguments(
+            "mlogly_numeric", new NumericStatement("sensor1+1"));
+        assertFalse(dynamic.complete());
+        assertTrue(dynamic.diagnostics().isEmpty());
+        CommandSchemaRegistry.unregister("mlogly_numeric");
+    }
+
+    public static final class TypedStatement {
+        public String target;
+        public String mode;
+        TypedStatement(String target, String mode) { this.target = target; this.mode = mode; }
+    }
+
+    public static final class MissingTypedStatement {
+        public String other = "value";
+    }
+
+    public static final class NumericStatement {
+        public String amount;
+        NumericStatement(String amount) { this.amount = amount; }
+    }
+
+    @Test
     void enforcesProcessorCapabilitiesAndSemanticValidator() {
         CommandSchemaRegistry.register(descriptor((source, context) ->
             source.contains("allowed")

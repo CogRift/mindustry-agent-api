@@ -132,6 +132,109 @@ public final class CommandSchemaRegistry {
         }
     }
 
+    public static ArgumentValidation validateArguments(String commandId, Object statement) {
+        Descriptor descriptor = DESCRIPTORS.get(commandId);
+        if (descriptor == null || statement == null) {
+            return new ArgumentValidation(false, List.of(AgentJson.object(
+                "code", "ARGUMENT_SCHEMA_UNAVAILABLE", "message", "No registered descriptor or parsed statement")));
+        }
+
+        List<Map<String, Object>> diagnostics = new ArrayList<>();
+        boolean complete = true;
+        for (int i = 0; i < descriptor.arguments().size(); i++) {
+            Argument argument = descriptor.arguments().get(i);
+            final int argumentIndex = i;
+            java.lang.reflect.Field field;
+            try {
+                field = statement.getClass().getField(argument.name());
+                if (java.lang.reflect.Modifier.isStatic(field.getModifiers())) {
+                    throw new NoSuchFieldException("static fields are not argument values");
+                }
+            } catch (ReflectiveOperationException failure) {
+                complete = false;
+                diagnostics.add(AgentJson.object(
+                    "code", "ARGUMENT_FIELD_MISSING", "argIndex", i,
+                    "argument", argument.name(), "expectedType", argument.type(),
+                    "message", "The parsed statement does not expose this public argument field"));
+                continue;
+            }
+
+            Object value;
+            try {
+                value = field.get(statement);
+            } catch (IllegalAccessException failure) {
+                complete = false;
+                diagnostics.add(AgentJson.object(
+                    "code", "ARGUMENT_FIELD_UNREADABLE", "argIndex", i,
+                    "argument", argument.name(), "message", "The parsed argument field is not readable"));
+                continue;
+            }
+
+            if (value == null) {
+                if (argument.required()) {
+                    diagnostics.add(AgentJson.object(
+                        "code", "REQUIRED_ARGUMENT_MISSING", "argIndex", i,
+                        "argument", argument.name(), "expectedType", argument.type()));
+                }
+                continue;
+            }
+
+            String valueText = value instanceof Enum<?> enumValue ? enumValue.name() : String.valueOf(value);
+            String actualType = value.getClass().getSimpleName();
+            boolean matches = switch (argument.type()) {
+                case "enum" -> (value instanceof Enum<?> || value instanceof String)
+                    && argument.enumValues().contains(valueText);
+                case "boolean" -> value instanceof Boolean
+                    || (value instanceof String text && (text.equalsIgnoreCase("true") || text.equalsIgnoreCase("false")));
+                case "number", "integer" -> validateNumericValue(argument, value, diagnostics, i, actualType);
+                case "string", "expression", "expression-or-symbol", "symbol" -> value instanceof String;
+                default -> value instanceof String || value instanceof Number || value instanceof Enum<?>;
+            };
+
+            if (!matches && diagnostics.stream().noneMatch(d -> Integer.valueOf(argumentIndex).equals(d.get("argIndex")))) {
+                diagnostics.add(AgentJson.object(
+                    "code", "ARGUMENT_TYPE_MISMATCH", "argIndex", i,
+                    "argument", argument.name(), "expectedType", argument.type(),
+                    "actualType", actualType));
+            }
+            if (argument.type().equals("number") || argument.type().equals("integer")) {
+                if (value instanceof String text && !isNumericLiteral(text)) complete = false;
+            }
+        }
+        return new ArgumentValidation(complete, List.copyOf(diagnostics));
+    }
+
+    private static boolean validateNumericValue(Argument argument, Object value,
+                                                List<Map<String, Object>> diagnostics,
+                                                int index, String actualType) {
+        Double numeric = null;
+        if (value instanceof Number number) numeric = number.doubleValue();
+        else if (value instanceof String text && isNumericLiteral(text)) numeric = Double.parseDouble(text);
+        else if (value instanceof String) return true; // expression: semantic validator owns evaluation
+        if (numeric == null || !Double.isFinite(numeric)) return false;
+        if ("integer".equals(argument.type()) && numeric != Math.rint(numeric)) {
+            diagnostics.add(AgentJson.object("code", "INTEGER_REQUIRED", "argIndex", index,
+                "argument", argument.name(), "actualType", actualType));
+            return false;
+        }
+        if ((argument.minValue() != null && numeric < argument.minValue())
+            || (argument.maxValue() != null && numeric > argument.maxValue())) {
+            diagnostics.add(AgentJson.object("code", "VALUE_OUT_OF_RANGE", "argIndex", index,
+                "argument", argument.name(), "value", numeric,
+                "minValue", argument.minValue(), "maxValue", argument.maxValue()));
+            return false;
+        }
+        return true;
+    }
+
+    private static boolean isNumericLiteral(String value) {
+        try {
+            return Double.isFinite(Double.parseDouble(value));
+        } catch (NumberFormatException ignored) {
+            return false;
+        }
+    }
+
     private static void validateDefault(Argument argument) {
         Object value = argument.defaultValue();
         if (value == null) return;
@@ -383,6 +486,8 @@ public final class CommandSchemaRegistry {
     }
 
     public record Diagnostic(String code, String message, String argument) {}
+    public record ArgumentValidation(boolean complete, List<Map<String, Object>> diagnostics) {}
+
     public record Validation(boolean validatorAvailable, List<Map<String, Object>> diagnostics) {}
     public record ValidationContext(Integer processorId, String processorKind, boolean privileged) {}
 }
