@@ -91,7 +91,8 @@ done
 [[ -n "$FIXTURE_LINE" ]] || { cat "$WORK/server.log" >&2; echo "Mindustry processor/memory fixture was not created" >&2; exit 1; }
 read -r MICRO_ID CELL_ID LOGIC_ID BANK_ID < <(python3 - "$FIXTURE_LINE" <<'FIXTUREPY'
 import re, sys
-fields = dict(re.findall(r'(microProcessorId|memoryCellId|logicProcessorId|memoryBankId)=(\d+)', sys.argv[1]))
+clean_line = re.sub(r'\x1b\[[0-9;]*m', '', sys.argv[1])
+fields = dict(re.findall(r'(microProcessorId|memoryCellId|logicProcessorId|memoryBankId)=(\d+)', clean_line))
 names = ("microProcessorId", "memoryCellId", "logicProcessorId", "memoryBankId")
 if set(fields) != set(names):
     raise SystemExit(f"invalid fixture line: {sys.argv[1]}")
