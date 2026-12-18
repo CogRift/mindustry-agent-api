@@ -323,6 +323,7 @@ public final class AgentApiV1 {
             "memoryCapacities", AgentJson.object("cell", 64, "bank", 512),
             "debugSessions", sessions.status(),
             "operationJournal", operations.status(),
+            "traceHistory", trace.status(),
             "runtimeClock", AgentJson.object(
                 "symbol", "@second",
                 "kind", "simulation",
@@ -363,7 +364,8 @@ public final class AgentApiV1 {
             ),
             "schemaRevision", commandSchemaRevision(),
             "objectSchemaRevisions", ObjectPropertyCatalog.revisions(),
-            "operationJournal", operations.status()
+            "operationJournal", operations.status(),
+            "traceHistory", trace.status()
         );
     }
 

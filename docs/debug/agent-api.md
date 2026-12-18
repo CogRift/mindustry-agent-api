@@ -185,3 +185,8 @@ Provider limits are advertised through `core.getCapabilities`: 950,000 Base64 ch
 ### Trace schema
 
 sequence, processorId, taskId, taskInstanceId/threadId, segmentId, programCounter/instructionIndex, tick/timestamp, commandId, eventType and optional memory/variable/object refs. Trace storage is bounded by an explicit user retention policy; dropped spans and backpressure are visible.
+
+
+### Durable sampled trace history
+
+The sampled event ring is persisted to `trace-history.json` in the mod config directory (5,000 events / 4 MiB), with atomic replacement and 250 ms background flushes. Sequence numbers continue across provider restarts; each event carries `providerInstanceId` so clients can identify the runtime generation. Abrupt termination may lose up to roughly one flush interval of recent samples. Debug sessions and live WebSocket subscriptions still expire on restart and must be recreated.

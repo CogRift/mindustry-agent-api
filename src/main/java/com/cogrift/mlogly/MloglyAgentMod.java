@@ -52,7 +52,8 @@ public final class MloglyAgentMod extends Mod {
             Fi tokenFile = getConfigFolder().child("agent.token");
             String token = AgentTokenStore.loadOrCreate(Path.of(tokenFile.absolutePath()));
 
-            traceBuffer = new AgentTraceBuffer();
+            Fi traceHistory = getConfigFolder().child("trace-history.json");
+            traceBuffer = new AgentTraceBuffer(Path.of(traceHistory.absolutePath()));
             Fi operationJournal = getConfigFolder().child("operation-journal.json");
             agentServer = new AgentHttpServer(port, token, identity, traceBuffer,
                 Path.of(operationJournal.absolutePath()));
@@ -118,6 +119,10 @@ public final class MloglyAgentMod extends Mod {
         if (agentServer != null) {
             agentServer.close();
             agentServer = null;
+        }
+        if (traceBuffer != null) {
+            traceBuffer.close();
+            traceBuffer = null;
         }
     }
 }

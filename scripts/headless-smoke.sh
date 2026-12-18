@@ -283,6 +283,10 @@ assert "objects.getSchema" in caps["payload"]["namespaces"]["objects"], caps
 assert caps["payload"]["objectSchemaRevisions"]["building"].startswith("mindustry-160.5"), caps
 assert caps["payload"]["operationJournal"]["durable"] is True, caps
 assert caps["payload"]["operationJournal"]["healthy"] is True, caps
+assert caps["payload"]["traceHistory"]["durable"] is True, caps
+assert caps["payload"]["traceHistory"]["healthy"] is True, caps
+assert caps["payload"]["traceHistory"]["maxEvents"] == 5000, caps
+assert caps["payload"]["traceHistory"]["persistedThroughSequence"] <= caps["payload"]["traceHistory"]["latestSequence"], caps
 assert "commands.listCommands" in caps["payload"]["namespaces"]["commands"], caps
 assert "processors.getTopology" in caps["payload"]["namespaces"]["processors"], caps
 assert "debug.subscribeTrace" in caps["payload"]["namespaces"]["debug"], caps
