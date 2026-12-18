@@ -1091,7 +1091,17 @@ public final class AgentApiV1 {
                 if (building.id == id && building.isValid()) result[0] = building;
             });
         }
-        return result[0];
+        if (result[0] != null) return result[0];
+
+        // Non-updating blocks (notably memory cells/banks) may not be members of Groups.build.
+        // Resolve them from the authoritative tile grid instead of treating them as absent.
+        if (Vars.world != null && Vars.world.tiles != null) {
+            for (mindustry.world.Tile tile : Vars.world.tiles) {
+                Building building = tile == null ? null : tile.build;
+                if (building != null && building.id == id && building.isValid()) return building;
+            }
+        }
+        return null;
     }
 
     private Map<String, Object> createDebugSession() {
