@@ -126,6 +126,10 @@ The mutation journal persists in the mod config directory. It is bounded to 1,02
 - Server backpressure returns `BACKPRESSURE`, `retryable=true` and `details.retryAfterMs`; client respects that delay.
 - Rate limits return `RATE_LIMITED` with a retry hint.
 
+### Mod command schema extension
+
+Mods that already register an `LAssembler.customParsers` entry can register a typed descriptor with `CommandSchemaRegistry`. Descriptors include stable syntax identity, owner, category, argument types/defaults/enums/ranges, arity, processor capabilities, schema revision and an optional semantic validator. Parser registration remains owned by the originating mod. A parser with no descriptor remains schema-incomplete. If its descriptor omits a semantic validator, `validateCommand` reports `semanticValidationComplete=false`; native parser acceptance does not claim semantic completeness.
+
 ### Command validation
 
 `commands.validateCommand` validates against the active game/mod command registry, not an IDE-hardcoded table. A successful response includes `valid`, normalized operation/arguments, `effectClass` or `effectClasses[]`, `effectSchemaVersion`, estimated cost and required capabilities. Invalid responses identify `argIndex`, expected type and allowed values where applicable.

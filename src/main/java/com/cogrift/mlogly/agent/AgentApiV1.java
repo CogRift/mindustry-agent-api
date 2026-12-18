@@ -301,6 +301,7 @@ public final class AgentApiV1 {
             "supportedVersions", List.of(API_VERSION),
             "namespaces", namespaces,
             "objectSchemaRevisions", ObjectPropertyCatalog.revisions(),
+            "modCommandSchemaApiVersion", 1,
             "transports", webSocketUrl == null ? List.of("http-json") : List.of("http-json", "websocket"),
             "limits", AgentJson.object(
                 "maxRequestBytes", 1_048_576,
@@ -659,13 +660,19 @@ public final class AgentApiV1 {
         }
 
         for (String commandId : LAssembler.customParsers.keys()) {
-            discovered.putIfAbsent(commandId, AgentJson.object(
-                "commandId", commandId,
-                "source", "active-mod-parser",
-                "schemaAvailable", false,
-                "arguments", List.of(),
-                "schemaNote", "The custom parser does not expose a public argument schema"
-            ));
+            Map<String, Object> registeredSchema = CommandSchemaRegistry.describe(commandId);
+            if (registeredSchema != null) {
+                discovered.putIfAbsent(commandId, registeredSchema);
+            } else {
+                discovered.putIfAbsent(commandId, AgentJson.object(
+                    "commandId", commandId,
+                    "source", "active-mod-parser",
+                    "schemaAvailable", false,
+                    "schemaComplete", false,
+                    "arguments", List.of(),
+                    "schemaNote", "The parser owner has not registered a typed schema with CommandSchemaRegistry"
+                ));
+            }
         }
 
         List<Map<String, Object>> result = new ArrayList<>(discovered.values());
@@ -733,8 +740,10 @@ public final class AgentApiV1 {
         if (code.length() > MAX_CODE_CHARS) throw new ApiException("CODE_TOO_LARGE", "MLOG source exceeds maxCodeChars", 413, false);
 
         boolean privileged = false;
+        LogicBlock.LogicBuild processorContext = null;
         if (payload.get("processorId") != null) {
-            privileged = requireProcessor(payload).block.privileged;
+            processorContext = requireProcessor(payload);
+            privileged = processorContext.block.privileged;
         }
 
         Map<String, Object> validation = validateCode(code, privileged);
@@ -752,7 +761,34 @@ public final class AgentApiV1 {
         validation.put("effectClasses", List.of("unclassified"));
         validation.put("effectSchemaVersion", "mindustry-v160.5-unclassified");
         validation.put("estimatedCost", validation.get("instructionCount"));
-        validation.put("requiredCapabilities", privileged ? List.of("privileged-processor") : List.of("logic-processor"));
+        List<String> requiredCapabilities = privileged ? List.of("privileged-processor") : List.of("logic-processor");
+        validation.put("requiredCapabilities", requiredCapabilities);
+        if (command != null && "active-mod-parser".equals(command.get("source"))) {
+            boolean schemaAvailable = Boolean.TRUE.equals(command.get("schemaAvailable"));
+            validation.put("schemaAvailable", schemaAvailable);
+            validation.put("schemaComplete", Boolean.TRUE.equals(command.get("schemaComplete")));
+            if (schemaAvailable) {
+                @SuppressWarnings("unchecked")
+                List<String> declared = (List<String>) command.getOrDefault("requiredCapabilities", List.of());
+                requiredCapabilities = declared;
+                CommandSchemaRegistry.Validation semantic = CommandSchemaRegistry.validate(
+                    commandId, code,
+                    processorContext == null ? null : new CommandSchemaRegistry.ValidationContext(
+                        processorContext.id, processorKind((LogicBlock) processorContext.block),
+                        processorContext.block.privileged));
+                validation.put("semanticValidatorAvailable", semantic.validatorAvailable());
+                validation.put("semanticValidationComplete", semantic.validatorAvailable());
+                validation.put("semanticDiagnostics", semantic.diagnostics());
+                validation.put("requiredCapabilitiesKnown", true);
+                validation.put("requiredCapabilities", requiredCapabilities);
+                if (!semantic.diagnostics().isEmpty()) validation.put("valid", false);
+            } else {
+                validation.put("semanticValidatorAvailable", false);
+                validation.put("semanticValidationComplete", false);
+                validation.put("semanticDiagnostics", List.of());
+                validation.put("requiredCapabilitiesKnown", false);
+            }
+        }
         validation.put("schemaRevision", commandSchemaRevision());
         return validation;
     }

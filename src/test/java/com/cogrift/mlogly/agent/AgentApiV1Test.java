@@ -46,6 +46,7 @@ class AgentApiV1Test {
         Map<?, ?> objectSchemas = (Map<?, ?>) payload.get("objectSchemaRevisions");
         assertTrue(String.valueOf(objectSchemas.get("building")).startsWith("mindustry-160.5"));
         assertTrue(String.valueOf(objectSchemas.get("unit")).startsWith("mindustry-160.5"));
+        assertEquals(1, payload.get("modCommandSchemaApiVersion"));
         Map<?, ?> limits = (Map<?, ?>) payload.get("limits");
         assertEquals(128 * 128, limits.get("maxSchematicTiles"));
         assertEquals(64, limits.get("maxSchematicExportDimension"));
