@@ -71,3 +71,7 @@ Batch mode accepts several commands in one stdin stream, so the agent issues one
 The full `./gradlew clean test` run is blocked in the Local Commander execution cgroup by the native process/thread limit (`pids.max=32`). This is an environment BLOCKED result, not a test failure. Focused JUnit run for `AgentApiV1Test` and `AgentOperationSchemaCatalogTest` passed 29/29 after the `world.query.links` change. Use a constrained JVM and Gradle worker configuration when retrying: `JAVA_TOOL_OPTIONS="-Xss256k -XX:ActiveProcessorCount=2"`, `./gradlew test --no-daemon --max-workers=1`.
 
 Focused tests cover schema validation for `world.edit.place/destroy/commit`, `world.place.*`, `config.set`, `config.setBatch`, and the link descriptor shape; the live Stage 2/3 sandbox checks cover mutation behavior. The `world.query.links` descriptor test covers the stable link-type shape; actual Mindustry Building graph traversal requires the live game-thread sandbox.
+
+## Gradle build workaround
+
+Gradle build blocked by Local Commander cgroup pids.max=32. Workaround: run `./gradlew jar` from user terminal manually. Auto-install hook needs manual verification: touch source, run gradlew jar, check JAR md5 in `~/.local/share/Mindustry/mods/` changed.
