@@ -133,6 +133,39 @@ tasks.named('jar', Jar) {
             'Mindustry-Target': 'v160.5'
         )
     }
+
+    // Always run the install step, even when Gradle considers the JAR up-to-date.
+    outputs.upToDateWhen { false }
+    doLast {
+        String configuredDir = providers.gradleProperty('mindustryModsDir').orNull
+                ?: System.getenv('MINDUSTRY_MODS_DIR')
+                ?: new File(System.getProperty('user.home'), '.local/share/Mindustry/mods').absolutePath
+        File modsDir = file(configuredDir)
+        if (!modsDir.exists() && !modsDir.mkdirs()) {
+            throw new GradleException("Could not create Mindustry mods directory: " + modsDir)
+        }
+
+        File source = archiveFile.get().asFile
+        File destination = new File(modsDir, source.name)
+        if (destination.isFile() && sha256(destination) == sha256(source)) {
+            logger.lifecycle("Mindustry mod already current: " + destination)
+            return
+        }
+
+        File temporary = new File(modsDir, source.name + '.part')
+        java.nio.file.Files.copy(source.toPath(), temporary.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        try {
+            java.nio.file.Files.move(temporary.toPath(), destination.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+        } catch (java.nio.file.AtomicMoveNotSupportedException ignored) {
+            java.nio.file.Files.move(temporary.toPath(), destination.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        }
+        logger.lifecycle("Installed Mindustry mod: " + destination)
+        logger.lifecycle("SHA-256: " + sha256(destination))
+    }
 }
 
 tasks.withType(Test).configureEach {
