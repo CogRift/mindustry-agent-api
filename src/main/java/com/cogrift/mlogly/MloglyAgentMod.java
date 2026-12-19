@@ -10,6 +10,7 @@ import com.cogrift.mlogly.agent.AgentHttpServer;
 import com.cogrift.mlogly.agent.AgentTraceBuffer;
 import com.cogrift.mlogly.testing.HeadlessTestFixtures;
 import com.cogrift.mlogly.ui.LogicEditorBridge;
+import com.cogrift.mlogly.ui.AgentActivityPanel;
 import mindustry.core.Version;
 import mindustry.game.EventType.ClientLoadEvent;
 import mindustry.mod.Mod;
@@ -19,6 +20,7 @@ import java.nio.file.Path;
 
 public final class MloglyAgentMod extends Mod {
     private AgentHttpServer agentServer;
+    private AgentActivityPanel activityPanel;
     private AgentTraceBuffer traceBuffer;
     private GameIdentity identity;
     private String state = "not-started";
@@ -61,12 +63,14 @@ public final class MloglyAgentMod extends Mod {
                 Path.of(operationJournal.absolutePath()));
             agentServer.start();
             boundPort = agentServer.port();
+            Events.on(ClientLoadEvent.class, event -> { if(agentServer != null) activityPanel = new AgentActivityPanel(agentServer); });
             state = "ready";
 
             Core.app.addListener(new ApplicationListener() {
                 @Override
                 public void update() {
                     if (traceBuffer != null) traceBuffer.sample();
+                    if (activityPanel != null) activityPanel.update();
                 }
 
                 @Override

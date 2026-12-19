@@ -105,6 +105,155 @@ public final class AgentOperationSchemaCatalog {
         addMemoryOperation("memory.readBank", false, 512);
         addMemoryOperation("memory.writeBank", true, 512);
 
+        Map<String, Object> point = schema(List.of("x", "y"), props(
+            "x", integer(0, 32767, null), "y", integer(0, 32767, null)));
+        add("world.query.tile", "http-json", "none", false, true,
+            schema(List.of("x", "y"), props("x", integer(0, 32767, null), "y", integer(0, 32767, null))),
+            response(List.of("x", "y", "type", "rotation", "team"), props(
+                "x", integer(0, 32767, null), "y", integer(0, 32767, null), "type", str(128),
+                "rotation", integer(0, 3, null), "team", integer(-1, 255, null), "health", nullableNumber(0, null),
+                "config", anyValue())));
+        add("world.query.blocksInRadius", "http-json", "none", false, true,
+            schema(List.of("x", "y", "radius"), props("x", integer(0, 32767, null),
+                "y", integer(0, 32767, null), "radius", number(0, 128.0, null),
+                "types", array(str(128), 256), "chunkSize", integer(1, 200, 100))),
+            response(List.of("cursor", "blocks", "total", "hasMore"), props(
+                "cursor", nullableString(128), "blocks", array(objectAny(), 200),
+                "total", integer(0, 100000, null), "hasMore", bool())));
+        add("world.query.blocksInRadiusNext", "http-json", "none", false, true,
+            schema(List.of("cursor"), props("cursor", str(128))),
+            response(List.of("cursor", "blocks", "total", "hasMore"), props(
+                "cursor", nullableString(128), "blocks", array(objectAny(), 200),
+                "total", integer(0, 100000, null), "hasMore", bool())));
+        add("world.query.blocksInRect", "http-json", "none", false, true,
+            schema(List.of("start", "end"), props("start", point, "end", point,
+                "types", array(str(128), 256), "chunkSize", integer(1, 200, 100))),
+            response(List.of("cursor", "blocks", "total", "hasMore"), props(
+                "cursor", nullableString(128), "blocks", array(objectAny(), 200),
+                "total", integer(0, 100000, null), "hasMore", bool())));
+        add("world.query.worldSnapshot", "http-json", "none", false, true,
+            schema(List.of("start", "end", "chunkSize"), props("start", point, "end", point,
+                "chunkSize", integer(1, 200, null))),
+            response(List.of("cursor", "tiles", "total", "hasMore"), props(
+                "cursor", nullableString(128), "tiles", array(objectAny(), 200),
+                "total", integer(0, 100000, null), "hasMore", bool())));
+        add("world.query.links", "http-json", "none", false, true,
+            schema(List.of("x", "y"), props("x", integer(0, 32767, null), "y", integer(0, 32767, null))),
+            response(List.of("links"), props("links", array(objectAny(), 256))));
+        add("config.get", "http-json", "none", false, true,
+            schema(List.of("x", "y"), props("x", integer(0, 32767, null), "y", integer(0, 32767, null))),
+            response(List.of("current", "type"), props("current", anyValue(), "type", str(128))));
+
+        add("config.listPossible", "http-json", "none", false, true,
+            schema(List.of(), props("x", integer(0,32767,null), "y", integer(0,32767,null), "type", str(128)),
+                anyOf(requiredOnly("x","y"), requiredOnly("type"))),
+            response(List.of("values","supportsSetVar"), props("values",array(objectAny(),4096),"multi",bool(),"supportsSetVar",bool(),"type",str(128))));
+        add("display.getContent", "http-json", "none", false, true,
+            schema(List.of("x","y"),props("x",integer(0,32767,null),"y",integer(0,32767,null))),
+            response(List.of("type","width","height","texts","drawOpsCount","coordinateSystem"),props(
+                "type",str(64),"width",integer(1,4096,null),"height",integer(1,4096,null),"pixelsBase64",str(4000000),
+                "texts",array(objectAny(),4096),"drawOpsCount",integer(0,Long.MAX_VALUE,null),"lastFlushTick",anyValue(),
+                "coordinateSystem",enumString("bottom-left-origin, y-up"))));
+        add("display.getPixels", "http-json", "none", false, true,
+            schema(List.of("x","y","format"),props("x",integer(0,32767,null),"y",integer(0,32767,null),
+                "format",objectWith("type","string","enum",List.of("rgba","png","base64")))),
+            response(List.of("width","height","data","format","coordinateSystem"),props(
+                "width",integer(1,4096,null),"height",integer(1,4096,null),"data",str(4000000),"format",str(16),
+                "coordinateSystem",enumString("bottom-left-origin, y-up"))));
+
+        Map<String,Object> editPlace=schema(List.of("x","y","type"),props("x",integer(0,32767,null),"y",integer(0,32767,null),"type",str(128),"rotation",integer(0,3,0),"config",anyValue(),"team",integer(0,255,null)));
+        Map<String,Object> editPoint=schema(List.of("x","y"),props("x",integer(0,32767,null),"y",integer(0,32767,null)));
+        Map<String,Object> editModify=schema(List.of("x","y"),props("x",integer(0,32767,null),"y",integer(0,32767,null),"type",str(128),"rotation",integer(0,3,null),"config",anyValue(),"team",integer(0,255,null)));
+        Map<String,Object> editBatch=props("blocks",array(editPlace,256),"mode",objectWith("type","string","enum",List.of("single","batch")),"preview",bool(false));
+        Map<String,Object> editResult=response(List.of("previewId","placed","failed"),props("previewId",nullableString(128),"placed",array(objectAny(),256),"failed",array(objectAny(),256),"willPlace",array(objectAny(),256),"willDestroy",array(objectAny(),256),"willModify",array(objectAny(),256),"overlaps",array(objectAny(),256),"warnings",array(str(256),256),"nonUnitBlocks",array(objectAny(),256)));
+        add("world.edit.place","http-json","always",false,true,"write",schema(List.of("blocks"),editBatch),editResult);
+        add("world.edit.destroy","http-json","always",false,true,"write",schema(List.of("blocks"),props("blocks",array(editPoint,256),"mode",objectWith("type","string","enum",List.of("single","batch")),"preview",bool(false))),editResult);
+        add("world.edit.modify","http-json","always",false,true,"write",schema(List.of("blocks"),props("blocks",array(editModify,256),"mode",objectWith("type","string","enum",List.of("single","batch")),"preview",bool(false))),editResult);
+        add("world.edit.setRotation","http-json","always",false,true,"write",schema(List.of("blocks","rotation"),props("blocks",array(editPoint,256),"rotation",integer(0,3,null),"preview",bool(false))),editResult);
+        add("world.edit.setConfig","http-json","always",false,true,"write",schema(List.of("x","y","config"),props("x",integer(0,32767,null),"y",integer(0,32767,null),"config",anyValue())),response(List.of("ok","previousConfig"),props("ok",bool(),"previousConfig",anyValue(),"possibleValues",array(objectAny(),4096))));
+        add("config.set","http-json","always",false,true,"write",schema(List.of("x","y","config"),props("x",integer(0,32767,null),"y",integer(0,32767,null),"config",anyValue())),response(List.of("ok","previous"),props("ok",bool(),"previous",anyValue(),"validationError",str(256))));
+        Map<String,Object> configEntry=schema(List.of("x","y","config"),props("x",integer(0,32767,null),"y",integer(0,32767,null),"config",anyValue()));
+        add("config.setBatch","http-json","always",false,true,"write",schema(List.of("blocks"),props("blocks",array(configEntry,256),"preview",bool(false))),editResult);
+        add("world.edit.commit","http-json","always",false,true,"write",schema(List.of("previewId","confirm"),props("previewId",str(128),"confirm",objectWith("type","boolean","const",true),"acceptNonUnitBlocks",bool(false))),editResult);
+        add("world.edit.cancel","http-json","always",false,true,"write",schema(List.of("previewId"),props("previewId",str(128))),response(List.of("ok"),props("ok",bool())));
+
+        add("world.edit.select","http-json","none",false,true,schema(List.of("mode"),props("mode",objectWith("type","string","enum",List.of("rect","line","circle","radius","type")),"start",point,"end",point,"center",point,"radius",number(0,128.0,null),"type",str(128))),response(List.of("selectionId","count","bounds"),props("selectionId",str(128),"count",integer(0,100000,null),"bounds",objectAny())));
+        add("world.edit.selectionInfo","http-json","none",false,true,schema(List.of("selectionId"),props("selectionId",str(128),"offset",integer(0,100000,null),"limit",integer(1,200,null))),response(List.of("blocks","total"),props("blocks",array(objectAny(),200),"total",integer(0,100000,null))));
+        add("world.edit.selectionCopy","http-json","none",false,true,schema(List.of("selectionId"),props("selectionId",str(128))),response(List.of("blocks","origin","bounds"),props("blocks",array(objectAny(),100000),"origin",objectAny(),"bounds",objectAny())));
+        add("world.edit.selectionMirror","http-json","none",false,true,schema(List.of("selectionId","axis"),props("selectionId",str(128),"axis",objectWith("type","string","enum",List.of("x","y")))),response(List.of("blocks"),props("blocks",array(objectAny(),100000))));
+        add("world.edit.selectionRotate","http-json","none",false,true,schema(List.of("selectionId","quarterTurns"),props("selectionId",str(128),"quarterTurns",integer(1,3,null))),response(List.of("blocks"),props("blocks",array(objectAny(),100000))));
+        add("world.edit.selectionSaveToSchematic","http-json","none",false,true,schema(List.of("selectionId","name"),props("selectionId",str(128),"name",str(128),"tags",objectAny())),response(List.of("schematicId","base64"),props("schematicId",str(128),"base64",str(4000000))));
+        add("world.edit.selectionClear","http-json","none",false,true,schema(List.of("selectionId"),props("selectionId",str(128))),response(List.of("ok"),props("ok",bool())));
+        add("world.edit.selectionDelete","http-json","always",false,true,"write",schema(List.of("selectionId"),props("selectionId",str(128))),editResult);
+
+        Map<String,Object> placementResult=response(List.of("placed","failed"),props("previewId",nullableString(128),"placed",array(objectAny(),100000),"failed",array(objectAny(),100000),"path",array(objectAny(),100000),"bridges",array(objectAny(),4096),"intersections",array(objectAny(),4096),"overlaps",array(objectAny(),4096),"nonUnitBlocks",array(objectAny(),4096),"warnings",array(str(256),256),"links",array(objectAny(),4096),"rangeChecks",array(objectAny(),4096),"rejected",array(objectAny(),4096)));
+        add("world.place.line","http-json","always",false,true,"write",schema(List.of("start","end","type","preview"),props("start",point,"end",point,"type",str(128),"rotation",integer(0,3,0),"direction",integer(0,3,null),"preview",objectWith("type","boolean","const",true))),placementResult);
+        add("world.place.square","http-json","always",false,true,"write",schema(List.of("start","end","type","preview"),props("start",point,"end",point,"type",str(128),"fill",bool(false),"border",bool(true),"rotation",integer(0,3,0),"preview",objectWith("type","boolean","const",true))),placementResult);
+        add("world.place.circle","http-json","always",false,true,"write",schema(List.of("center","radius","type","preview"),props("center",point,"radius",number(0,128.0,null),"type",str(128),"fill",bool(false),"preview",objectWith("type","boolean","const",true))),placementResult);
+        add("world.place.conveyorAuto","http-json","always",false,true,"write",schema(List.of("start","end","type","preview"),props("start",point,"end",point,"type",str(128),"allowBridges",bool(false),"allowIntersections",bool(false),"preview",objectWith("type","boolean","const",true))),placementResult);
+        add("world.place.conveyorAuto.commit","http-json","always",false,true,"write",schema(List.of("previewId","confirm"),props("previewId",str(128),"confirm",objectWith("type","boolean","const",true),"acceptNonUnitBlocks",bool(false))),placementResult);
+        add("world.place.powerConnect","http-json","always",false,true,"write",schema(List.of("nodeBlock","targets","preview"),props("nodeBlock",point,"targets",array(point,256),"preview",objectWith("type","boolean","const",true))),placementResult);
+        add("world.place.connect","http-json","always",false,true,"write",schema(List.of("a","b","mode","preview"),props("a",point,"b",point,"mode",objectWith("type","string","enum",List.of("conveyor","power","logic","liquid")),"preview",objectWith("type","boolean","const",true))),placementResult);
+        add("world.place.setDirection","http-json","always",false,true,"write",schema(List.of("blocks","direction","preview"),props("blocks",array(point,256),"direction",integer(0,3,null),"preview",objectWith("type","boolean","const",true))),placementResult);
+        add("world.place.bridge","http-json","always",false,true,"write",schema(List.of("start","end","type","preview"),props("start",point,"end",point,"type",str(128),"maxSpan",integer(1,64,6),"preview",objectWith("type","boolean","const",true))),placementResult);
+        add("world.place.confirm","http-json","always",false,true,"write",schema(List.of("previewId","confirm"),props("previewId",str(128),"confirm",objectWith("type","boolean","const",true),"acceptNonUnitBlocks",bool(false))),placementResult);
+        add("world.place.cancel","http-json","always",false,true,"write",schema(List.of("previewId"),props("previewId",str(128))),response(List.of("ok"),props("ok",bool())));
+
+        add("player.list","http-json","none",false,true,schema(List.of(),props("team",integer(0,255,null))),response(List.of("players"),props("players",array(objectAny(),4096))));
+        add("player.get","http-json","none",false,true,schema(List.of("id"),props("id",integer(0,Integer.MAX_VALUE,null))),response(List.of("id","name","team","x","y","dead"),props("id",integer(0,Integer.MAX_VALUE,null),"name",str(128),"team",integer(0,255,null),"x",number(-1000000d,1000000d,null),"y",number(-1000000d,1000000d,null),"dead",bool(),"unitId",anyValue(),"controllerType",str(128),"health",number(0,null,null),"maxHealth",number(0,null,null))));
+        add("player.moveTo","http-json","always",false,true,"write",schema(List.of("playerId","mode"),props("playerId",integer(0,Integer.MAX_VALUE,null),"mode",objectWith("type","string","enum",List.of("to","by","toPlayer","toBlock")),"target",point,"playerTarget",integer(0,Integer.MAX_VALUE,null),"blockTarget",point,"offset",point)),response(List.of("ok","x","y"),props("ok",bool(),"x",number(-1000000d,1000000d,null),"y",number(-1000000d,1000000d,null))));
+        add("player.respawn","http-json","always",false,true,"write",schema(List.of("playerId"),props("playerId",integer(0,Integer.MAX_VALUE,null),"coreBlock",point)),response(List.of("ok","pos"),props("ok",bool(),"pos",objectAny())));
+        add("player.damage","http-json","none",false,true,schema(List.of("playerId"),props("playerId",integer(0,Integer.MAX_VALUE,null))),response(List.of("hp","maxHp"),props("hp",number(0,null,null),"maxHp",number(0,null,null),"lastDamage",anyValue(),"sourceType",anyValue())));
+        add("resources.block","http-json","none",false,true,schema(List.of("x","y"),props("x",integer(0,32767,null),"y",integer(0,32767,null),"mode",objectWith("type","string","enum",List.of("items","liquids","both")))),response(List.of("items","liquids","capacity"),props("items",objectAny(),"liquids",objectAny(),"capacity",objectAny())));
+        add("resources.core","http-json","none",false,true,schema(List.of(),props("teamId",integer(0,255,null))),response(List.of("items","liquids"),props("items",objectAny(),"liquids",objectAny(),"teamId",integer(0,255,null))));
+        add("resources.all","http-json","none",false,true,schema(List.of(),props()),response(List.of("cores"),props("cores",array(objectAny(),256))));
+        add("chat.send","http-json","always",false,true,"write",schema(List.of("message"),props("message",str(2048),"team",bool(false),"playerId",integer(0,Integer.MAX_VALUE,null),"asAdmin",bool(false))),response(List.of("ok","messageId"),props("ok",bool(),"messageId",str(128))));
+        add("chat.messages","http-json","none",false,true,schema(List.of(),props("since",number(0,null,null),"limit",integer(1,500,100),"team",bool(false))),response(List.of("messages"),props("messages",array(objectAny(),500))));
+        add("chat.sendServer","http-json","always",false,true,"write",schema(List.of("message"),props("message",str(2048))),response(List.of("ok","messageId"),props("ok",bool(),"messageId",str(128))));
+
+        add("player.possess","http-json","always",false,true,"write",schema(List.of("playerId","target"),props("playerId",integer(0,Integer.MAX_VALUE,null),"target",objectWith("type","string","enum",List.of("unit","turret","block")),"targetId",integer(0,Integer.MAX_VALUE,null),"targetPos",point)),response(List.of("ok","possessedType","possessedId"),props("ok",bool(),"possessedType",str(32),"possessedId",integer(0,Integer.MAX_VALUE,null))));
+        add("player.unpossess","http-json","always",false,true,"write",schema(List.of("playerId"),props("playerId",integer(0,Integer.MAX_VALUE,null))),response(List.of("ok"),props("ok",bool())));
+        add("unit.list","http-json","none",false,true,schema(List.of(),props("team",integer(0,255,null),"radius",number(0,512.0,null),"x",number(-1000000d,1000000d,null),"y",number(-1000000d,1000000d,null))),response(List.of("units"),props("units",array(objectAny(),10000))));
+        add("unit.getState","http-json","none",false,true,schema(List.of("id"),props("id",integer(0,Integer.MAX_VALUE,null))),response(List.of("id","type","team","x","y","health"),props("id",integer(0,Integer.MAX_VALUE,null),"type",str(128),"team",integer(0,255,null),"x",number(-1000000d,1000000d,null),"y",number(-1000000d,1000000d,null),"health",number(0,null,null),"controller",str(128),"command",str(128),"flags",array(str(128),128))));
+        add("unit.command","http-json","always",false,true,"write",schema(List.of("ids","command"),props("ids",array(integer(0,Integer.MAX_VALUE,null),256),"command",objectWith("type","string","enum",List.of("move","attack","patrol","follow","stop","mine")),"target",point,"followId",integer(0,Integer.MAX_VALUE,null))),response(List.of("ok","applied"),props("ok",bool(),"applied",array(objectAny(),256))));
+        add("unit.control","http-json","always",false,true,"write",schema(List.of("id","action"),props("id",integer(0,Integer.MAX_VALUE,null),"action",objectWith("type","string","enum",List.of("shoot","move","launch","drill","stop","aim")),"x",number(-1000000d,1000000d,null),"y",number(-1000000d,1000000d,null),"aimX",number(-1000000d,1000000d,null),"aimY",number(-1000000d,1000000d,null),"drillX",integer(0,32767,null),"drillY",integer(0,32767,null),"launch",bool())),response(List.of("ok"),props("ok",bool(),"state",objectAny())));
+        add("unit.enemyCommands","http-json","none",false,true,schema(List.of(),props("team",integer(0,255,null))),response(List.of("units"),props("units",array(objectAny(),10000))));
+        add("unit.controlMultiple","http-json","always",false,true,"write",schema(List.of("ids","action"),props("ids",array(integer(0,Integer.MAX_VALUE,null),256),"action",objectWith("type","string","enum",List.of("shoot","move","launch","drill","stop","aim")),"params",objectAny())),response(List.of("applied","failed"),props("applied",array(objectAny(),256),"failed",array(objectAny(),256))));
+
+        add("snapshot.create","http-json","always",false,true,schema(List.of("categories"),props("categories",array(objectWith("type","string","enum",List.of("messages","processorNotifications","blockChanges","attention","playerChanges","chat","resources","displays")),8),"since",str(128),"maxBlocks",integer(1,10000,1000),"maxMessages",integer(1,500,100))),response(List.of("snapshotId","since","deltas"),props("snapshotId",str(128),"since",nullableString(128),"deltas",objectAny(),"summaryOnly",bool(false))));
+        add("snapshot.playerChanges","http-json","none",false,true,schema(List.of("snapshotId","playerId"),props("snapshotId",str(128),"playerId",integer(0,Integer.MAX_VALUE,null),"categories",array(str(128),8))),response(List.of("playerId","changes"),props("playerId",integer(0,Integer.MAX_VALUE,null),"changes",objectAny())));
+        add("snapshot.ack","http-json","always",false,true,"write",schema(List.of("snapshotId"),props("snapshotId",str(128))),response(List.of("ok"),props("ok",bool())));
+        add("snapshot.listCategories","http-json","none",false,true,schema(List.of(),props()),response(List.of("categories"),props("categories",array(objectAny(),16))));
+        add("snapshot.attentionDetail","http-json","none",false,true,schema(List.of("snapshotId","category"),props("snapshotId",str(128),"category",str(128),"pos",point)),response(List.of("details"),props("details",objectAny())));
+
+        add("servers.list","http-json","none",false,true,schema(List.of(),props()),response(List.of("servers"),props("servers",array(objectAny(),256))));
+        add("servers.join","http-json","always",false,true,"admin",schema(List.of("id"),props("id",str(128),"asPlayerName",str(64),"password",str(128))),response(List.of("ok","sessionId"),props("ok",bool(),"sessionId",str(128))));
+        add("servers.leave","http-json","always",false,true,"admin",schema(List.of("sessionId"),props("sessionId",str(128))),response(List.of("ok"),props("ok",bool())));
+        add("servers.launch","http-json","always",false,true,"admin",schema(List.of("mode"),props("mode",objectWith("type","string","enum",List.of("singleplayer","host","join")),"map",str(128),"port",integer(1,65535,null),"difficulty",str(32),"mods",array(str(128),128))),response(List.of("ok","serverId"),props("ok",bool(),"serverId",str(128),"address",str(256))));
+        add("servers.stop","http-json","always",false,true,"admin",schema(List.of("serverId"),props("serverId",str(128))),response(List.of("ok"),props("ok",bool())));
+        add("servers.settings","http-json","always",false,true,"admin",schema(List.of("serverId"),props("serverId",str(128),"read",bool(),"write",objectAny())),response(List.of("settings"),props("settings",objectAny())));
+        add("admin.kick","http-json","always",false,true,"admin",schema(List.of("playerId"),props("playerId",integer(0,Integer.MAX_VALUE,null),"reason",str(256))),response(List.of("ok"),props("ok",bool())));
+        add("admin.ban","http-json","always",false,true,"admin",schema(List.of(),props("playerId",integer(0,Integer.MAX_VALUE,null),"ip",str(64),"reason",str(256)),anyOf(requiredOnly("playerId"),requiredOnly("ip"))),response(List.of("ok"),props("ok",bool())));
+        add("admin.runCommand","http-json","always",false,true,"admin",schema(List.of("command"),props("command",str(512))),response(List.of("output"),props("output",str(4096))));
+        add("admin.config","http-json","always",false,true,"admin",schema(List.of("key","value"),props("key",str(128),"value",anyValue())),response(List.of("ok"),props("ok",bool())));
+        add("admin.save","http-json","always",false,true,"admin",schema(List.of(),props()),response(List.of("ok","saveName"),props("ok",bool(),"saveName",str(128))));
+
+        add("editor.map.load","http-json","always",false,true,"write",schema(List.of("name"),props("name",str(128))),response(List.of("ok","width","height"),props("ok",bool(),"width",integer(1,32767,null),"height",integer(1,32767,null))));
+        add("editor.map.save","http-json","always",false,true,"write",schema(List.of(),props("name",str(128))),response(List.of("ok","name"),props("ok",bool(),"name",str(128))));
+        add("editor.map.new","http-json","always",false,true,"write",schema(List.of("width","height"),props("width",integer(1,32767,null),"height",integer(1,32767,null))),response(List.of("ok"),props("ok",bool())));
+        add("editor.tool.brush","http-json","always",false,true,"write",schema(List.of("type","radius","mode"),props("type",str(128),"radius",integer(1,64,null),"mode",objectWith("type","string","enum",List.of("paint","erase","flood")))),response(List.of("ok"),props("ok",bool())));
+        add("editor.tool.symmetry","http-json","always",false,true,"write",schema(List.of("axis","enabled"),props("axis",objectWith("type","string","enum",List.of("x","y","xy")),"enabled",bool())),response(List.of("ok"),props("ok",bool())));
+        add("editor.history.undo","http-json","always",false,true,"write",schema(List.of(),props()),response(List.of("ok","stepsLeft"),props("ok",bool(),"stepsLeft",integer(0,100000,null))));
+        add("editor.history.redo","http-json","always",false,true,"write",schema(List.of(),props()),response(List.of("ok","stepsLeft"),props("ok",bool(),"stepsLeft",integer(0,100000,null))));
+        add("editor.query.entities","http-json","none",false,true,schema(List.of("start","end"),props("start",point,"end",point)),response(List.of("spawns","units","buildings"),props("spawns",array(objectAny(),10000),"units",array(objectAny(),10000),"buildings",array(objectAny(),10000))));
+
+        add("ui.activityPanel.enable","http-json","always",false,true,"write",schema(List.of(),props()),response(List.of("ok","enabled"),props("ok",bool(),"enabled",bool())));
+        add("ui.activityPanel.disable","http-json","always",false,true,"write",schema(List.of(),props()),response(List.of("ok","enabled"),props("ok",bool(),"enabled",bool())));
+        add("ui.activityPanel.toggle","http-json","always",false,true,"write",schema(List.of(),props()),response(List.of("ok","enabled"),props("ok",bool(),"enabled",bool())));
+        add("ui.activityPanel.status","http-json","none",false,true,schema(List.of(),props()),response(List.of("enabled","visible","entriesCount","lastEntryTime"),props("enabled",bool(),"visible",bool(),"entriesCount",integer(0,100,null),"lastEntryTime",anyValue())));
+        add("ui.activityPanel.getLog","http-json","none",false,true,schema(List.of(),props("limit",integer(1,100,50),"since",number(0,null,null))),response(List.of("entries"),props("entries",array(objectAny(),100))));
+        add("ui.activityPanel.clear","http-json","always",false,true,"write",schema(List.of(),props()),response(List.of("ok"),props("ok",bool())));
+
         add("objects.getState", "http-json", "none", false, true,
             schema(List.of("objectId"), props("objectId", str(160))),
             response(List.of("objectId", "objectType", "properties", "schemaRevision", "revision"),
@@ -224,7 +373,18 @@ public final class AgentOperationSchemaCatalog {
 
     private static void add(String name, String transport, String mutationMode, boolean sessionRequired,
                             boolean gameThread, Map<String, Object> payload, Map<String, Object> response) {
-        Operation value = new Operation(name, transport, mutationMode, sessionRequired, gameThread, payload, response);
+        add(name, transport, mutationMode, sessionRequired, gameThread,
+            "none".equals(mutationMode) ? "read" : "write", payload, response);
+    }
+
+    private static void add(String name, String transport, String mutationMode, boolean sessionRequired,
+                            boolean gameThread, String permissionLevel, Map<String, Object> payload,
+                            Map<String, Object> response) {
+        if (!Set.of("read", "write", "privileged", "admin").contains(permissionLevel)) {
+            throw new IllegalArgumentException("Invalid permission level: " + permissionLevel);
+        }
+        Operation value = new Operation(name, transport, mutationMode, sessionRequired, gameThread,
+            permissionLevel, payload, response);
         if (OPERATIONS.putIfAbsent(name, value) != null) {
             throw new ExceptionInInitializerError("Duplicate Agent API operation schema: " + name);
         }
@@ -352,6 +512,12 @@ public final class AgentOperationSchemaCatalog {
         Map<String, Object> result = objectWith("type", "number", "minimum", min);
         if (max != null) result.put("maximum", max);
         if (defaultValue != null) result.put("default", defaultValue);
+        return result;
+    }
+
+    private static Map<String, Object> nullableNumber(double min, Double max) {
+        Map<String, Object> result = objectWith("type", List.of("number", "null"), "minimum", min);
+        if (max != null) result.put("maximum", max);
         return result;
     }
 
@@ -689,7 +855,7 @@ public final class AgentOperationSchemaCatalog {
     }
 
     private record Operation(String name, String transport, String mutationMode, boolean sessionRequired,
-                             boolean gameThread, Map<String, Object> payloadSchema,
+                             boolean gameThread, String permissionLevel, Map<String, Object> payloadSchema,
                              Map<String, Object> responseSchema) {
         Map<String, Object> describe() {
             return AgentJson.object(
@@ -698,6 +864,7 @@ public final class AgentOperationSchemaCatalog {
                 "payloadSchema", payloadSchema,
                 "responseSchema", responseSchema,
                 "mutability", mutationMode,
+                "permissionLevel", permissionLevel,
                 "idempotencyKeyRequired", !"none".equals(mutationMode),
                 "idempotencyCondition", "whenCommitTrue".equals(mutationMode) ? "payload.commit == true"
                     : "always".equals(mutationMode) ? "always" : "never",

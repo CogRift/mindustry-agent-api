@@ -63,3 +63,11 @@ Batch mode accepts several commands in one stdin stream, so the agent issues one
 - A valid memory cell, debug session, and processor ID must already exist for those commands.
 - `state 221` and `vars 221` are intentionally included in the live test: on the current map processor 221 no longer exists, so both correctly return `PROCESSOR_NOT_FOUND`. Current live processor IDs are discovered with `procs`.
 - Mock HTTP tests cover one-shot, batch, REPL, raw, pretty, help, invalid command exit 1, missing token exit 2, and token redaction. Live 160.5 checks cover ping, processor listing/state/vars/topology, command listing/validation, memory-bank read, batch and REPL.
+
+
+
+## Gradle test execution constraints
+
+The full `./gradlew clean test` run is blocked in the Local Commander execution cgroup by the native process/thread limit (`pids.max=32`). This is an environment BLOCKED result, not a test failure. Focused JUnit run for `AgentApiV1Test` and `AgentOperationSchemaCatalogTest` passed 29/29 after the `world.query.links` change. Use a constrained JVM and Gradle worker configuration when retrying: `JAVA_TOOL_OPTIONS="-Xss256k -XX:ActiveProcessorCount=2"`, `./gradlew test --no-daemon --max-workers=1`.
+
+Focused tests cover schema validation for `world.edit.place/destroy/commit`, `world.place.*`, `config.set`, `config.setBatch`, and the link descriptor shape; the live Stage 2/3 sandbox checks cover mutation behavior. The `world.query.links` descriptor test covers the stable link-type shape; actual Mindustry Building graph traversal requires the live game-thread sandbox.

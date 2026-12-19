@@ -66,7 +66,26 @@ class AgentApiV1Test {
         assertEquals(AgentOperationSchemaCatalog.VERSION, payload.get("operationSchemaVersion"));
         assertEquals(AgentOperationSchemaCatalog.revision(), payload.get("operationSchemaRevision"));
         Map<?, ?> schemas = (Map<?, ?>) payload.get("operationSchemas");
-        assertEquals(38, schemas.size());
+        assertEquals(125, schemas.size());
+        assertTrue(schemas.containsKey("ui.activityPanel.enable"));
+        assertTrue(schemas.containsKey("ui.activityPanel.getLog"));
+        assertTrue(schemas.containsKey("editor.map.new"));
+        assertTrue(schemas.containsKey("editor.query.entities"));
+        assertTrue(schemas.containsKey("servers.list"));
+        assertTrue(schemas.containsKey("admin.runCommand"));
+        assertTrue(schemas.containsKey("snapshot.create"));
+        assertTrue(schemas.containsKey("snapshot.ack"));
+        assertTrue(schemas.containsKey("player.possess"));
+        assertTrue(schemas.containsKey("unit.controlMultiple"));
+        assertTrue(schemas.containsKey("player.list"));
+        assertTrue(schemas.containsKey("resources.core"));
+        assertTrue(schemas.containsKey("chat.sendServer"));
+        assertTrue(schemas.containsKey("world.place.conveyorAuto"));
+        assertTrue(schemas.containsKey("world.place.confirm"));
+        assertTrue(schemas.containsKey("world.edit.place"));
+        assertTrue(schemas.containsKey("world.edit.selectionSaveToSchematic"));
+        assertTrue(schemas.containsKey("world.query.tile"));
+        assertTrue(schemas.containsKey("display.getPixels"));
         assertTrue(schemas.containsKey("commands.validateCommand"));
         assertTrue(schemas.containsKey("build.patchProgramAst"));
         assertTrue(schemas.containsKey("debug.subscribeTrace"));
@@ -74,6 +93,28 @@ class AgentApiV1Test {
         assertEquals("http-json", validateSchema.get("transport"));
         assertTrue(validateSchema.get("payloadSchema") instanceof Map<?, ?>);
         assertTrue(validateSchema.get("responseSchema") instanceof Map<?, ?>);
+    }
+
+    @Test
+    void queryLinkDescriptorsExposePhysicalPowerAndLiquidLinkTypes() {
+        for (String type : java.util.List.of("adjacent", "power", "logic", "liquid")) {
+            Map<String,Object> link = AgentApiV1.queryLinkDescriptor(12, 34, "conveyor", type, null, true);
+            assertEquals(12, link.get("x"));
+            assertEquals(34, link.get("y"));
+            assertEquals("conveyor", link.get("type"));
+            assertEquals(type, link.get("linkType"));
+            assertEquals(Boolean.TRUE, link.get("valid"));
+            assertEquals(java.util.List.of(Map.of("x", 12, "y", 34, "type", "conveyor")), link.get("linkedTo"));
+        }
+    }
+
+    @Test
+    void tileQueryResponseAllowsNullHealthAndConfigForEmptyTiles() {
+        AgentOperationSchemaCatalog.Validation validation = AgentOperationSchemaCatalog.validateResponse(
+            "world.query.tile", AgentJson.object(
+                "x", 0, "y", 0, "type", "air", "rotation", 0, "team", -1,
+                "health", null, "config", null));
+        assertTrue(validation.valid(), validation.diagnostics().toString());
     }
 
     @Test
@@ -180,6 +221,9 @@ class AgentApiV1Test {
         AgentApiV1.Response response = call("core.unknown", Map.of(), Map.of());
         assertEquals(404, response.httpStatus());
         assertEquals("UNSUPPORTED_OP", ((Map<?, ?>) response.body().get("error")).get("code"));
+        AgentApiV1.Response nested = call("world.query.unknown", Map.of(), Map.of());
+        assertEquals(404, nested.httpStatus());
+        assertEquals("UNSUPPORTED_OP", ((Map<?, ?>) nested.body().get("error")).get("code"));
     }
 
     private AgentApiV1.Response call(String operation, Map<String, Object> payload, Map<String, Object> meta) {

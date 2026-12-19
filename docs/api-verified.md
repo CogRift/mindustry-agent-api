@@ -5,13 +5,13 @@
 `operation | verified contract`
 
 commands.validateCommand | Response exposes `valid`, `instructionCount`, `validationComplete` and `diagnostics`; unresolved native argument references can leave semantic validation incomplete and report `NATIVE_ARGUMENT_REFERENCE_UNRESOLVED`.
-build.buildBlock | Preview returns an accepted result without committing; commit requires `meta.idempotencyKey` and `expectedProgramRevision`; successful commit changes the program revision; stale expected revision returns HTTP 409 `STALE_PROGRAM_REVISION`. Live commit with `meta.idempotencyKey` was accepted for MLOG containing `ucontrol` and `control`; successful commit changed the program revision; `processors.getState` reported `running`.
+build.buildBlock | Preview returns an accepted result without committing; commit requires `meta.idempotencyKey` and `expectedProgramRevision`; successful commit changes the program revision; stale expected revision returns HTTP 409 `STALE_PROGRAM_REVISION`.
 debug.getTrace | Requires the session identifier in request metadata (`meta.sessionId`); a missing session returns `SESSION_REQUIRED`; debug sessions expire automatically.
 world.query.tile | Request `{x,y}`; response includes `{x,y,type,rotation,team}` and may include nullable `health` and `config`; empty tiles return both as `null`.
 world.query.blocksInRadius / world.query.blocksInRadiusNext | Initial request requires `{x,y,radius}` and accepts optional `types` and `chunkSize`; next-page request requires `{cursor}`. Response shape is `{cursor,blocks,total,hasMore}`. Expired or unknown cursors return HTTP 410 `CURSOR_EXPIRED`.
 world.query.blocksInRect | Request `{start:{x,y},end:{x,y}}`, optional `types` and `chunkSize`; response shape is `{cursor,blocks,total,hasMore}`. `end` must not precede `start`; oversized rectangles return `QUERY_TOO_LARGE`.
 world.query.worldSnapshot | Request `{start:{x,y},end:{x,y},chunkSize}`; response shape is `{cursor,tiles,total,hasMore}`.
-world.query.links | Request `{x,y}`; response shape is `{links:[...]}`. Link entries expose coordinates, target type, linked target descriptors, name and validity.
+world.query.links | Request `{x,y}`; response shape is `{links:[...]}`. Each link exposes target coordinates/type, `linkType` (`adjacent`, `power`, `logic`, or `liquid`), `linkedTo[]`, optional name and validity. Results combine `Building.proximity` (physical adjacency, including item-conveyor neighbors; `adjacent` or `liquid`), `Building.power.links` (`IntSeq` of packed tile positions; indexed with `get(i)`, not foreach; `power`), and `LogicBuild.links` (`logic`). Live verification on Mindustry 160.5 observed committed links immediately after commit, without an extra-tick delay.
 config.get | Request `{x,y}`; response shape is `{current,type}`.
 config.listPossible | Accepts either `{x,y}` or `{type}`; response exposes `{values,multi,supportsSetVar,type}`.
 display.getContent | Request `{x,y}`; response exposes `{type,width,height,pixelsBase64,texts,drawOpsCount,lastFlushTick,textCaptureComplete,coordinateSystem}`. `coordinateSystem` is `bottom-left-origin, y-up`.

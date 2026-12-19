@@ -84,6 +84,9 @@ public final class AgentHttpServer implements AutoCloseable {
     public String agentApiUrl() { return "http://127.0.0.1:" + port() + AGENT_API_PATH; }
     public String webSocketUrl() { return webSocketServer.url(); }
     public List<Map<String, Object>> commandDescriptors() { return agentApi.commandDescriptors(); }
+    public boolean activityPanelVisible() { return agentApi.activityPanelVisible(); }
+    public List<Map<String,Object>> activityLog() { return agentApi.activityLog(); }
+    public void clearActivityLog() { agentApi.clearActivityLog(); }
 
     private void handle(HttpExchange exchange) throws IOException {
         try {

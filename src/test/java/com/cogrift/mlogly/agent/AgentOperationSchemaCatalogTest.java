@@ -13,11 +13,14 @@ class AgentOperationSchemaCatalogTest {
     @Test
     void publishesOneVersionedContractForEveryHttpAndWebSocketOperation() {
         Map<String, Object> all = AgentOperationSchemaCatalog.describeAll();
-        assertEquals(38, all.size());
-        assertEquals(34, AgentOperationSchemaCatalog.httpOperations().size());
+        assertEquals(125, all.size());
+        assertEquals(121, AgentOperationSchemaCatalog.httpOperations().size());
         assertTrue(all.keySet().containsAll(AgentOperationSchemaCatalog.httpOperations()));
         assertEquals(1, AgentOperationSchemaCatalog.VERSION);
         assertEquals(7, AgentOperationSchemaCatalog.namespaces().get("debug").size());
+        assertEquals(32, AgentOperationSchemaCatalog.namespaces().get("world").size());
+        assertEquals(4, AgentOperationSchemaCatalog.namespaces().get("config").size());
+        assertEquals(2, AgentOperationSchemaCatalog.namespaces().get("display").size());
         assertNotNull(AgentOperationSchemaCatalog.revision());
         assertEquals(16, AgentOperationSchemaCatalog.revision().length());
 
@@ -29,10 +32,99 @@ class AgentOperationSchemaCatalogTest {
             assertTrue(descriptor.get("payloadSchema") instanceof Map<?, ?>, entry.getKey());
             assertTrue(descriptor.get("responseSchema") instanceof Map<?, ?>, entry.getKey());
             assertTrue(descriptor.get("mutability") instanceof String, entry.getKey());
+            assertTrue(Set.of("read", "write", "privileged", "admin").contains(descriptor.get("permissionLevel")), entry.getKey());
             assertTrue(descriptor.get("idempotencyKeyRequired") instanceof Boolean, entry.getKey());
             assertTrue(descriptor.get("threadAffinity") instanceof String, entry.getKey());
             assertTrue(descriptor.get("debugSessionRequired") instanceof Boolean, entry.getKey());
         }
+    }
+
+    @Test
+    void validatesWorldEditPreviewAndCommitContracts() {
+        Map<String,Object> place = Map.of("blocks", List.of(Map.of("x", 1, "y", 2, "type", "conveyor")), "preview", true);
+        assertTrue(valid("world.edit.place", place));
+        assertFalse(valid("world.edit.place", Map.of()));
+        assertTrue(valid("world.edit.commit", Map.of("previewId", "preview-1", "confirm", true)));
+        assertFalse(valid("world.edit.commit", Map.of("previewId", "preview-1", "confirm", false)));
+        assertTrue(valid("world.edit.destroy", Map.of("blocks", List.of(Map.of("x", 1, "y", 2)), "mode", "batch", "preview", true)));
+        assertTrue(valid("world.edit.modify", Map.of("blocks", List.of(Map.of("x", 1, "y", 2, "rotation", 1)), "preview", true)));
+        assertTrue(valid("world.edit.selectionInfo", Map.of("selectionId", "selection-1", "limit", 50)));
+        assertTrue(valid("config.set", Map.of("x", 1, "y", 2, "config", "copper")));
+        assertTrue(valid("config.setBatch", Map.of("blocks", List.of(Map.of("x", 1, "y", 2, "config", "copper")), "preview", true)));
+    }
+
+    @Test
+    void validatesHighLevelPlacementPreviewContracts() {
+        assertTrue(valid("world.place.line", Map.of("start", Map.of("x", 1, "y", 1), "end", Map.of("x", 5, "y", 1), "type", "conveyor", "preview", true)));
+        assertTrue(valid("world.place.conveyorAuto", Map.of("start", Map.of("x", 1, "y", 1), "end", Map.of("x", 5, "y", 1), "type", "conveyor", "preview", true)));
+        assertFalse(valid("world.place.conveyorAuto", Map.of("start", Map.of("x", 1, "y", 1), "end", Map.of("x", 5, "y", 1), "type", "conveyor", "preview", false)));
+        assertFalse(valid("world.place.line", Map.of("start", Map.of("x", 1, "y", 1), "end", Map.of("x", 1, "y", 1), "type", "conveyor")));
+        assertFalse(valid("world.place.line", Map.of("start", Map.of("x", 1, "y", 1), "end", Map.of("x", 1, "y", 1), "type", "conveyor", "preview", false)));
+        assertTrue(valid("world.place.square", Map.of("start", Map.of("x", 1, "y", 1), "end", Map.of("x", 2, "y", 2), "type", "conveyor", "preview", true)));
+        assertFalse(valid("world.place.square", Map.of("start", Map.of("x", 1, "y", 1), "end", Map.of("x", 2, "y", 2), "type", "conveyor")));
+        assertTrue(valid("world.place.circle", Map.of("center", Map.of("x", 1, "y", 1), "radius", 2, "type", "conveyor", "preview", true)));
+        assertFalse(valid("world.place.circle", Map.of("center", Map.of("x", 1, "y", 1), "radius", 2, "type", "conveyor")));
+        assertFalse(valid("world.place.powerConnect", Map.of("nodeBlock", Map.of("x", 1, "y", 1), "targets", List.of(Map.of("x", 2, "y", 2)))));
+        assertTrue(valid("world.place.powerConnect", Map.of("nodeBlock", Map.of("x", 1, "y", 1), "targets", List.of(Map.of("x", 2, "y", 2)), "preview", true)));
+        assertFalse(valid("world.place.connect", Map.of("a", Map.of("x", 1, "y", 1), "b", Map.of("x", 2, "y", 2), "mode", "power")));
+        assertTrue(valid("world.place.connect", Map.of("a", Map.of("x", 1, "y", 1), "b", Map.of("x", 2, "y", 2), "mode", "power", "preview", true)));
+        assertTrue(valid("world.place.connect", Map.of("a", Map.of("x", 1, "y", 1), "b", Map.of("x", 2, "y", 2), "mode", "conveyor", "preview", true)));
+        assertFalse(valid("world.place.bridge", Map.of("start", Map.of("x", 1, "y", 1), "end", Map.of("x", 3, "y", 1), "type", "bridge-conveyor")));
+        assertTrue(valid("world.place.bridge", Map.of("start", Map.of("x", 1, "y", 1), "end", Map.of("x", 3, "y", 1), "type", "bridge-conveyor", "preview", true)));
+        assertFalse(valid("world.place.setDirection", Map.of("blocks", List.of(Map.of("x", 1, "y", 1)), "direction", 1)));
+        assertTrue(valid("world.place.confirm", Map.of("previewId", "preview-1", "confirm", true)));
+        assertFalse(valid("world.place.confirm", Map.of("previewId", "preview-1", "confirm", false)));
+    }
+
+    @Test
+    void validatesPlayerResourceAndChatContracts() {
+        assertTrue(valid("player.list", Map.of("team", 1)));
+        assertTrue(valid("player.moveTo", Map.of("playerId", 1, "mode", "to", "target", Map.of("x", 10, "y", 20))));
+        assertTrue(valid("resources.block", Map.of("x", 1, "y", 2, "mode", "both")));
+        assertTrue(valid("chat.send", Map.of("message", "test", "team", true)));
+        assertFalse(valid("chat.send", Map.of("message", "x".repeat(2049))));
+    }
+
+    @Test
+    void validatesUnitPossessionAndControlContracts() {
+        assertTrue(valid("player.possess", Map.of("playerId", 1, "target", "unit", "targetId", 2)));
+        assertTrue(valid("unit.list", Map.of("team", 1, "radius", 32)));
+        assertTrue(valid("unit.command", Map.of("ids", List.of(1, 2), "command", "move", "target", Map.of("x", 5, "y", 7))));
+        assertTrue(valid("unit.control", Map.of("id", 1, "action", "shoot")));
+        assertTrue(valid("unit.controlMultiple", Map.of("ids", List.of(1), "action", "stop", "params", Map.of())));
+    }
+
+    @Test
+    void validatesSnapshotCategoryAndAcknowledgementContracts() {
+        assertTrue(valid("snapshot.create", Map.of("categories", List.of("messages", "blockChanges", "displays"), "maxBlocks", 100)));
+        assertTrue(valid("snapshot.playerChanges", Map.of("snapshotId", "snap-1", "playerId", 7)));
+        assertTrue(valid("snapshot.ack", Map.of("snapshotId", "snap-1")));
+        assertTrue(valid("snapshot.attentionDetail", Map.of("snapshotId", "snap-1", "category", "attention")));
+    }
+
+    @Test
+    void validatesServerAndAdminContracts() {
+        assertTrue(valid("servers.list", Map.of()));
+        assertTrue(valid("servers.join", Map.of("id", "remote-1")));
+        assertTrue(valid("admin.kick", Map.of("playerId", 4, "reason", "test")));
+        assertTrue(valid("admin.ban", Map.of("ip", "127.0.0.1")));
+        assertTrue(valid("admin.runCommand", Map.of("command", "status")));
+        assertTrue(valid("admin.save", Map.of()));
+    }
+
+    @Test
+    void validatesEditorContracts() {
+        assertTrue(valid("editor.map.new", Map.of("width", 100, "height", 100)));
+        assertTrue(valid("editor.tool.brush", Map.of("type", "stone", "radius", 3, "mode", "paint")));
+        assertTrue(valid("editor.query.entities", Map.of("start", Map.of("x", 0, "y", 0), "end", Map.of("x", 10, "y", 10))));
+    }
+
+    @Test
+    void validatesActivityPanelContracts() {
+        assertTrue(valid("ui.activityPanel.enable", Map.of()));
+        assertTrue(valid("ui.activityPanel.status", Map.of()));
+        assertTrue(valid("ui.activityPanel.getLog", Map.of("limit", 20)));
+        assertTrue(valid("ui.activityPanel.clear", Map.of()));
     }
 
     @Test

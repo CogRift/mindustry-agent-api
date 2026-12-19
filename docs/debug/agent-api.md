@@ -21,9 +21,9 @@ The following capabilities remain mandatory in MVP; namespace grouping does not 
 9. Validate a concrete command against the active game/mod registry.
 10. Create a debug session, negotiate capabilities and inspect long-running operation status.
 
-## PROPOSED: namespaced Agent API v1 wire contract
+## Agent API v1 wire contract
 
-**Status: PROPOSED.** This is the concrete transport-neutral wire contract. Its presence does not mean the Agent/mod implementation exists.
+**Status: IMPLEMENTED for the operations listed as IMPLEMENTED below.** The running implementation and `AgentOperationSchemaCatalog` are authoritative. `core.getCapabilities` publishes the exact per-operation payload/response JSON Schemas, transport, mutation mode, session requirement and game-thread requirement; clients should consume `operationSchemas` rather than infer schemas from this summary. The contract is versioned independently from compiler-domain contracts.
 
 ### Request envelope
 
@@ -86,18 +86,40 @@ Event sequence is monotonically increasing within its stream/subscription. A seq
 
 ### Namespaces and operations
 
-| Namespace | MVP operations | Extension operations |
-|---|---|---|
-| `core` | `ping`, `getCapabilities`, `getVersion`, `getOperationStatus` | `versionChanged` event, operation cancellation |
-| `processors` | `list`, `getState`, `getVars`, `setVar`, `pause`, `resume`, `restart`, `stop` | `step`, `trace`, `getInstructionCount` |
-| `commands` | `listCommands`, `getCommandArgs`, `validateCommand` | `subscribeCommandChanges`, `unsubscribeCommandChanges` |
-| `memory` | `readCell`, `writeCell`, `readBank`, `writeBank` | `bulkRead`, `bulkWrite`, `watchMemory`, `unwatchMemory` |
-| `objects` | `getState`, `getSchema`, `setState` for provider-exposed fields | property subscriptions and revision inspection |
-| `debug` | `createSession`, `getState`, `getTrace` | `subscribeTrace`, `unsubscribeTrace`, `setBreakpoint` |
-| `build` | `buildBlock`, `patchProgram`, `getProgramAst`, `patchProgramAst` | `destroyBlock`, `buildProgram` |
-| `schematics` | `inspectBase64`, `importBase64`, `exportBase64` | selection preview, batch import/export |
+| Namespace | Operation ID | Transport | Mutation / idempotency | Status |
+|---|---|---|---|---|
+| world.query | `world.query.tile`, `world.query.blocksInRadius`, `world.query.blocksInRadiusNext`, `world.query.blocksInRect`, `world.query.worldSnapshot`, `world.query.links` | HTTP POST JSON | Read-only; bounded area and cursor TTL 60s | IMPLEMENTED (live verification passed) |
+| servers | `servers.list`, `servers.join`, `servers.leave`, `servers.launch`, `servers.stop`, `servers.settings` | HTTP POST JSON | Read for list; admin for lifecycle/settings | PARTIAL (current instance listing only; external lifecycle unsupported) |
+| admin | `admin.kick`, `admin.ban`, `admin.runCommand`, `admin.config`, `admin.save` | HTTP POST JSON | Admin | PARTIAL (kick/ban/command/save implemented; config write unsupported) |
+| ui.activityPanel | `ui.activityPanel.enable`, `ui.activityPanel.disable`, `ui.activityPanel.toggle`, `ui.activityPanel.status`, `ui.activityPanel.getLog`, `ui.activityPanel.clear` | HTTP POST JSON | Read for status/log; write for visibility/clear | IMPLEMENTED (bounded log + draggable overlay; live pending) |
+| editor | `editor.map.load`, `editor.map.save`, `editor.map.new`, `editor.tool.brush`, `editor.tool.symmetry`, `editor.history.undo`, `editor.history.redo`, `editor.query.entities` | HTTP POST JSON | Read for entity query; write for map/tools/history | PARTIAL (entity query implemented; editor mutations unavailable) |
+| snapshot | `snapshot.create`, `snapshot.playerChanges`, `snapshot.ack`, `snapshot.listCategories`, `snapshot.attentionDetail` | HTTP POST JSON | Read for create/detail/list; write for ack | PARTIAL (chat/resources/player delta and Agent API block edits; attention/processor hooks open) |
+| player | `player.list`, `player.get`, `player.moveTo`, `player.respawn`, `player.damage`, `player.possess`, `player.unpossess` | HTTP POST JSON | Read for list/get/damage; write for moveTo/respawn | PARTIAL (unit possession supported; turret/block open) |
+| unit | `unit.list`, `unit.getState`, `unit.command`, `unit.control`, `unit.enemyCommands`, `unit.controlMultiple` | HTTP POST JSON | Read for list/state/enemy commands; write for command/control | PARTIAL (unit possession/control; action coverage incomplete) |
+| resources | `resources.block`, `resources.core`, `resources.all` | HTTP POST JSON | Read-only; team core totals aggregate all team cores | IMPLEMENTED (code/schema; live pending) |
+| chat | `chat.send`, `chat.messages`, `chat.sendServer` | HTTP POST JSON | Read for messages; write for send/broadcast | IMPLEMENTED (bounded history; live pending) |
+| world.place | `world.place.line`, `world.place.square`, `world.place.circle`, `world.place.conveyorAuto`, `world.place.conveyorAuto.commit`, `world.place.powerConnect`, `world.place.connect`, `world.place.setDirection`, `world.place.bridge`, `world.place.confirm`, `world.place.cancel` | HTTP POST JSON | Write; preview/confirm; non-unit acceptance separate | PARTIAL (implemented except deferred logic connect and automatic bridge routing) |
+| world.edit | `world.edit.place`, `world.edit.destroy`, `world.edit.modify`, `world.edit.setConfig`, `world.edit.setRotation`, `world.edit.commit`, `world.edit.cancel`, `world.edit.select`, `world.edit.selectionInfo`, `world.edit.selectionCopy`, `world.edit.selectionMirror`, `world.edit.selectionRotate`, `world.edit.selectionSaveToSchematic`, `world.edit.selectionClear`, `world.edit.selectionDelete` | HTTP POST JSON | Mutations are `write`; virtual selection reads are `read`; batch/non-unit edits require preview/commit | IMPLEMENTED (live isolated-area preview/commit verification passed) |
+| config | `config.get`, `config.listPossible`, `config.set`, `config.setBatch` | HTTP POST JSON | Read for get/list; write for set/setBatch; batch uses preview/commit | IMPLEMENTED (live setBatch preview/commit and config.get verification passed) |
+| display | `display.getContent`, `display.getPixels` | HTTP POST JSON | Read-only; graphical framebuffer required | PARTIAL (pixel capture implemented; text-command decoding/live pending) |
+| core | `core.ping`, `core.getCapabilities`, `core.getVersion`, `core.getOperationStatus` | HTTP POST JSON | Read-only; naturally idempotent, key optional | IMPLEMENTED |
+| processors | `processors.list`, `processors.getState`, `processors.getCapabilities`, `processors.getTopology`, `processors.getVars` | HTTP POST JSON | Read-only; key optional | IMPLEMENTED |
+| processors | `processors.setVar` | HTTP POST JSON | Mutation; idempotency key required | IMPLEMENTED |
+| processors | `processors.pause`, `processors.resume`, `processors.restart`, `processors.stop` | HTTP POST JSON | Mutation; idempotency key required | IMPLEMENTED |
+| commands | `commands.listCommands`, `commands.getCommandArgs`, `commands.validateCommand` | HTTP POST JSON | Read-only; key optional; semantic validation may be PARTIAL | IMPLEMENTED / PARTIAL |
+| memory | `memory.readCell`, `memory.writeCell`, `memory.readBank`, `memory.writeBank` | HTTP POST JSON | Reads idempotent; writes require idempotency key | IMPLEMENTED |
+| objects | `objects.getState`, `objects.getSchema` | HTTP POST JSON | Read-only; key optional | IMPLEMENTED |
+| objects | `objects.setState` | HTTP POST JSON | Mutation; idempotency key and expected revision required | IMPLEMENTED |
+| debug | `debug.createSession`, `debug.getState`, `debug.getTrace` | HTTP POST JSON | Read-only/session creation; key optional | IMPLEMENTED; trace is sampled |
+| debug | `debug.subscribeTrace`, `debug.unsubscribeTrace`, `debug.subscribeState`, `debug.unsubscribeState` | WebSocket | Subscription control; key not used | IMPLEMENTED |
+| build | `build.buildBlock` | HTTP POST JSON | Preview is read-only; commit requires idempotency key and expected revision | IMPLEMENTED |
+| build | `build.patchProgram`, `build.getProgramAst`, `build.patchProgramAst` | HTTP POST JSON | AST/patch preview read-only; commit requires idempotency key and expected revision | IMPLEMENTED |
+| schematics | `schematics.inspectBase64`, `schematics.exportBase64` | HTTP POST JSON | Read-only; key optional | IMPLEMENTED |
+| schematics | `schematics.importBase64` | HTTP POST JSON | Preview read-only; commit requires idempotency key | IMPLEMENTED |
 
-Namespace-qualified operation IDs use `<namespace>.<operation>`, for example `commands.validateCommand` or `memory.readCell`. The table defines namespaces and operation families; the versioned API registry supplies exact payload schemas and permission requirements.
+`PARTIAL` applies to semantic completeness of command validation for custom descriptors without semantic validators or expression-valued arguments the validator cannot resolve. Operation payload/response schemas and per-operation limits are published at runtime by `AgentOperationSchemaCatalog`; the current registry is the normative schema source.
+
+Namespace-qualified operation IDs use `<namespace>.<operation>`. Every implemented operation has a registry entry with exact payload and response JSON Schemas, transport (`http-json` or `websocket`), mutation mode (`none`, `always`, `whenCommitTrue`), mandatory `permissionLevel` (`read`, `write`, `privileged`, `admin`), session-required flag and game-thread flag. These entries are returned in `core.getCapabilities.operationSchemas`; unknown operations return `UNSUPPORTED_OP`. HTTP operations use POST `/api/v1/agent`; WebSocket operations use the authenticated `/api/v1/events` connection and the same logical event envelope. The HTTP server caps request bodies at 1 MiB and binds to `127.0.0.1`. Per-operation schema limits are authoritative in the registry (including Cell address 0–63, Bank address 0–511, setVar name 128, source code 65,536 characters, line patch 128 edits, AST patch 128 operations / 4,096 nodes, trace page 1–1,000).
 
 Unknown operations return `UNSUPPORTED_OP` with `retryable=false`. A major version mismatch returns `UNSUPPORTED_API_VERSION` before partial mutation.
 
@@ -195,9 +217,11 @@ Edits are interpreted against the original source, must be non-overlapping and h
 - The resulting source is re-parsed by Mindustry's native assembler and validated for the target processor's actual privilege. Preview does not mutate the processor and returns \`previewSource\`, new revision, AST diagnostics and assembler diagnostics. \`commit=true\` additionally requires \`meta.idempotencyKey\` and atomically updates the processor only if the expected source revision still matches. Clients must fetch a new AST after any committed change.
 - Limits: 4,096 AST nodes, 128 operations, 8,192 characters per edited line, and the same overall source-size ceiling as \`build.buildBlock\`.
 
-### Build block/program
+### Build block/program — IMPLEMENTED
 
-Accepts a validated structured block/program representation and target processor. Result includes accepted/rejected, generated/normalized MLOG if available, required links, instruction count and diagnostics. **OPEN:** whether “build block” replaces full processor program or updates a bounded structure; destructive replacement semantics must not be assumed.
+Operation ID: `build.buildBlock`; transport: HTTP POST JSON `/api/v1/agent`; payload: `{processorId, code, commit?, expectedProgramRevision?}`; response: `{accepted, committed, processorId, instructionCount, programRevision, previousProgramRevision, diagnostics}`. The exact JSON Schema (including `code` maximum 65,536 characters and conditional requirement of `expectedProgramRevision` when `commit=true`) is published by `core.getCapabilities.operationSchemas`.
+
+**Replacement semantics: FACT from implementation.** `AgentApiV1.buildBlock` validates the supplied complete `code` string and, on commit, calls `processor.updateCode(code)`. This replaces the processor's entire MLOG source program; it is not a bounded block/region update. The existing processor link set is retained by `updateCode`. Preview (`commit=false`, default) does not mutate. Commit requires `expectedProgramRevision`; the provider computes SHA-256 of current `processor.code` and rejects a mismatch with HTTP 409 `STALE_PROGRAM_REVISION` before calling `updateCode`. The commit mutation requires `meta.idempotencyKey` through the operation journal. Revision checking is optimistic; fetch current state/revision immediately before commit.
 
 ### Mindustry schematic Base64
 
@@ -214,17 +238,159 @@ Provider limits are advertised through `core.getCapabilities`: 950,000 Base64 ch
 sequence, processorId, taskId, taskInstanceId/threadId, segmentId, programCounter/instructionIndex, tick/timestamp, commandId, eventType and optional memory/variable/object refs. Trace storage is bounded by an explicit user retention policy; dropped spans and backpressure are visible.
 
 
+
+
+### Extension operation status (not implemented)
+
+The following operation IDs/events are **NOT_IMPLEMENTED** in the current provider registry and must not be advertised as available:
+
+- Core: `core.versionChanged` event; operation cancellation/cancel request.
+- Processors: `processors.step`, `processors.trace`, `processors.getInstructionCount`.
+- Commands: `commands.subscribeCommandChanges`, `commands.unsubscribeCommandChanges`.
+- Memory: `memory.bulkRead`, `memory.bulkWrite`, `memory.watchMemory`, `memory.unwatchMemory`.
+- Objects: property subscriptions and standalone revision-inspection operations.
+- Debug: `debug.setBreakpoint`.
+- Build: `build.destroyBlock`, `build.buildProgram`.
+- Schematics: selection preview and batch import/export.
+
+These are **DEFERRED** extensions, not MVP implementation blockers unless a client explicitly depends on them. WebSocket state/trace subscribe and unsubscribe are implemented under the `debug.*` IDs listed in the operation table; they are not command-registry or memory watches. `processors.getCapabilities` and `processors.getTopology` are implemented and included in the live registry.
+
+### Runtime limits and authoritative schemas
+
+For every operation, `core.getCapabilities.operationSchemas[operationId]` contains `transport`, `mutationMode`, `sessionRequired`, `gameThread`, `payloadSchema` and `responseSchema`. The catalog is the source of truth for required fields, types, enums, ranges and maximum lengths. Mutating operations require `meta.idempotencyKey`; build commits additionally require `expectedProgramRevision`. Read operations are naturally idempotent. Runtime-wide bounds include a 1 MiB HTTP request body, loopback-only binding, 60 requests/minute rate limiter, Cell capacity 64 and Bank capacity 512. Provider-specific schema limits include setVar name 128, source code 65,536 characters, line patch 128 edits, AST patch 128 operations / 4,096 nodes and trace page 1,000 events. The live schema catalog must be queried for any additional per-operation bounds; this document does not override it.
+
+### Status interpretation
+
+- **IMPLEMENTED** — operation ID exists in the runtime registry and dispatch path.
+- **PARTIAL** — operation exists but documented semantics/validation are not complete for all inputs (currently command semantic validation).
+- **NOT_IMPLEMENTED** — no operation/event is registered or dispatched.
+- **DEFERRED** — not implemented and intentionally outside the current provider slice; no compatibility promise is made.
+
 ### Durable sampled trace history
 
-The sampled event ring is persisted to `trace-history.json` in the mod config directory (5,000 events / 4 MiB), with atomic replacement and 250 ms background flushes. Sequence numbers continue across provider restarts; each event carries `providerInstanceId` so clients can identify the runtime generation. Abrupt termination may lose up to roughly one flush interval of recent samples. Debug sessions and live WebSocket subscriptions still expire on restart and must be recreated.
+The sampled event ring is persisted to `trace-history.json` in the mod config directory (5,000 events / 4 MiB), with atomic replacement and 250 ms background flushes. Sequence numbers continue across provider restarts; each event carries `providerInstanceId` so clients can identify the runtime generation. Abrupt termination may lose up to roughly one flush interval of recent samples. **Trace is sampled on application/update cadence, not per instruction; it cannot establish exact executed instructions per simulation tick.** Debug sessions and live WebSocket subscriptions expire on restart and must be recreated.
+
+### Operation journal recovery semantics
+
+The durable journal stores up to 1,024 entries / 8 MiB with a five-minute retention window. A mutation reservation is persisted before dispatch. Completed and failed outcomes survive provider restart. An entry recovered in `RUNNING` state is changed to `ABORTED` with `PROVIDER_RESTARTED`; it is not replayed or executed again. Corrupt journal data fails provider startup closed. Duplicate idempotency keys within retention return the stored outcome rather than executing the mutation again. A timeout is ambiguous: query `core.getOperationStatus` using the operation identity/key before retrying.
+
+
+## Planned namespaces
+
+The following are planned extension slices; they are not advertised as implemented until their operation schemas, dispatch paths, tests and verification facts are committed.
+
+| Stage | Namespace(s) | Scope | Issue |
+|---|---|---|---|
+| 1 | `world.query`, `config` read, `display` read | Tile/area/link queries, possible configuration values, display capture | #20 |
+| 2 | `world.edit`, `config.set`, selections | Basic world edits, configuration writes and virtual selections; preview/commit for multi-block changes | #21 |
+| 3 | `world.place` | Geometry placement, conveyor routing, bridges and power connections | #22 |
+| 4 | `player`, `resources`, `chat` | Player basics, team resources and chat | #23 |
+| 5 | `player.possess`, `unit` | Possession and controlled unit operations | #24 |
+| 6 | `snapshot` | Delta snapshots, bounded attention history and display contents | #25 |
+| 7 | `servers`, `admin` | Server discovery/lifecycle and administrative operations | #26 |
+| 8 | `editor` | Map/editor tools and entity queries | #27 |
+| 9 | `ui.activityPanel` | Floating activity overlay and bounded API call log | #28 |
+
+### Display coordinate system
+
+All display APIs use Mindustry logic-display coordinates: `coordinateSystem: "bottom-left-origin, y-up"`. The origin is the lower-left pixel; X increases rightward and Y increases upward. This convention is part of every display read/write and snapshot response and must not be converted to browser or map-editor coordinates.
+
+Planned operations require an explicit `permissionLevel` in their operation schema (`read`, `write`, `privileged`, or `admin`). Multi-block world mutations use a preview/commit/cancel lifecycle. Non-unit blocks are never applied unless `acceptNonUnitBlocks: true` is explicitly supplied at commit.
+
+
+### World query, configuration and display read — stage 1
+
+- `world.query.tile` accepts `{x,y}` and returns tile type, rotation, team, health and current config descriptor. Out-of-world coordinates return `WORLD_COORDINATE_OUT_OF_BOUNDS`.
+- `world.query.blocksInRadius` accepts `{x,y,radius,types?,chunkSize?}`. `world.query.blocksInRect` accepts `{start:{x,y},end:{x,y},types?,chunkSize?}`. `world.query.worldSnapshot` accepts `{start,end,chunkSize}` and includes every tile in the requested rectangle. Area scans are bounded to 100,000 tiles; pages are at most 200 entries.
+- `world.query.blocksInRadiusNext` accepts a server-issued cursor. Cursor state expires after 60 seconds; unknown/expired cursors return `CURSOR_EXPIRED`.
+- `world.query.links` returns the union of `Building.proximity`, `Building.power.links` and `LogicBuild.links`. Entries expose `linkType:adjacent|power|logic|liquid` and `linkedTo[]`; item conveyors are represented by their physical `proximity` neighbors, power links by packed positions in `building.power.links`, and logic links retain their native validity/name fields. Non-building tiles return an empty list.
+- `config.get` returns current config descriptor and block type. `config.listPossible` accepts either `{x,y}` or `{type}` and returns values discovered from the block's config registry. Item and enum config types are enumerated; free-form text is identified by `supportsSetVar`.
+- `display.getContent` returns a PNG framebuffer snapshot, draw operation count and text metadata. `display.getPixels` returns base64-encoded RGBA bytes (`format:"rgba"`) or PNG bytes (`format:"png"` / `"base64"`). Headless mode returns `DISPLAY_CAPTURE_UNAVAILABLE`.
+- **Display coordinates:** every display response includes `coordinateSystem:"bottom-left-origin, y-up"`. Origin is the lower-left pixel; X increases right and Y increases up. The pixel capture does not apply browser/editor coordinate conversion. Current provider capture does not yet decode text draw commands (`textCaptureComplete:false`, `texts:[]`) and does not expose a flush tick; these fields remain incomplete pending a renderer-level capture hook.
+- All stage-1 operations are `permissionLevel:"read"`, HTTP POST JSON, game-thread-bound, and do not mutate the world.
+
+
+### World edit and selection — stage 2
+
+- `world.edit.place` accepts `blocks:[{x,y,type,rotation?,config?,team?}]`, `mode:"single"|"batch"`, `preview?`. `world.edit.destroy` accepts coordinate entries; `world.edit.modify` accepts type/rotation/config/team changes. `world.edit.setRotation` applies one rotation to listed coordinates. `world.edit.setConfig` and `config.set` configure one building; `config.setBatch` configures a list.
+- Multi-block edits and every non-unit block (`block.size > 1`) require `preview:true`. Preview returns `previewId`, `willPlace[]`, `willDestroy[]`, `willModify[]`, `overlaps[]`, `warnings[]`, `nonUnitBlocks[]`; no world mutation occurs in preview.
+- `world.edit.commit` requires `confirm:true`. Non-unit blocks are omitted unless `acceptNonUnitBlocks:true`; `world.edit.cancel` releases a pending preview. Preview TTL is 60 seconds.
+- Team overrides are denied with `PRIVILEGED_PERMISSION_REQUIRED` unless the target team matches the active player's team. `write` permission is required for world changes; this stage does not expose privileged bypass.
+- `world.edit.select` creates a virtual selection (`rect`, `line`, `circle`, `radius`, `type`). `selectionInfo` is paged; `selectionCopy` returns captured block descriptors and bounds. `selectionMirror` and `selectionRotate` return transformed descriptors without changing the world. `selectionSaveToSchematic` exports the selection bounds through the native schematic codec. `selectionClear` clears virtual state. `selectionDelete` returns a preview; apply it with `world.edit.commit`.
+- Stage-2 mutation operations use HTTP POST JSON and idempotency keys. Virtual selection queries are `permissionLevel:"read"`; world mutations and preview lifecycle are `permissionLevel:"write"`.
+- **Live verification passed:** preview/commit paths for place, destroy, modify and `config.setBatch` were exercised in a separately queried empty area. `config.get` and `world.query.tile` confirmed applied values/state; the temporary blocks were removed and the area was re-queried as empty. No user structures or processor programs were touched.
+
+
+### High-level placement — stage 3
+
+- `world.place.line`, `world.place.square` and `world.place.circle` generate placement previews only; every request requires `preview:true`, including single-tile placements. `world.place.confirm` commits the reviewed preview; `acceptNonUnitBlocks` defaults to false and must be explicitly true to include non-unit blocks. `world.place.cancel` releases a pending preview.
+- `world.place.conveyorAuto` uses bounded BFS over the active world grid, returns ordered `path[]`, reused conveyor `intersections[]`, and a preview. `world.place.conveyorAuto.commit` applies the preview with the same separate non-unit acceptance flag.
+- `world.place.setDirection` also requires `preview:true` and uses the world-edit preview/commit lifecycle.
+- `world.place.powerConnect` validates an existing `PowerNode`, target power compatibility, same-team ownership, link range and remaining `maxNodes`; preview returns proposed links and `world.place.confirm` commits them. `world.place.connect` delegates `power`, `conveyor` and `liquid` modes to the corresponding planners; `logic` mode remains explicitly `OPERATION_NOT_IMPLEMENTED`.
+- `world.place.bridge` previews and commits a pair of aligned `ItemBridge`/`LiquidBridge` endpoints; both endpoints must be empty and within the block native range and requested `maxSpan`. Automatic conveyor bridge routing (`allowBridges:true`) is deferred and returns `BRIDGE_ROUTING_UNAVAILABLE`; crossing-aware routing is not implemented. `world.place.connect` mode `logic` is deferred and returns `OPERATION_NOT_IMPLEMENTED`. All stage-3 operations are `permissionLevel:"write"`. Live commit paths for line, square, circle, conveyorAuto (without bridges), setDirection, powerConnect and bridge passed in a disposable sandbox; the test area was cleaned and re-read as air.
+
+
+### Players, resources and chat — stage 4
+
+- `player.list` optionally filters by team; `player.get` returns identity, team, position, death state and current unit/controller details. `player.damage` reports current/max HP; source and last-hit attribution are unavailable and returned as null.
+- `player.moveTo` supports `to`, `by`, `toPlayer`, and `toBlock`, with optional offset. `player.respawn` requires a dead player and a valid team core (explicit or best available); it invokes the native player spawn call.
+- `resources.block` reads item/liquid module contents and capacities. `resources.core` sums item/liquid contents across every core belonging to the team (Mindustry 160.5 `TeamData` exposes the core collection rather than a single aggregate `coreItems` field). `resources.all` returns per-core snapshots grouped by team.
+- `chat.send` can broadcast, team-send, or privately message a player; `asAdmin:true` requires an active admin. `chat.sendServer` broadcasts a server message. `chat.messages` reads a bounded 1000-entry in-memory history captured from `PlayerChatEvent` plus Agent API sends; `since` is Unix epoch milliseconds and `limit` is capped at 500. History is process-local and not durable.
+- `player.moveTo`, `player.respawn`, `chat.send`, and `chat.sendServer` are `permissionLevel:"write"`; player/resource reads and `chat.messages` are `read`.
+- Live verification is pending until the rebuilt JAR is loaded by the active 160.5 provider. Do not send public test chat or mutate player positions in the live world without an explicit test-world window.
+
+
+### Units and possession — stage 5
+
+- `player.possess` supports same-team `target:"unit"` by native `Call.unitControl`; `player.unpossess` uses `Call.unitClear`. Turret/block possession returns `PRIVILEGED_PERMISSION_REQUIRED` until a safe native controller path is implemented.
+- `unit.list` supports team and radius filters; `unit.getState` returns type/team/position/health/controller/command/target/flags. `unit.enemyCommands` reports observable command/target state for units outside the selected team.
+- `unit.command` supports move/mine/stop/follow. `attack` and `patrol` currently use move-controller positioning/queueing and are not yet equivalent to dedicated attack/patrol AI. `unit.control` requires that the unit is currently possessed; shoot/move/aim/drill/stop are implemented, while launch returns `LAUNCH_UNSUPPORTED`. `unit.controlMultiple` reports per-unit `NOT_IN_CONTROL` failures for units not possessed by a player.
+- `player.possess`, `player.unpossess`, `unit.command`, `unit.control`, and `unit.controlMultiple` are `permissionLevel:"write"`; unit state/list/enemy command queries are `read`.
+- Live possession/control verification is pending a suitable same-team unit and test world; no live unit control was attempted.
+
+
+### Snapshot API — stage 6
+
+- `snapshot.create` accepts categories, optional `since` snapshot ID, `maxBlocks` and `maxMessages`. Snapshot IDs are retained in a bounded 100-entry in-memory store. A supplied `since` must identify a retained snapshot; without `since`, bounded process-local histories/current state are returned.
+- `messages`/`chat` use bounded chat history; `resources` captures per-core item/liquid totals; `playerChanges` compares player state with the prior snapshot; `blockChanges` currently records Agent API place/destroy events only. `maxBlocks` switches oversized block deltas to summary counts.
+- `displays` currently includes display metadata and `coordinateSystem:"bottom-left-origin, y-up"`, not framebuffer pixels. Use `display.getContent`/`display.getPixels` for image data.
+- `processorNotifications` and `attention` currently return empty arrays: processor print/message hooks and block damage/fire/reactor/player damage event listeners remain OPEN. External/manual world edits are not yet in `blockChanges`; summary `byPlayer` attribution is unavailable.
+- `snapshot.playerChanges` returns the stored player delta; `snapshot.attentionDetail` returns a requested category payload; `snapshot.ack` records the acknowledged snapshot ID. `snapshot.ack` is `permissionLevel:"write"`; other snapshot operations are `read`.
+
+
+### Servers and admin — stage 7
+
+- `servers.list` returns the current Mindustry instance only (`id:"current"`), including map/session state, local type, port and player count. This provider cannot enumerate or control external server instances.
+- `servers.join`, `servers.leave`, `servers.launch`, `servers.stop`, and `servers.settings` currently return `SERVER_CONTROL_UNAVAILABLE` (501). `servers.launch` remains OPEN because the provider is loaded after JVM startup and no safe in-process world-launch lifecycle is exposed.
+- `admin.kick` and `admin.ban` use native server administration APIs and require `Vars.netServer`. `admin.runCommand` delegates to the native server command handler. `admin.save` saves the current save slot; do not invoke during live verification without a backup/explicit save window. `admin.config` returns `ADMIN_CONFIG_UNAVAILABLE` (501).
+- All admin operations and server lifecycle mutations use `permissionLevel:"admin"`; `servers.list` is `read`.
+- Live verification is pending: the running provider has not loaded this build. No kick/ban/save or other admin mutation was executed live.
+
+
+### Editor API — stage 8
+
+- Every `editor.*` operation checks `Vars.state.rules.editor`; outside singleplayer/editor mode it returns `EDITOR_REQUIRED`.
+- `editor.query.entities` scans the requested rectangle and returns spawn-like blocks, units and buildings.
+- `editor.map.load/save/new`, `editor.tool.brush/symmetry`, and `editor.history.undo/redo` are registered but return `EDITOR_OPERATION_UNAVAILABLE` while in editor mode. The Mindustry 160.5 editor mutation/history adapter remains OPEN; no map mutation is simulated.
+- `editor.query.entities` is `permissionLevel:"read"`; editor mutations are `write`. Live verification is pending access to editor mode.
+
+
+### API activity panel — stage 9
+
+- `ui.activityPanel.enable/disable/toggle` control a floating draggable client overlay. The panel is collapsible and has a Clear button; `ui.activityPanel.clear` also clears its bounded ring buffer.
+- `ui.activityPanel.status` returns enabled/visible, entriesCount and lastEntryTime. `ui.activityPanel.getLog` accepts limit (1..100) and `since` (Unix epoch milliseconds).
+- The ring buffer retains the latest 100 API calls. Entries contain op, requestId, epoch-millisecond time, ok/error/replayed status, durationMs, payloadSummary and responseSummary. Summaries are truncated to 512 characters and redact password/token/secret/apiKey fields.
+- Enable/disable/toggle/clear are `permissionLevel:"write"`; status/getLog are `read`. The overlay is installed after ClientLoadEvent; headless mode has the log API but no graphical overlay.
+- Live overlay verification is pending until the rebuilt JAR is loaded into the graphical 160.5 client.
 
 
 ### Tooling
 
 See [`docs/tooling.md`](../tooling.md) for the compact Python TTY client, one-shot/batch/REPL modes, aliases, measured invocation character savings and verification notes. Entry point: [`scripts/agent-tty.py`](../../scripts/agent-tty.py).
 
-### Stage 2 live verification
 
-- `world.edit.place`, `world.edit.modify`, and `world.edit.destroy` preview/commit paths passed in an isolated empty area; post-commit `world.query.tile` confirmed placement, rotation changes and removal.
-- `config.setBatch` preview/commit passed for multiple configured blocks; `config.get` confirmed the committed values. A batch larger than 32 entries without `preview:true` returned HTTP 409 `PREVIEW_REQUIRED`.
-- Rectangular selection, paged `selectionInfo`, `selectionCopy`, mirror/rotate transforms, schematic export and `selectionClear` passed. The schematic artifact was kept outside the repository. Temporary test buildings were removed and the area was verified empty.
+
+### Known limitations / Deferred
+
+- `world.place.conveyorAuto` with `allowBridges:true`: deferred. It returns `BRIDGE_ROUTING_UNAVAILABLE`; routing through an existing conveyor/block with paired bridge endpoints and non-unit confirmation is not implemented. Tracked in Stage 3 issue #22.
+- `world.place.connect` with `mode:"logic"`: deferred. It returns `OPERATION_NOT_IMPLEMENTED`; logic-link target validation and native control/link mutation are not implemented. Tracked in Stage 3 issue #22.
