@@ -78,11 +78,23 @@ class AgentOperationSchemaCatalogTest {
 
     @Test
     void validatesPlayerResourceAndChatContracts() {
+        assertTrue(valid("player.list", Map.of()));
         assertTrue(valid("player.list", Map.of("team", 1)));
+        assertTrue(valid("player.get", Map.of("id", 0)));
+        assertFalse(valid("player.get", Map.of()));
         assertTrue(valid("player.moveTo", Map.of("playerId", 1, "mode", "to", "target", Map.of("x", 10, "y", 20))));
         assertTrue(valid("resources.block", Map.of("x", 1, "y", 2, "mode", "both")));
+        assertFalse(valid("resources.block", Map.of("x", 1, "y", 2, "mode", "invalid")));
+        assertTrue(valid("resources.core", Map.of()));
+        assertTrue(valid("resources.core", Map.of("teamId", 1)));
+        assertTrue(valid("resources.all", Map.of()));
         assertTrue(valid("chat.send", Map.of("message", "test", "team", true)));
+        assertTrue(valid("chat.send", Map.of("message", "private", "playerId", 0)));
         assertFalse(valid("chat.send", Map.of("message", "x".repeat(2049))));
+        assertTrue(valid("chat.messages", Map.of("since", 0, "limit", 10)));
+        assertFalse(valid("chat.messages", Map.of("limit", 501)));
+        assertTrue(valid("chat.sendServer", Map.of("message", "test")));
+        assertFalse(valid("chat.sendServer", Map.of()));
     }
 
     @Test

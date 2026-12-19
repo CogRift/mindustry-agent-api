@@ -337,7 +337,7 @@ Planned operations require an explicit `permissionLevel` in their operation sche
 - `resources.block` reads item/liquid module contents and capacities. `resources.core` sums item/liquid contents across every core belonging to the team (Mindustry 160.5 `TeamData` exposes the core collection rather than a single aggregate `coreItems` field). `resources.all` returns per-core snapshots grouped by team.
 - `chat.send` can broadcast, team-send, or privately message a player; `asAdmin:true` requires an active admin. `chat.sendServer` broadcasts a server message. `chat.messages` reads a bounded 1000-entry in-memory history captured from `PlayerChatEvent` plus Agent API sends; `since` is Unix epoch milliseconds and `limit` is capped at 500. History is process-local and not durable.
 - `player.moveTo`, `player.respawn`, `chat.send`, and `chat.sendServer` are `permissionLevel:"write"`; player/resource reads and `chat.messages` are `read`.
-- Live verification is pending until the rebuilt JAR is loaded by the active 160.5 provider. Do not send public test chat or mutate player positions in the live world without an explicit test-world window.
+- **Live verification passed on Mindustry 160.5:** `player.list`, `player.get`, `resources.block`, `resources.core`, `resources.all`, `chat.messages`, private `chat.send`, and `chat.sendServer` returned successful responses through `scripts/agent-tty.py`. Chat sends were deliberately limited to a private message to the active player and one clearly labeled server broadcast. No player position or world state was mutated.
 
 
 ### Units and possession — stage 5
