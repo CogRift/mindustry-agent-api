@@ -20,13 +20,14 @@ Preserved unchanged: `docs/debug/agent-api.md` (SHA-256 `64277655f084887bcbcc08d
 - Local Git author: `cogrift` / `mrbober42@gmail.com` (repository-local configuration).
 - Initial commit: `dbe1d59` (`Initial import: agent API mod + contract`).
 - This report is recorded in a follow-up commit so the initial commit hash can be documented without rewriting it.
-- Push: pending verification.
-- `gh` CLI: NOT FOUND. If unavailable after push, switch the GitHub default branch manually: **Settings → Branches → Default branch → main**.
-- GitHub default branch: OPEN / not changed.
-- Existing remote branches, including `feat/schematic-base64`: NOT TOUCHED; no remote deletion or branch rewrite was attempted.
+- The GitHub repository uses SHA-256 object IDs; the initial local repository uses SHA-1. A temporary SHA-256 bare repository was generated from the local history with `git fast-export` / `git fast-import`; the working repository was not reinitialized.
+- Push: SUCCESS; `main` force-updated to `2687844b26759beca8cc46f42f4267c31bbcbe41f598c1915453a60a7ec77dd4` (at time of verification).
+- Verification: `git ls-remote --symref origin HEAD` reports `HEAD -> refs/heads/main`; remote `main` equals the pushed SHA-256 commit.
+- `gh` CLI: NOT FOUND. No manual default-branch action was needed because remote HEAD already points to `main`.
+- Existing remote branches: 12 non-main branches remained present; no branch other than `main` was modified or deleted.
 
 ## Errors / blockers
 
 The first inspection attempt ran from the workspace root rather than the project directory and did not modify project files. A subsequent command used an invalid relative path and did not run. The project was then addressed at the confirmed workspace-relative path `home/mihail/Проекты/Mlogly`.
 
-The first commit succeeded in the preceding execution. A subsequent commit will record this report; the remote push and GitHub default-branch update remain pending.
+The first commit and report commit were pushed successfully. A final report-update commit records the verified remote state.
