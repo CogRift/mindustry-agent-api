@@ -11,11 +11,11 @@ def code(s): return Path(s[1:]).expanduser().read_text() if s.startswith("@") el
 def parse(line):
  line=line.strip()
  if line.startswith("{"):
-  q=json.loads(line); return q["op"],q.get("payload",{})
+  q=json.loads(line); p=q.get("payload",{}); p["_agentMeta"]=q.get("meta",{}); return q["op"],p
  if line.split(None,1)[0].lower()=="raw":
   parts=line.split(None,2)
   if len(parts)!=3: raise ValueError("usage: raw <op> <payload-json>")
-  return parts[1],json.loads(parts[2])
+  p=json.loads(parts[2]); p["_agentMeta"]=p.pop("meta",{}); return parts[1],p
  a=shlex.split(line)
  if not a: raise ValueError("empty command")
  n,x=a[0].lower(),a[1:]
@@ -51,8 +51,14 @@ class Client:
   token=(TOKEN_FILE.read_text().strip() if TOKEN_FILE.is_file() else "") or os.getenv("AGENT_TOKEN","").strip()
   if not token: raise RuntimeError(f"Agent API token missing: {TOKEN_FILE} or AGENT_TOKEN")
   self.token=token
- def call(self,op,payload):
-  body=json.dumps({"apiVersion":"1.0","requestId":str(uuid.uuid4()),"op":op,"payload":payload},separators=(",",":" )).encode()
+ def call(self,op,payload,meta=None):
+  meta=dict(meta or {})
+  writes={"processors.setVar","processors.pause","processors.resume","processors.restart","processors.stop","memory.writeCell","memory.writeBank","build.patchProgram","build.patchProgramAst"}
+  if op in writes or (op=="build.buildBlock" and payload.get("commit") is True):
+   meta.setdefault("idempotencyKey",str(uuid.uuid4()))
+  envelope={"apiVersion":"1.0","requestId":str(uuid.uuid4()),"op":op,"payload":payload}
+  if meta: envelope["meta"]=meta
+  body=json.dumps(envelope,separators=(",",":")).encode()
   req=urllib.request.Request(self.url,data=body,headers={"Authorization":"Bearer "+self.token,"Content-Type":"application/json"},method="POST")
   try:
    with urllib.request.urlopen(req,timeout=self.timeout) as r: data=r.read()
@@ -63,11 +69,12 @@ def out(v,pretty): print(json.dumps(v,ensure_ascii=False,indent=2 if pretty else
 def run(c,line,a,batch=False):
  try:
   op,p=parse(line)
+  meta=p.pop("_agentMeta",{})
   if op=="__patch":
-   ast=c.call("build.getProgramAst",{"processorId":p["processorId"]}); p2={"processorId":p["processorId"],"expectedProgramRevision":ast["payload"]["programRevision"],"edits":[{"startLine":0,"deleteLineCount":0,"insertText":p["source"]}],"commit":False}; op="build.patchProgram"; r=c.call(op,p2)
+   ast=c.call("build.getProgramAst",{"processorId":p["processorId"]}); p2={"processorId":p["processorId"],"expectedProgramRevision":ast["payload"]["programRevision"],"edits":[{"startLine":0,"deleteLineCount":0,"insertText":p["source"]}],"commit":False}; op="build.patchProgram"; r=c.call(op,p2,meta)
   elif op=="__patchast":
-   ast=c.call("build.getProgramAst",{"processorId":p["processorId"]}); p.setdefault("expectedProgramRevision",ast["payload"]["programRevision"]); p["commit"]=False; op="build.patchProgramAst"; r=c.call(op,p)
-  else: r=c.call(op,p)
+   ast=c.call("build.getProgramAst",{"processorId":p["processorId"]}); p.setdefault("expectedProgramRevision",ast["payload"]["programRevision"]); p["commit"]=False; op="build.patchProgramAst"; r=c.call(op,p,meta)
+  else: r=c.call(op,p,meta)
  except ValueError as e:
   if not a.quiet: out({"op":"?","status":"error","error":{"code":"INVALID_COMMAND","message":str(e)}} if batch else {"code":"INVALID_COMMAND","message":str(e)},a.pretty)
   return 1
