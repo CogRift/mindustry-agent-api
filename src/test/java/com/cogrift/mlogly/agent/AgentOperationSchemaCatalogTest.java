@@ -83,6 +83,9 @@ class AgentOperationSchemaCatalogTest {
         assertTrue(valid("player.get", Map.of("id", 0)));
         assertFalse(valid("player.get", Map.of()));
         assertTrue(valid("player.moveTo", Map.of("playerId", 1, "mode", "to", "target", Map.of("x", 10, "y", 20))));
+        assertTrue(valid("player.moveTo", Map.of("playerId", 1, "mode", "by", "target", Map.of("x", -10, "y", 2))));
+        assertTrue(valid("player.moveTo", Map.of("playerId", 1, "mode", "by", "target", Map.of("x", 1.5, "y", -2.5))));
+        assertTrue(valid("player.moveTo", Map.of("playerId", 1, "mode", "to", "target", Map.of("x", -10, "y", -20))));
         assertTrue(valid("resources.block", Map.of("x", 1, "y", 2, "mode", "both")));
         assertFalse(valid("resources.block", Map.of("x", 1, "y", 2, "mode", "invalid")));
         assertTrue(valid("resources.core", Map.of()));

@@ -107,6 +107,8 @@ public final class AgentOperationSchemaCatalog {
 
         Map<String, Object> point = schema(List.of("x", "y"), props(
             "x", integer(0, 32767, null), "y", integer(0, 32767, null)));
+        Map<String, Object> playerVector = schema(List.of("x", "y"), props(
+            "x", number(-1000000d, 1000000d, null), "y", number(-1000000d, 1000000d, null)));
         add("world.query.tile", "http-json", "none", false, true,
             schema(List.of("x", "y"), props("x", integer(0, 32767, null), "y", integer(0, 32767, null))),
             response(List.of("x", "y", "type", "rotation", "team"), props(
@@ -201,7 +203,7 @@ public final class AgentOperationSchemaCatalog {
 
         add("player.list","http-json","none",false,true,schema(List.of(),props("team",integer(0,255,null))),response(List.of("players"),props("players",array(objectAny(),4096))));
         add("player.get","http-json","none",false,true,schema(List.of("id"),props("id",integer(0,Integer.MAX_VALUE,null))),response(List.of("id","name","team","x","y","dead"),props("id",integer(0,Integer.MAX_VALUE,null),"name",str(128),"team",integer(0,255,null),"x",number(-1000000d,1000000d,null),"y",number(-1000000d,1000000d,null),"dead",bool(),"unitId",anyValue(),"controllerType",str(128),"health",number(0,null,null),"maxHealth",number(0,null,null))));
-        add("player.moveTo","http-json","always",false,true,"write",schema(List.of("playerId","mode"),props("playerId",integer(0,Integer.MAX_VALUE,null),"mode",objectWith("type","string","enum",List.of("to","by","toPlayer","toBlock")),"target",point,"playerTarget",integer(0,Integer.MAX_VALUE,null),"blockTarget",point,"offset",point)),response(List.of("ok","x","y"),props("ok",bool(),"x",number(-1000000d,1000000d,null),"y",number(-1000000d,1000000d,null))));
+        add("player.moveTo","http-json","always",false,true,"write",schema(List.of("playerId","mode"),props("playerId",integer(0,Integer.MAX_VALUE,null),"mode",objectWith("type","string","enum",List.of("to","by","toPlayer","toBlock")),"target",playerVector,"playerTarget",integer(0,Integer.MAX_VALUE,null),"blockTarget",point,"offset",playerVector)),response(List.of("ok","x","y"),props("ok",bool(),"x",number(-1000000d,1000000d,null),"y",number(-1000000d,1000000d,null))));
         add("player.respawn","http-json","always",false,true,"write",schema(List.of("playerId"),props("playerId",integer(0,Integer.MAX_VALUE,null),"coreBlock",point)),response(List.of("ok","pos"),props("ok",bool(),"pos",objectAny())));
         add("player.damage","http-json","none",false,true,schema(List.of("playerId"),props("playerId",integer(0,Integer.MAX_VALUE,null))),response(List.of("hp","maxHp"),props("hp",number(0,null,null),"maxHp",number(0,null,null),"lastDamage",anyValue(),"sourceType",anyValue())));
         add("resources.block","http-json","none",false,true,schema(List.of("x","y"),props("x",integer(0,32767,null),"y",integer(0,32767,null),"mode",objectWith("type","string","enum",List.of("items","liquids","both")))),response(List.of("items","liquids","capacity"),props("items",objectAny(),"liquids",objectAny(),"capacity",objectAny())));
