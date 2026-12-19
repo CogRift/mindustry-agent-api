@@ -6,6 +6,38 @@ Agent API is the stable structured debugging/control contract. The browser commu
 
 The game-side Agent/runtime and a narrow non-invasive LogicDialog bridge exist. Full in-editor command discovery, typed editing, and live synchronization remain part of the final ROADMAP integration phase; the current bridge does not claim that broader integration is complete.
 
+## Deployment modes and server authority
+
+The mod and Agent API provider are **client-side**. The provider remains on the client in every deployment mode; it is not installed or started on a dedicated server. On a remote client, reads use the client's synchronized world view and writes must use Mindustry's normal client-to-server request path. Direct `Tile`/`Building`/processor mutation is not a valid remote write path.
+
+| Deployment mode | Provider | Read operations | World/config/program writes |
+|---|---|---|---|
+| Singleplayer | Local client | Local world | Local server authority; native requests execute in-process |
+| Hosted (client is host) | Host client | Host world | Native requests execute through the local server authority |
+| Dedicated server, mod only on client | Client only | Synchronized client world | Build plans and supported config/rotation requests are sent to server; server permissions/rules decide whether they apply |
+| Remote client, mod only on client | Client only | Synchronized client world | Same as dedicated; no client-side authority is assumed |
+
+### Server-authoritative write paths (Mindustry 160.5)
+
+- Placement/destruction/replacement: enqueue native `BuildPlan` entries on the local player's builder unit. `NetClient.sync()` transmits `unit.plans()` in `Call.clientSnapshot(...)`; `NetServer.clientSnapshot()` validates each plan with `Administration.allowAction()` using `placeBlock` or `breakBlock` before applying it. These operations are asynchronous; Agent responses describe submitted plans, not confirmed world changes.
+- Building configuration: `Call.tileConfig(Player, Building, Object)`. The server packet handler substitutes the authenticated `NetConnection.player` and calls `InputHandler.tileConfig`, which checks interaction and the server's `configure` action policy.
+- Rotation: `Call.rotateBlock(Player, Building, boolean)`. The server path checks interaction and the `rotate` action policy.
+- Logic processor source: send `LogicBlock.compress(source, processor.relativeConnections())` through `Call.tileConfig`; do not call `LogicBuild.updateCode()` directly on a remote client.
+- `Call.setTile(Tile, Block, Team, int)` and `Call.removeTile(Tile)` are server-to-client notifications in this build, not client-to-server write APIs. Do not use them to implement remote placement/destruction. `Call.constructFinish` and `Call.deconstructFinish` are likewise not client request APIs.
+
+### Dedicated-server operation status
+
+| Operations | `works_on_dedicated` | Notes |
+|---|---|---|
+| `world.edit.place`, `world.edit.destroy`, `world.edit.modify`, `world.edit.setRotation`, `world.edit.commit`, `world.edit.selectionDelete`, `world.place.line`, `square`, `circle`, `conveyorAuto`, `conveyorAuto.commit`, `powerConnect`, `bridge`, `connect`, `confirm`, `cancel` | partial | Place/break/replace plans use the server-validated builder-plan sync path; configuration and rotation use native request packets. Requires a live local player controlling a builder for plan operations. `world.place.connect` remains deferred for logic mode; conveyor auto-routing limitations remain. Server rules/admin/sandbox permissions still apply. Dedicated live test remains OPEN. |
+| `config.set`, `config.setBatch`, `world.edit.setConfig`, `world.place.setDirection` | partial | Uses `Call.tileConfig`/`Call.rotateBlock`; server checks interaction and action permissions. Dedicated live test remains OPEN. |
+| `build.buildBlock`, `build.patchProgram`, `build.patchProgramAst` | partial | Source is sent as native LogicBuild config through `Call.tileConfig`; requires a valid player interaction/config permission. Dedicated live test remains OPEN. |
+| `world.query.*`, `resources.*`, `player.list`, `player.get`, `chat.messages`, snapshot reads | yes (client view) | Reads are from the synchronized client world/state; this does not imply server-side privileged visibility. |
+| `player.moveTo`, `player.respawn`, `player.damage`, `player.possess`, `player.unpossess`, `unit.command`, `unit.control`, `unit.controlMultiple`, `chat.send`, `chat.sendServer`, snapshot acknowledgements | partial / unverified | These paths have not all been audited for remote-client packet direction and server permission handling. Do not claim dedicated support until each operation has a verified client→server path and live test. |
+| `editor.*`, privileged world-processor operations, `admin.*` | no / restricted | Editor-only operations require editor context. Admin/privileged operations require the corresponding server-side player permission; a client-local token is not an admin grant. |
+
+A client-side successful API dispatch is not proof of server acceptance. For build plans, report submission as pending until synchronized world state confirms the result. A missing change after synchronization is a server rejection or unresolved pending operation, not a successful write.
+
 ## HTTP operations — mandatory MVP
 
 The following capabilities remain mandatory in MVP; namespace grouping does not reduce this list:

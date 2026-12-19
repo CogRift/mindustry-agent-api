@@ -103,6 +103,8 @@ class AgentOperationSchemaCatalogTest {
     @Test
     void validatesUnitPossessionAndControlContracts() {
         assertTrue(valid("player.possess", Map.of("playerId", 1, "target", "unit", "targetId", 2)));
+        assertTrue(valid("player.possess", Map.of("playerId", 1, "target", "turret", "targetPos", Map.of("x", 5, "y", 7))));
+        assertTrue(valid("player.possess", Map.of("playerId", 1, "target", "block", "targetPos", Map.of("x", 5, "y", 7))));
         assertTrue(valid("unit.list", Map.of("team", 1, "radius", 32)));
         assertTrue(valid("unit.command", Map.of("ids", List.of(1, 2), "command", "move", "target", Map.of("x", 5, "y", 7))));
         assertTrue(valid("unit.control", Map.of("id", 1, "action", "shoot")));

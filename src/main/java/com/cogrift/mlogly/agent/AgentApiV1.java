@@ -18,6 +18,7 @@ import mindustry.type.Liquid;
 import mindustry.gen.Building;
 import mindustry.gen.Groups;
 import mindustry.gen.Unit;
+import mindustry.entities.units.BuildPlan;
 import mindustry.logic.LAssembler;
 import mindustry.logic.LCategory;
 import mindustry.logic.LExecutor;
@@ -459,7 +460,44 @@ public final class AgentApiV1 {
     private SnapshotState requireSnapshot(Map<String,Object>payload){String id=requiredText(payload.get("snapshotId"),"snapshotId");SnapshotState state=snapshots.get(id);if(state==null)throw new ApiException("SNAPSHOT_NOT_FOUND","Snapshot id is unknown or expired",404,false);return state;}
     private static final class SnapshotState{final long createdAt;final Map<String,Object>deltas;final Map<Integer,Map<String,Object>>playerStates;SnapshotState(long createdAt,Map<String,Object>deltas,Map<Integer,Map<String,Object>>playerStates){this.createdAt=createdAt;this.deltas=deltas;this.playerStates=playerStates;}}
 
-    private Map<String,Object> possessPlayer(Map<String,Object>payload){Player player=Groups.player.getByID(requiredInt(payload.get("playerId"),"playerId"));if(player==null)throw new ApiException("PLAYER_NOT_FOUND","Unknown player id",404,false);String target=requiredText(payload.get("target"),"target");if(!"unit".equals(target))throw new ApiException("PRIVILEGED_PERMISSION_REQUIRED","Turret/block possession requires privileged control support and is not exposed",403,false);Unit unit=Groups.unit.getByID(requiredInt(payload.get("targetId"),"targetId"));if(unit==null)throw new ApiException("UNIT_NOT_FOUND","Target unit not found",404,false);if(unit.team.id!=player.team().id)throw new ApiException("TEAM_MISMATCH","A player may only possess a same-team unit",403,false);if(unit.controller()==null)throw new ApiException("UNIT_NOT_CONTROLLABLE","Unit type does not support player control",409,false);Call.unitControl(player,unit);return AgentJson.object("ok",true,"possessedType","unit","possessedId",unit.id);}
+    private Map<String,Object> possessPlayer(Map<String,Object>payload){
+        Player player=Groups.player.getByID(requiredInt(payload.get("playerId"),"playerId"));
+        if(player==null)throw new ApiException("PLAYER_NOT_FOUND","Unknown player id",404,false);
+        String target=requiredText(payload.get("target"),"target");
+        if("unit".equals(target)){
+            Unit unit=Groups.unit.getByID(requiredInt(payload.get("targetId"),"targetId"));
+            if(unit==null)throw new ApiException("UNIT_NOT_FOUND","Target unit not found",404,false);
+            if(unit.team.id!=player.team().id)throw new ApiException("TEAM_MISMATCH","A player may only possess a same-team unit",403,false);
+            if(unit.controller()==null)throw new ApiException("UNIT_NOT_CONTROLLABLE","Unit type does not support player control",409,false);
+            Call.unitControl(player,unit);
+            return AgentJson.object("ok",true,"possessedType","unit","possessedId",unit.id);
+        }
+        if("turret".equals(target)||"block".equals(target)){
+            Map<String,Object>pos=mapOrEmpty(payload.get("targetPos"));
+            int x=requiredInt(pos.get("x"),"targetPos.x"),y=requiredInt(pos.get("y"),"targetPos.y");
+            mindustry.world.Tile tile=requireTile(x,y);
+            Building building=tile.build;
+            if(building==null)throw new ApiException("BUILDING_NOT_FOUND","No building at requested tile",404,false);
+            if(building.team!=player.team())throw new ApiException("TEAM_MISMATCH","A player may only control a same-team building",403,false);
+            if("turret".equals(target)&&!(building instanceof mindustry.world.blocks.defense.turrets.Turret.TurretBuild))
+                throw new ApiException("NOT_A_TURRET","Target building is not a turret",400,false);
+            Unit current=player.unit();
+            if(current==null||current.dead)throw new ApiException("PLAYER_UNIT_UNAVAILABLE","Player has no live unit to transfer into block control",409,false);
+            if(building instanceof mindustry.world.blocks.defense.turrets.Turret.TurretBuild turret){
+                if(!turret.canControl())throw new ApiException("BLOCK_NOT_CONTROLLABLE","Turret does not allow player control",409,false);
+                Unit turretUnit=turret.unit();
+                if(turretUnit==null)throw new ApiException("BLOCK_UNIT_UNAVAILABLE","Turret has no control unit",409,false);
+                Call.unitControl(player,turretUnit);
+                if(player.unit()!=turretUnit)throw new ApiException("CONTROL_REJECTED","Mindustry did not transfer player control to the turret",409,false);
+            }else{
+                if(!building.canControlSelect(current))throw new ApiException("BLOCK_NOT_CONTROLLABLE","Building rejects player control selection",409,false);
+                Call.buildingControlSelect(player,building);
+                if(player.unit()==current)throw new ApiException("CONTROL_REJECTED","Mindustry did not transfer player control to the building",409,false);
+            }
+            return AgentJson.object("ok",true,"possessedType",target,"possessedId",building.id);
+        }
+        throw new ApiException("INVALID_ARGUMENT","target must be unit, turret or block",400,false);
+    }
     private Map<String,Object> unpossessPlayer(Map<String,Object>payload){Player player=Groups.player.getByID(requiredInt(payload.get("playerId"),"playerId"));if(player==null)throw new ApiException("PLAYER_NOT_FOUND","Unknown player id",404,false);Call.unitClear(player);return AgentJson.object("ok",true);}
 
     private Map<String,Object> listUnits(Map<String,Object>payload){Integer team=payload.get("team") instanceof Number n?n.intValue():null;boolean radiusFilter=payload.get("radius") instanceof Number;double radius=radiusFilter?requiredFiniteNumber(payload.get("radius"),"radius"):Double.POSITIVE_INFINITY;double cx=payload.get("x") instanceof Number n?n.doubleValue():(Vars.player==null?0:Vars.player.x),cy=payload.get("y") instanceof Number n?n.doubleValue():(Vars.player==null?0:Vars.player.y);List<Map<String,Object>>units=new ArrayList<>();Groups.unit.each(unit->{if(team!=null&&unit.team.id!=team)return;if(radiusFilter){double dx=unit.x-cx,dy=unit.y-cy;if(dx*dx+dy*dy>radius*radius)return;}units.add(unitDescriptor(unit));});return AgentJson.object("units",units);}
@@ -484,7 +522,7 @@ public final class AgentApiV1 {
 
     private Map<String,Object> listPlayers(Map<String,Object>payload){List<Map<String,Object>>players=new ArrayList<>();Integer team=payload.get("team") instanceof Number n?n.intValue():null;Groups.player.each(player->{if(team==null||player.team().id==team)players.add(playerDescriptor(player));});return AgentJson.object("players",players);}
     private Map<String,Object> getPlayer(Map<String,Object>payload){int id=requiredInt(payload.get("id"),"id");Player player=Groups.player.getByID(id);if(player==null)throw new ApiException("PLAYER_NOT_FOUND","Unknown player id",404,false);return playerDescriptor(player);}
-    private Map<String,Object> playerDescriptor(Player player){Unit unit=player.unit();Object controller=null;if(unit!=null)try{Object c=unit.getClass().getMethod("controller").invoke(unit);controller=c==null?null:c.getClass().getSimpleName();}catch(ReflectiveOperationException ignored){}return AgentJson.object("id",player.id(),"name",player.name(),"team",player.team().id,"x",player.x,"y",player.y,"health",unit==null?null:unit.health,"maxHealth",unit==null?null:unit.maxHealth,"dead",player.dead(),"unitId",unit==null?null:unit.id,"controllerType",controller);}
+    private Map<String,Object> playerDescriptor(Player player){Unit unit=player.unit();Object controller=null,controlledBlock=null;if(unit!=null)try{Object c=unit.getClass().getMethod("controller").invoke(unit);controller=c==null?null:c.getClass().getSimpleName();}catch(ReflectiveOperationException ignored){}if(unit instanceof mindustry.gen.BlockUnitc blockUnit){Building building=blockUnit.tile();if(building!=null)controlledBlock=AgentJson.object("x",building.tileX(),"y",building.tileY(),"type",building.block.name,"id",building.id);}return AgentJson.object("id",player.id(),"name",player.name(),"team",player.team().id,"x",player.x,"y",player.y,"health",unit==null?null:unit.health,"maxHealth",unit==null?null:unit.maxHealth,"dead",player.dead(),"unitId",unit==null?null:unit.id,"controllerType",controller,"controlledBlock",controlledBlock);}
 
     private Map<String,Object> movePlayer(Map<String,Object>payload){Player player=Groups.player.getByID(requiredInt(payload.get("playerId"),"playerId"));if(player==null)throw new ApiException("PLAYER_NOT_FOUND","Unknown player id",404,false);String mode=requiredText(payload.get("mode"),"mode");float x=player.x,y=player.y;Map<String,Object>target=mapOrEmpty(payload.get("target")),offset=mapOrEmpty(payload.get("offset"));
         if("to".equals(mode)){x=(float)requiredFiniteNumber(target.get("x"),"target.x");y=(float)requiredFiniteNumber(target.get("y"),"target.y");}
@@ -684,8 +722,8 @@ public final class AgentApiV1 {
         Map<String,Object> a=blocks.get(0),b=blocks.get(1);int x1=((Number)a.get("x")).intValue(),y1=((Number)a.get("y")).intValue(),x2=((Number)b.get("x")).intValue(),y2=((Number)b.get("y")).intValue();
         mindustry.world.Block raw=resolveBlock(requiredText(a.get("type"),"type"));if(!(raw instanceof ItemBridge bridge)||!bridge.positionsValid(x1,y1,x2,y2))throw new ApiException("BRIDGE_SPAN_INVALID","Bridge endpoints are no longer valid",409,false);
         mindustry.world.Tile first=requireTile(x1,y1),second=requireTile(x2,y2);if(first.build!=null||second.build!=null)throw new ApiException("TILE_OCCUPIED","Bridge endpoint became occupied; no blocks were placed",409,false);
-        Map<String,Object> result=applyEdit("place",blocks,acceptNonUnitBlocks);if(first.build==null||second.build==null||first.block()!=bridge||second.block()!=bridge){if(first.block()==bridge&&first.team().id==(Vars.player==null?1:Vars.player.team().id))first.setAir();if(second.block()==bridge&&second.team().id==(Vars.player==null?1:Vars.player.team().id))second.setAir();throw new ApiException("BRIDGE_PLACEMENT_FAILED","Both bridge endpoints must place successfully",409,false);}
-        first.build.configure(Integer.valueOf(second.pos()));second.build.configure(Integer.valueOf(first.pos()));
+        Map<String,Object> firstPlan=new LinkedHashMap<>(a),secondPlan=new LinkedHashMap<>(b);firstPlan.put("config",Integer.valueOf(second.pos()));secondPlan.put("config",Integer.valueOf(first.pos()));
+        Map<String,Object> result=applyEdit("place",List.of(firstPlan,secondPlan),acceptNonUnitBlocks);
         return AgentJson.object("previewId",null,"placed",result.get("placed"),"failed",result.get("failed"),"bridges",blocks,"links",List.of(AgentJson.object("from",AgentJson.object("x",x1,"y",y1),"to",AgentJson.object("x",x2,"y",y2))));
     }
 
@@ -697,7 +735,7 @@ public final class AgentApiV1 {
             if(!node.power.links.contains(target.pos())){int pending=pendingLinks.getOrDefault(node.pos(),0);if(node.power.links.size+pending>=powerNode.maxNodes)throw new ApiException("POWER_NODE_LIMIT","Power node has no remaining link capacity; no links were applied",409,false);pendingLinks.put(node.pos(),pending+1);}
         }
         for(Map<String,Object> item:blocks){int x=((Number)item.get("x")).intValue(),y=((Number)item.get("y")).intValue(),tx=((Number)item.get("targetX")).intValue(),ty=((Number)item.get("targetY")).intValue();Building node=Vars.world.tile(x,y).build,target=Vars.world.tile(tx,ty).build;
-            if(!node.power.links.contains(target.pos()))node.configure(Integer.valueOf(target.pos()));links.add(AgentJson.object("x",x,"y",y,"targetX",tx,"targetY",ty,"linked",true));
+            if(!node.power.links.contains(target.pos()))Call.tileConfig(requireLocalPlayer(),node,Integer.valueOf(target.pos()));links.add(AgentJson.object("x",x,"y",y,"targetX",tx,"targetY",ty,"linked",true));
         }
         return AgentJson.object("previewId",null,"placed",List.of(),"failed",failed,"links",links,"rangeChecks",links);
     }
@@ -717,8 +755,21 @@ public final class AgentApiV1 {
     private Map<String,Object> setConfig(Map<String,Object> payload) {
         mindustry.world.Tile tile=requireTile(requiredInt(payload.get("x"),"x"),requiredInt(payload.get("y"),"y"));Building building=tile.build;
         if(building==null)throw new ApiException("BUILDING_NOT_FOUND","No configurable building at the requested tile",404,false);
-        Object value=resolveConfig(building.block,payload.get("config"));Object previous=objectDescriptor(building.config());building.configure(value);
-        return AgentJson.object("ok",true,"previous",previous,"previousConfig",previous,"possibleValues",List.of());
+        Object value=resolveConfig(building.block,payload.get("config"));Object previous=objectDescriptor(building.config());
+        requireLocalPlayer();Call.tileConfig(Vars.player,building,value);
+        return AgentJson.object("ok",true,"previous",previous,"previousConfig",previous,"possibleValues",List.of(),"syncState","pending");
+    }
+
+    private Player requireLocalPlayer(){
+        Player player=Vars.player;
+        if(player==null||player.dead()||player.unit()==null)throw new ApiException("PLAYER_UNAVAILABLE","A live local player unit is required for server-authoritative build requests",409,false);
+        return player;
+    }
+
+    private void submitBuildPlan(BuildPlan plan){
+        Player player=requireLocalPlayer();
+        if(!player.isBuilder()||player.unit()==null)throw new ApiException("PLAYER_NOT_BUILDER","The local player must control a builder unit to submit world build plans",403,false);
+        player.unit().plans().add(plan);
     }
 
     private void purgeEditPreviews(){long now=System.currentTimeMillis();editPreviews.entrySet().removeIf(e->e.getValue().expiresAt<now);}
@@ -726,30 +777,48 @@ public final class AgentApiV1 {
 
     private Map<String,Object> applyEdit(String action,List<Map<String,Object>> blocks,boolean acceptNonUnit) {
         List<Map<String,Object>> placed=new ArrayList<>(),destroyed=new ArrayList<>(),modified=new ArrayList<>(),failed=new ArrayList<>();
+        Player player=requireLocalPlayer();
         for(Map<String,Object> item:blocks){int x=requiredInt(item.get("x"),"x"),y=requiredInt(item.get("y"),"y");mindustry.world.Tile tile=requireTile(x,y);
             if(isNonUnit(action,item,tile)&&!acceptNonUnit){failed.add(AgentJson.object("x",x,"y",y,"reason","NON_UNIT_BLOCK_CONFIRMATION_REQUIRED"));continue;}
             try{
                 if("place".equals(action)){
                     mindustry.world.Block block=resolveBlock(requiredText(item.get("type"),"type"));if(tile.build!=null)throw new ApiException("TILE_OCCUPIED","A building already occupies this tile",409,false);
-                    int actorTeam=Vars.player==null?1:Vars.player.team().id;int teamId=item.get("team") instanceof Number n?n.intValue():actorTeam;if(teamId!=actorTeam)throw new ApiException("PRIVILEGED_PERMISSION_REQUIRED","Team override requires privileged permission",403,false);
-                    mindustry.game.Team team=mindustry.game.Team.get(teamId);if(team==null)throw new ApiException("INVALID_TEAM","Unknown team id",400,false);
+                    int teamId=item.get("team") instanceof Number n?n.intValue():player.team().id;if(teamId!=player.team().id)throw new ApiException("PRIVILEGED_PERMISSION_REQUIRED","Team override requires privileged permission",403,false);
                     Object config=item.containsKey("config")?resolveConfig(block,item.get("config")):null;
-                    tile.setBlock(block,team,boundedInt(item.get("rotation"),0,0,3,"rotation"));
-                    if(config!=null&&tile.build!=null)tile.build.configure(config);recordBlockChange(x,y,"placed",null,block.name);placed.add(tileDescriptor(tile,x,y));
+                    BuildPlan plan=new BuildPlan(x,y,boundedInt(item.get("rotation"),0,0,3,"rotation"),block,config);submitBuildPlan(plan);
+                    placed.add(AgentJson.object("x",x,"y",y,"type",block.name,"rotation",plan.rotation,"submitted",true));
                 }else if("destroy".equals(action)){
-                    if(tile.build==null)throw new ApiException("BUILDING_NOT_FOUND","No building at requested tile",404,false);String oldType=tile.build.block.name;tile.setAir();recordBlockChange(x,y,"destroyed",oldType,null);destroyed.add(AgentJson.object("x",x,"y",y,"destroyed",true));
+                    if(tile.build==null)throw new ApiException("BUILDING_NOT_FOUND","No building at requested tile",404,false);
+                    BuildPlan plan=new BuildPlan(x,y);plan.breaking=true;submitBuildPlan(plan);
+                    destroyed.add(AgentJson.object("x",x,"y",y,"destroyed",true,"submitted",true));
                 }else if("config".equals(action)){
-                    if(tile.build==null)throw new ApiException("BUILDING_NOT_FOUND","No building at requested tile",404,false);Object config=resolveConfig(tile.build.block,item.get("config"));tile.build.configure(config);modified.add(tileDescriptor(tile,x,y));
+                    if(tile.build==null)throw new ApiException("BUILDING_NOT_FOUND","No building at requested tile",404,false);
+                    Object config=resolveConfig(tile.build.block,item.get("config"));Call.tileConfig(player,tile.build,config);
+                    modified.add(AgentJson.object("x",x,"y",y,"configured",true,"submitted",true));
                 }else{
                     if(tile.build==null)throw new ApiException("BUILDING_NOT_FOUND","No building at requested tile",404,false);
                     if(item.containsKey("team")&&requiredInt(item.get("team"),"team")!=tile.build.team.id)throw new ApiException("PRIVILEGED_PERMISSION_REQUIRED","Team override requires privileged permission",403,false);
-                    if(item.containsKey("type")){mindustry.world.Block block=resolveBlock(requiredText(item.get("type"),"type"));Object config=item.containsKey("config")?resolveConfig(block,item.get("config")):null;tile.setBlock(block,tile.build.team,boundedInt(item.get("rotation"),tile.build.rotation,0,3,"rotation"));if(config!=null&&tile.build!=null)tile.build.configure(config);}
-                    else{if(item.containsKey("rotation"))tile.build.rotation=boundedInt(item.get("rotation"),tile.build.rotation,0,3,"rotation");if(item.containsKey("config"))tile.build.configure(resolveConfig(tile.build.block,item.get("config")));}
-                    modified.add(tileDescriptor(tile,x,y));
+                    if(item.containsKey("type")){
+                        mindustry.world.Block block=resolveBlock(requiredText(item.get("type"),"type"));
+                        Object config=item.containsKey("config")?resolveConfig(block,item.get("config")):null;
+                        int rotation=boundedInt(item.get("rotation"),tile.build.rotation,0,3,"rotation");
+                        submitBuildPlan(new BuildPlan(x,y,rotation,block,config));
+                    }else{
+                        if(item.containsKey("rotation")){
+                            int target=boundedInt(item.get("rotation"),tile.build.rotation,0,3,"rotation");
+                            int clockwise=Math.floorMod(target-tile.build.rotation,4);
+                            int counterClockwise=Math.floorMod(tile.build.rotation-target,4);
+                            boolean direction=clockwise<=counterClockwise;
+                            int turns=Math.min(clockwise,counterClockwise);
+                            for(int turn=0;turn<turns;turn++)Call.rotateBlock(player,tile.build,direction);
+                        }
+                        if(item.containsKey("config"))Call.tileConfig(player,tile.build,resolveConfig(tile.build.block,item.get("config")));
+                    }
+                    modified.add(AgentJson.object("x",x,"y",y,"submitted",true));
                 }
             }catch(ApiException failure){failed.add(AgentJson.object("x",x,"y",y,"reason",failure.code));}
         }
-        return AgentJson.object("previewId",null,"placed",placed,"destroyed",destroyed,"modified",modified,"failed",failed);
+        return AgentJson.object("previewId",null,"placed",placed,"destroyed",destroyed,"modified",modified,"failed",failed,"syncState","pending");
     }
 
     private void recordBlockChange(int x,int y,String change,String oldType,String newType){Map<String,Object>entry=AgentJson.object("time",System.currentTimeMillis(),"x",x,"y",y,"change",change,"type",oldType,"newType",newType,"byPlayerId",Vars.player==null?null:Vars.player.id());synchronized(blockChangeHistory){blockChangeHistory.add(entry);while(blockChangeHistory.size()>10000)blockChangeHistory.remove(0);}}
@@ -2120,8 +2189,8 @@ public final class AgentApiV1 {
                 throw new ApiException("STALE_PROGRAM_REVISION", "Processor program changed since it was read", 409, false,
                     AgentJson.object("expectedProgramRevision", expectedRevision, "actualProgramRevision", currentRevision));
             }
-            // updateCode rebuilds the native executor and keeps the block's existing link set.
-            processor.updateCode(code);
+            // Logic processors accept compressed source through the native tile-config request.
+            Call.tileConfig(requireLocalPlayer(),processor,LogicBlock.compress(code,processor.relativeConnections()));
         }
 
         return AgentJson.object(
@@ -2203,7 +2272,7 @@ public final class AgentApiV1 {
         }
 
         if (commit && patch.changed()) {
-            processor.updateCode(patch.source());
+            Call.tileConfig(requireLocalPlayer(),processor,LogicBlock.compress(patch.source(),processor.relativeConnections()));
         }
         String finalCode = commit ? processor.code : patch.source();
         return AgentJson.object(
@@ -2284,7 +2353,7 @@ public final class AgentApiV1 {
         Map<String, Object> validation = validateCode(patch.source(), processor.block.privileged);
         boolean valid = Boolean.TRUE.equals(validation.get("valid"));
         if (valid && commit && patch.changed()) {
-            processor.updateCode(patch.source());
+            Call.tileConfig(requireLocalPlayer(),processor,LogicBlock.compress(patch.source(),processor.relativeConnections()));
         }
 
         String finalCode = commit && valid ? processor.code : patch.source();
