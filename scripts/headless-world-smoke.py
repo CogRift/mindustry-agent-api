@@ -14,23 +14,34 @@ micro_id, cell_id, logic_id, bank_id = map(int, sys.argv[1:5])
 peer_logic_id = int(sys.argv[5]) if len(sys.argv) > 5 else None
 
 
+def post(op, payload, meta):
+    for attempt in range(6):
+        body = {"apiVersion": "1.0", "requestId": str(uuid.uuid4()),
+                "op": op, "payload": payload, "meta": meta}
+        req = urllib.request.Request(
+            URL, data=json.dumps(body, separators=(",", ":")).encode(),
+            headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
+            method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=15) as response:
+                envelope = json.loads(response.read())
+        except urllib.error.HTTPError as error:
+            envelope = json.loads(error.read())
+        if envelope.get("error", {}).get("code") == "RATE_LIMITED" and attempt < 5:
+            delay = envelope["error"].get("details", {}).get("retryAfterMs", 250)
+            time.sleep(max(0.05, delay / 1000.0 + 0.05))
+            continue
+        return envelope
+    raise AssertionError(f"{op}: rate limit retry budget exhausted")
+
+
 def request(op, payload=None, key=None, session=None):
     meta = {"timeoutMs": 10000}
     if key:
         meta["idempotencyKey"] = key
     if session:
         meta["sessionId"] = session
-    body = {"apiVersion": "1.0", "requestId": str(uuid.uuid4()),
-            "op": op, "payload": payload or {}, "meta": meta}
-    req = urllib.request.Request(
-        URL, data=json.dumps(body, separators=(",", ":")).encode(),
-        headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
-        method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=15) as response:
-            envelope = json.loads(response.read())
-    except urllib.error.HTTPError as error:
-        envelope = json.loads(error.read())
+    envelope = post(op, payload or {}, meta)
     if envelope.get("status") != "ok":
         raise AssertionError(f"{op}: {envelope}")
     return envelope["payload"]
@@ -40,17 +51,7 @@ def rejects(op, payload, code, key=None):
     meta = {"timeoutMs": 10000}
     if key:
         meta["idempotencyKey"] = key
-    body = {"apiVersion": "1.0", "requestId": str(uuid.uuid4()),
-            "op": op, "payload": payload, "meta": meta}
-    req = urllib.request.Request(
-        URL, data=json.dumps(body, separators=(",", ":")).encode(),
-        headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
-        method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=15) as response:
-            envelope = json.loads(response.read())
-    except urllib.error.HTTPError as error:
-        envelope = json.loads(error.read())
+    envelope = post(op, payload, meta)
     assert envelope.get("status") == "error", envelope
     assert envelope.get("error", {}).get("code") == code, envelope
 
@@ -260,6 +261,28 @@ rejects("build.patchProgramAst", {
         "nodeId": statement_nodes[0]["nodeId"],
     }],
 }, "INVALID_AST_PATCH", "world-smoke-stale-ast-node-1")
+
+# Stage 1 world/config/display HTTP operations. Use a known live processor tile so
+# every operation exercises routing and the real game-thread implementation.
+point = {"x": micro["x"], "y": micro["y"]}
+tile = request("world.query.tile", point)
+assert tile["x"] == point["x"] and tile["y"] == point["y"], tile
+radius_page = request("world.query.blocksInRadius", {**point, "radius": 0, "chunkSize": 10})
+assert radius_page["total"] == 1 and len(radius_page["blocks"]) == 1, radius_page
+rect = {"start": point, "end": point, "chunkSize": 10}
+rect_page = request("world.query.blocksInRect", rect)
+assert rect_page["total"] == 1 and len(rect_page["blocks"]) == 1, rect_page
+snapshot = request("world.query.worldSnapshot", rect)
+assert snapshot["total"] == 1 and len(snapshot["tiles"]) == 1, snapshot
+links = request("world.query.links", point)
+assert isinstance(links["links"], list), links
+config = request("config.get", point)
+assert config["type"] == tile["type"], (config, tile)
+possible = request("config.listPossible", point)
+assert possible["type"] == tile["type"] and isinstance(possible["values"], list), possible
+rejects("display.getContent", point, "DISPLAY_NOT_FOUND")
+rejects("display.getPixels", {**point, "format": "rgba"}, "DISPLAY_NOT_FOUND")
+print("Stage 1 HTTP operations: world.query.*, config.*, display.* routing and live dispatch OK")
 
 # Live debug session and sampled trace.
 session = request("debug.createSession")
