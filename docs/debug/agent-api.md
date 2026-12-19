@@ -77,6 +77,13 @@ Allowed `status` values: `ok`, `error`, `partial`. On error, `error` contains `c
 
 Event sequence is monotonically increasing within its stream/subscription. A sequence gap is explicit; the client recovers retained events or requests a current snapshot. If retention has expired, the server declares an unrecoverable gap rather than silently pretending the stream is complete.
 
+### Coordinate and identifier spaces
+
+`memory.*` and `world.*` use different addressing spaces; never substitute one for the other:
+
+- `memory.readCell`, `memory.writeCell`, `memory.readBank`, `memory.writeBank` take `(processorId, memoryId, addr)`. `processorId` identifies the processor; `memoryId` identifies the linked memory Cell/Bank (or use the API's `linkName` field). These are IDs, not tile coordinates.
+- `world.*` queries take world coordinates `(x, y)` (and operation-specific radius/rectangle bounds). These are tile positions, not processor or memory IDs.
+
 ### Namespaces and operations
 
 | Namespace | MVP operations | Extension operations |
@@ -210,3 +217,8 @@ sequence, processorId, taskId, taskInstanceId/threadId, segmentId, programCounte
 ### Durable sampled trace history
 
 The sampled event ring is persisted to `trace-history.json` in the mod config directory (5,000 events / 4 MiB), with atomic replacement and 250 ms background flushes. Sequence numbers continue across provider restarts; each event carries `providerInstanceId` so clients can identify the runtime generation. Abrupt termination may lose up to roughly one flush interval of recent samples. Debug sessions and live WebSocket subscriptions still expire on restart and must be recreated.
+
+
+### Tooling
+
+See [`docs/tooling.md`](../tooling.md) for the compact Python TTY client, one-shot/batch/REPL modes, aliases, measured invocation character savings and verification notes. Entry point: [`scripts/agent-tty.py`](../../scripts/agent-tty.py).
