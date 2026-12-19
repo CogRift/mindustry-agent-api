@@ -134,6 +134,11 @@ agent_post() {
 MLOGLY_AGENT_URL="$AGENT_URL" MLOGLY_TOKEN="$TOKEN" \
   python3 "$ROOT/scripts/headless-world-smoke.py" "$MICRO_ID" "$CELL_ID" "$LOGIC_ID" "$BANK_ID" "$PEER_LOGIC_ID"
 
+if [[ "${MLOGLY_WORLD_ONLY:-0}" == "1" ]]; then
+  echo "Headless world-only smoke: complete"
+  exit 0
+fi
+
 ping="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000001","op":"core.ping","payload":{},"meta":{}}')"
 capabilities="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000002","op":"core.getCapabilities","payload":{},"meta":{}}')"
 version="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000003","op":"core.getVersion","payload":{},"meta":{}}')"

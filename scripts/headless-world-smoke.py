@@ -27,8 +27,9 @@ def post(op, payload, meta):
                 envelope = json.loads(response.read())
         except urllib.error.HTTPError as error:
             envelope = json.loads(error.read())
-        if envelope.get("error", {}).get("code") == "RATE_LIMITED" and attempt < 5:
-            delay = envelope["error"].get("details", {}).get("retryAfterMs", 250)
+        error = envelope.get("error") or {}
+        if error.get("code") == "RATE_LIMITED" and attempt < 5:
+            delay = error.get("details", {}).get("retryAfterMs", 250)
             time.sleep(max(0.05, delay / 1000.0 + 0.05))
             continue
         return envelope
