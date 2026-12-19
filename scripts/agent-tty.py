@@ -51,11 +51,7 @@ class Client:
   token=(TOKEN_FILE.read_text().strip() if TOKEN_FILE.is_file() else "") or os.getenv("AGENT_TOKEN","").strip()
   if not token: raise RuntimeError(f"Agent API token missing: {TOKEN_FILE} or AGENT_TOKEN")
   self.token=token
- def call(self,op,payload,meta=None):
-  meta=dict(meta or {})
-  writes={"processors.setVar","processors.pause","processors.resume","processors.restart","processors.stop","memory.writeCell","memory.writeBank","build.patchProgram","build.patchProgramAst"}
-  if op in writes or (op=="build.buildBlock" and payload.get("commit") is True):
-   meta.setdefault("idempotencyKey",str(uuid.uuid4()))
+ def _request(self,op,payload,meta=None):
   envelope={"apiVersion":"1.0","requestId":str(uuid.uuid4()),"op":op,"payload":payload}
   if meta: envelope["meta"]=meta
   body=json.dumps(envelope,separators=(",",":")).encode()
@@ -65,6 +61,21 @@ class Client:
   except urllib.error.HTTPError as e: data=e.read()
   except (urllib.error.URLError,TimeoutError,OSError) as e: raise ConnectionError(str(e))
   return json.loads(data)
+ def call(self,op,payload,meta=None):
+  meta=dict(meta or {})
+  if op!="core.getCapabilities":
+   if not hasattr(self,"operation_schemas"):
+    try:
+     caps=self._request("core.getCapabilities",{})
+     self.operation_schemas=caps.get("payload",{}).get("operationSchemas",{})
+    except (ConnectionError,json.JSONDecodeError):
+     self.operation_schemas={}
+   schema=self.operation_schemas.get(op,{})
+   condition=schema.get("idempotencyCondition")
+   required=schema.get("idempotencyKeyRequired",False)
+   if required and (condition=="always" or (condition=="payload.commit == true" and payload.get("commit") is True)):
+    meta.setdefault("idempotencyKey",str(uuid.uuid4()))
+  return self._request(op,payload,meta)
 def out(v,pretty): print(json.dumps(v,ensure_ascii=False,indent=2 if pretty else None,separators=None if pretty else (",",":")))
 def run(c,line,a,batch=False):
  try:
