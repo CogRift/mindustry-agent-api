@@ -222,3 +222,9 @@ The sampled event ring is persisted to `trace-history.json` in the mod config di
 ### Tooling
 
 See [`docs/tooling.md`](../tooling.md) for the compact Python TTY client, one-shot/batch/REPL modes, aliases, measured invocation character savings and verification notes. Entry point: [`scripts/agent-tty.py`](../../scripts/agent-tty.py).
+
+### Stage 2 live verification
+
+- `world.edit.place`, `world.edit.modify`, and `world.edit.destroy` preview/commit paths passed in an isolated empty area; post-commit `world.query.tile` confirmed placement, rotation changes and removal.
+- `config.setBatch` preview/commit passed for multiple configured blocks; `config.get` confirmed the committed values. A batch larger than 32 entries without `preview:true` returned HTTP 409 `PREVIEW_REQUIRED`.
+- Rectangular selection, paged `selectionInfo`, `selectionCopy`, mirror/rotate transforms, schematic export and `selectionClear` passed. The schematic artifact was kept outside the repository. Temporary test buildings were removed and the area was verified empty.

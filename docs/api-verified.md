@@ -5,7 +5,7 @@
 `operation | verified contract`
 
 commands.validateCommand | Response exposes `valid`, `instructionCount`, `validationComplete` and `diagnostics`; unresolved native argument references can leave semantic validation incomplete and report `NATIVE_ARGUMENT_REFERENCE_UNRESOLVED`.
-build.buildBlock | Preview returns an accepted result without committing; commit requires `meta.idempotencyKey` and `expectedProgramRevision`; successful commit changes the program revision; stale expected revision returns HTTP 409 `STALE_PROGRAM_REVISION`. Live commit with `meta.idempotencyKey` was accepted for MLOG containing `ucontrol` and `control`; successful commit changed the program revision; `processors.getState` reported `running`.
+build.buildBlock | Preview returns an accepted result without committing; commit requires `meta.idempotencyKey` and `expectedProgramRevision`; successful commit changes the program revision; stale expected revision returns HTTP 409 `STALE_PROGRAM_REVISION`.
 debug.getTrace | Requires the session identifier in request metadata (`meta.sessionId`); a missing session returns `SESSION_REQUIRED`; debug sessions expire automatically.
 world.query.tile | Request `{x,y}`; response includes `{x,y,type,rotation,team}` and may include nullable `health` and `config`; empty tiles return both as `null`.
 world.query.blocksInRadius / world.query.blocksInRadiusNext | Initial request requires `{x,y,radius}` and accepts optional `types` and `chunkSize`; next-page request requires `{cursor}`. Response shape is `{cursor,blocks,total,hasMore}`. Expired or unknown cursors return HTTP 410 `CURSOR_EXPIRED`.
