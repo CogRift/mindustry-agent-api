@@ -66,7 +66,7 @@ class AgentApiV1Test {
         assertEquals(AgentOperationSchemaCatalog.VERSION, payload.get("operationSchemaVersion"));
         assertEquals(AgentOperationSchemaCatalog.revision(), payload.get("operationSchemaRevision"));
         Map<?, ?> schemas = (Map<?, ?>) payload.get("operationSchemas");
-        assertEquals(125, schemas.size());
+        assertEquals(130, schemas.size());
         assertTrue(schemas.containsKey("ui.activityPanel.enable"));
         assertTrue(schemas.containsKey("ui.activityPanel.getLog"));
         assertTrue(schemas.containsKey("editor.map.new"));
@@ -112,7 +112,8 @@ class AgentApiV1Test {
     void tileQueryResponseAllowsNullHealthAndConfigForEmptyTiles() {
         AgentOperationSchemaCatalog.Validation validation = AgentOperationSchemaCatalog.validateResponse(
             "world.query.tile", AgentJson.object(
-                "x", 0, "y", 0, "type", "air", "rotation", 0, "team", -1,
+                "x", 0, "y", 0, "type", "air", "floor", "stone", "overlay", "air",
+                "ore", false, "oreItem", null, "rotation", 0, "team", -1,
                 "health", null, "config", null));
         assertTrue(validation.valid(), validation.diagnostics().toString());
     }

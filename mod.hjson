@@ -6,3 +6,4 @@ version: "0.3.0"
 minGameVersion: "160.5"
 main: com.cogrift.mlogly.MloglyAgentMod
 java: true
+hidden: true
