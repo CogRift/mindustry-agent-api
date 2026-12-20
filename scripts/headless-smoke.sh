@@ -478,10 +478,15 @@ memory_write_replay_request="$(python3 -c 'import json,sys; print(json.dumps({"a
 memory_write_replay="$(agent_post "$memory_write_replay_request")"
 memory_write_operation_status="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000024","op":"core.getOperationStatus","payload":{"idempotencyKey":"world-smoke-cell-write-1"},"meta":{}}')"
 restart_capabilities="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000022","op":"core.getCapabilities","payload":{},"meta":{}}')"
-python3 - "$restart_replay" "$restart_operation_status" "$restart_capabilities" "$memory_write_replay" "$memory_write_operation_status" <<'PY'
+printf '%s\n' "$restart_replay" "$restart_operation_status" "$restart_capabilities" \
+    "$memory_write_replay" "$memory_write_operation_status" > "$WORK/restart-api-responses.bin"
+python3 - "$WORK/restart-api-responses.bin" <<'PY'
 import json
 import sys
-replay, operation_status, capabilities, memory_replay, memory_operation_status = map(json.loads, sys.argv[1:])
+
+raw_responses = open(sys.argv[1], "r", encoding="utf-8").read().splitlines()
+assert len(raw_responses) == 5, f"expected five responses, got {len(raw_responses)}"
+replay, operation_status, capabilities, memory_replay, memory_operation_status = map(json.loads, raw_responses)
 assert replay["status"] == "ok", replay
 assert replay["payload"]["committed"] is True, replay
 assert replay["payload"]["libraryFile"].endswith(".msch"), replay
