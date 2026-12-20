@@ -385,7 +385,7 @@ assert validation["payload"]["statementCount"] == 1, validation
 assert validation["payload"]["nativeCommandManifestRevision"] == "mindustry-v160.5-native-command-manifest-v1", validation
 assert invalid_validation["payload"]["valid"] is False, invalid_validation
 assert isinstance(processors["payload"]["processors"], list), processors
-assert processors["payload"]["total"] == 2, processors
+assert processors["payload"]["total"] == 3, processors
 assert trace["payload"]["coverage"] == "sampled", trace
 assert trace["payload"]["samplingMode"] == "application-update", trace
 assert missing_idempotency["error"]["code"] == "MISSING_IDEMPOTENCY_KEY", missing_idempotency
