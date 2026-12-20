@@ -203,28 +203,30 @@ assert request("processors.resume", {"processorId": logic_id}, "world-smoke-resu
 assert request("processors.stop", {"processorId": logic_id}, "world-smoke-stop-1")["enabled"] is False
 assert request("processors.restart", {"processorId": logic_id}, "world-smoke-restart-1")["enabled"] is True
 
-# Native assembler preview/commit and revision-checked source patch.
+# Native assembler preview and revision-checked source patch.
+# A headless server has no local player for tileConfig commits.
 micro = request("processors.getState", {"processorId": micro_id})
 preview = request("build.buildBlock", {
     "processorId": micro_id, "code": "set mlogly_probe 13", "commit": False})
 assert preview["accepted"] and not preview["committed"], preview
-built = request("build.buildBlock", {
+rejects("build.buildBlock", {
     "processorId": micro_id, "code": "set mlogly_probe 13", "commit": True,
     "expectedProgramRevision": micro["programRevision"],
-}, "world-smoke-build-1")
-assert built["committed"], built
+}, "PLAYER_UNAVAILABLE", "world-smoke-build-headless-1")
 rejects("build.buildBlock", {
     "processorId": micro_id, "code": "set mlogly_probe 12", "commit": True,
-    "expectedProgramRevision": micro["programRevision"],
+    "expectedProgramRevision": "stale-program-revision",
 }, "STALE_PROGRAM_REVISION", "world-smoke-stale-build-1")
 
-patch = {"processorId": micro_id, "expectedProgramRevision": built["programRevision"],
+patch = {"processorId": micro_id, "expectedProgramRevision": micro["programRevision"],
          "edits": [{"startLine": 0, "deleteLineCount": 1, "insertText": "set mlogly_probe 14"}]}
 patch_preview = request("build.patchProgram", {**patch, "commit": False})
-assert not patch_preview["committed"] and "set mlogly_probe 14" in patch_preview["previewSource"], patch_preview
-patched = request("build.patchProgram", {**patch, "commit": True}, "world-smoke-patch-1")
-assert patched["committed"], patched
+assert patch_preview["accepted"] and not patch_preview["committed"]
+assert "set mlogly_probe 14" in patch_preview["previewSource"], patch_preview
 rejects("build.patchProgram", {**patch, "commit": True},
+        "PLAYER_UNAVAILABLE", "world-smoke-patch-headless-1")
+rejects("build.patchProgram", {**patch, "expectedProgramRevision": "stale-program-revision",
+                               "commit": True},
         "STALE_PROGRAM_REVISION", "world-smoke-stale-patch-1")
 
 # Native AST snapshot and preview-first typed node edit.
@@ -244,24 +246,29 @@ ast_edit = {
 }
 ast_preview = request("build.patchProgramAst", {**ast_edit, "commit": False})
 assert ast_preview["accepted"] and not ast_preview["committed"], ast_preview
-assert "set mlogly_ast_probe 14" in ast_preview["previewSource"], ast_preview
+assert "set mlogly_ast_probe 7" in ast_preview["previewSource"], ast_preview
+rejects("build.patchProgramAst", {**ast_edit, "commit": True},
+        "PLAYER_UNAVAILABLE", "world-smoke-ast-patch-headless-1")
 assert request("processors.getState", {"processorId": micro_id})["programRevision"] == ast["programRevision"]
-
-ast_commit = request("build.patchProgramAst", {**ast_edit, "commit": True}, "world-smoke-ast-patch-1")
-assert ast_commit["accepted"] and ast_commit["committed"], ast_commit
-assert request("build.patchProgramAst", {**ast_edit, "commit": True},
-               "world-smoke-ast-patch-1") == ast_commit
 ast_after = request("build.getProgramAst", {"processorId": micro_id})
-assert ast_after["programRevision"] == ast_commit["programRevision"], ast_after
-assert ast_after["nodes"][0]["arguments"]["to"] == "mlogly_ast_probe", ast_after
+assert ast_after["programRevision"] == ast["programRevision"], ast_after
+assert ast_after["nodes"][0]["arguments"]["to"] == "mlogly_probe", ast_after
 rejects("build.patchProgramAst", {
     "processorId": micro_id,
-    "expectedProgramRevision": ast_after["programRevision"],
+    "expectedProgramRevision": ast["programRevision"],
+    "astOperations": [{
+        "type": "delete",
+        "nodeId": statement_nodes[0]["nodeId"] + "-stale",
+    }],
+}, "INVALID_AST_PATCH", "world-smoke-invalid-ast-node-1")
+rejects("build.patchProgramAst", {
+    "processorId": micro_id,
+    "expectedProgramRevision": "stale-program-revision",
     "astOperations": [{
         "type": "delete",
         "nodeId": statement_nodes[0]["nodeId"],
     }],
-}, "INVALID_AST_PATCH", "world-smoke-stale-ast-node-1")
+}, "STALE_PROGRAM_REVISION", "world-smoke-stale-ast-node-1")
 
 # Stage 1 world/config/display HTTP operations. Use a known live processor tile so
 # every operation exercises routing and the real game-thread implementation.
@@ -294,5 +301,5 @@ time.sleep(0.5)
 trace = request("debug.getTrace", {"afterSequence": 0, "limit": 100}, session=session_id)
 assert trace["coverage"] == "sampled" and trace["samplingMode"] == "application-update", trace
 
-print("Mindustry live-world conformance: processors, linked cell/bank memory, variables, lifecycle, object schema, native build/patch and debug trace OK")
+print("Mindustry live-world conformance: processors, linked cell/bank memory, variables, lifecycle, object schema, native build/patch previews, headless commit guards and debug trace OK")
 print("Durable mutation keys: world-smoke-set-var-1, world-smoke-cell-write-1, world-smoke-bank-write-1")
