@@ -261,6 +261,67 @@ class AgentApiV1Test {
     }
 
     @Test
+    void outgoingChatIsImmediatelyAvailableInTheNextSnapshotDeltaAndTag() {
+        Map<String,Object> registered = api.registerSnapshotTag(
+            AgentJson.object("tag", "chat-test", "events", java.util.List.of("chat")));
+        assertEquals(Boolean.TRUE, registered.get("ok"));
+
+        Map<String,Object> full = api.createSnapshot(
+            Map.of("includeFull", true, "categories", java.util.List.of("chat", "messages")), false);
+        String since = String.valueOf(full.get("snapshotId"));
+        String message = "immediate-chat-delta-test";
+        String messageId = api.recordOutgoingChatMessage(null, message);
+        assertFalse(messageId.isBlank());
+
+        Map<String,Object> next = api.deltaMetaForResponse(
+            Map.of("since", since, "tags", java.util.List.of("chat-test")));
+        Map<?,?> delta = (Map<?,?>) next.get("delta");
+        java.util.List<?> chat = (java.util.List<?>) delta.get("chat");
+        assertEquals(1, chat.size());
+        assertEquals(message, ((Map<?,?>) chat.get(0)).get("text"));
+        Map<?,?> tags = (Map<?,?>) delta.get("tags");
+        java.util.List<?> tagged = (java.util.List<?>) tags.get("chat-test");
+        assertEquals(1, tagged.size());
+        assertEquals("chat", ((Map<?,?>) tagged.get(0)).get("type"));
+        assertEquals(message, ((Map<?,?>) ((Map<?,?>) tagged.get(0)).get("event")).get("text"));
+    }
+
+    @Test
+    void observedBlockChangesFlowIntoSnapshotEventsAndTags() {
+        api.registerSnapshotTag(AgentJson.object("tag", "blocks-test", "events", java.util.List.of("blockChanges")));
+        Map<String,Object> full = api.createSnapshot(
+            Map.of("includeFull", true, "categories", java.util.List.of("blockChanges")), false);
+        String since = String.valueOf(full.get("snapshotId"));
+        api.recordBlockChange(12, 34, "placed", null, "conveyor");
+
+        Map<String,Object> next = api.deltaMetaForResponse(
+            Map.of("since", since, "events", java.util.List.of("blockChanges"), "tags", java.util.List.of("blocks-test")));
+        Map<?,?> delta = (Map<?,?>) next.get("delta");
+        java.util.List<?> events = (java.util.List<?>) delta.get("events");
+        java.util.List<?> blockChanges = (java.util.List<?>) delta.get("blockChanges");
+        assertEquals(1, blockChanges.size());
+        assertEquals("placed", ((Map<?,?>) blockChanges.get(0)).get("change"));
+        assertEquals(1, events.size());
+        assertEquals("blockChanges", ((Map<?,?>) events.get(0)).get("type"));
+        Map<?,?> event = (Map<?,?>) ((Map<?,?>) events.get(0)).get("event");
+        assertEquals("placed", event.get("change"));
+        assertEquals("conveyor", event.get("newType"));
+        Map<?,?> tags = (Map<?,?>) delta.get("tags");
+        assertEquals(1, ((java.util.List<?>) tags.get("blocks-test")).size());
+    }
+
+    @Test
+    void tagRegistrationUsesOnlyCanonicalSnapshotEventNames() {
+        Map<String,Object> canonical = api.registerSnapshotTag(
+            AgentJson.object("tag", "canonical", "events", java.util.List.of("blockChanges", "chat", "messages")));
+        assertEquals(Boolean.TRUE, canonical.get("ok"));
+
+        RuntimeException legacy = assertThrows(RuntimeException.class, () -> api.registerSnapshotTag(
+            AgentJson.object("tag", "legacy", "events", java.util.List.of("chatMessage", "blockDestroyed"))));
+        assertTrue(legacy.getMessage().contains("Unsupported tag event type"));
+    }
+
+    @Test
     void rejectsMalformedEnvelopeAndUnknownCoreOperation() {
         assertEquals(400, api.handle("{").httpStatus());
         AgentApiV1.Response response = call("core.unknown", Map.of(), Map.of());

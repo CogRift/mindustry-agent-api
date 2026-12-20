@@ -407,10 +407,12 @@ Planned operations require an explicit `permissionLevel` in their operation sche
 ### Snapshot API — stage 6
 
 - `snapshot.create` accepts categories, optional `since` snapshot ID, `maxBlocks` and `maxMessages`. Snapshot IDs are retained in a bounded 100-entry in-memory store. A supplied `since` must identify a retained snapshot; without `since`, bounded process-local histories/current state are returned.
-- `messages`/`chat` use bounded chat history; `resources` captures per-core item/liquid totals; `playerChanges` compares player state with the prior snapshot; `blockChanges` currently records Agent API place/destroy events only. `maxBlocks` switches oversized block deltas to summary counts.
+- `messages`/`chat` use bounded chat history; `resources` captures per-core item/liquid totals; `playerChanges` compares player state with the prior snapshot; `blockChanges` records completed placement and destruction from Mindustry `BlockBuildEndEvent` (the prior block type is captured at `BlockBuildBeginEvent` for breaking) and `BlockDestroyEvent`, including player build-queue actions. `maxBlocks` switches oversized block deltas to summary counts.
 - `displays` currently includes display metadata and `coordinateSystem:"bottom-left-origin, y-up"`, not framebuffer pixels. Use `display.getContent`/`display.getPixels` for image data.
-- `processorNotifications` and `attention` currently return empty arrays: processor print/message hooks and block damage/fire/reactor/player damage event listeners remain OPEN. External/manual world edits are not yet in `blockChanges`; summary `byPlayer` attribution is unavailable.
+- `processorNotifications` and `attention` currently return empty arrays: processor print/message hooks and block damage/fire/reactor/player damage event listeners remain OPEN. World block build/destroy events are observed; summary `byPlayer` attribution is unavailable.
 - `snapshot.playerChanges` returns the stored player delta; `snapshot.attentionDetail` returns a requested category payload; `snapshot.ack` records the acknowledged snapshot ID. `snapshot.ack` is `permissionLevel:"write"`; other snapshot operations are `read`.
+- `tags.register` accepts exactly `blockChanges`, `chat`, and `messages` as event types. These are the canonical event names; `chatMessage` and `blockDestroyed` are unsupported. Tags return matching events in `meta.delta.tags`; `blockChanges` includes completed build/destroy events from the game event bus.
+- Chat history and block-change entries each receive a monotonically increasing process-local `sequence`. Snapshots store both sequence boundaries; subsequent chat and block-change deltas/tag events include entries with `sequence > sinceSequence` and `sequence <= throughSequence`. Client `chat.send` records the outgoing message before dispatch and suppresses its matching server echo, so an immediate next snapshot does not race the asynchronous `PlayerChatEvent`.
 
 
 ### Servers and admin — stage 7
