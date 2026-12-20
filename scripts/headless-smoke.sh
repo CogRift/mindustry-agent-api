@@ -119,7 +119,7 @@ agent_post() {
       -H "Authorization: Bearer $TOKEN" \
       -H "Content-Type: application/json" \
       --data-binary "$request")"
-    retry_ms="$(python3 -c 'import json,sys; e=json.loads(sys.argv[1]).get("error") or {}; d=e.get("details") or {}; print(int(d.get("retryAfterMs", 1000)) if e.get("code") == "RATE_LIMITED" else 0)' "$response")"
+    retry_ms="$(printf '%s' "$response" | python3 -c 'import json,sys; e=json.load(sys.stdin).get("error") or {}; d=e.get("details") or {}; print(int(d.get("retryAfterMs", 1000)) if e.get("code") == "RATE_LIMITED" else 0)')"
     if (( retry_ms > 0 )); then
       sleep "$(python3 -c "print(($retry_ms + 50) / 1000)")"
       continue
@@ -304,17 +304,20 @@ trace="$(agent_post "{\"apiVersion\":\"1.0\",\"requestId\":\"00000000-0000-4000-
 missing_session="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000011","op":"debug.getTrace","payload":{"afterSequence":0,"limit":100},"meta":{"timeoutMs":10000,"sessionId":"missing"}}')"
 missing_idempotency="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000012","op":"processors.pause","payload":{"processorId":999999},"meta":{}}')"
 
-python3 - "$health" "$bootstrap_caps" "$ping" "$capabilities" "$version" "$commands" "$command_args" "$validation" "$invalid_validation" "$processors" "$debug_session" "$trace" "$missing_session" "$missing_idempotency" "$schematic_export" "$schematic_inspect" \
-    "$schematic_import_preview" "$schematic_import" "$schematic_import_replay" "$schematic_library_export" "$schematic_invalid" "$journal_operation_status" "$journal_capabilities" <<'PY'
+printf '%s\0' "$health" "$bootstrap_caps" "$ping" "$capabilities" "$version" "$commands" "$command_args" "$validation" "$invalid_validation" "$processors" "$debug_session" "$trace" "$missing_session" "$missing_idempotency" "$schematic_export" "$schematic_inspect" \
+    "$schematic_import_preview" "$schematic_import" "$schematic_import_replay" "$schematic_library_export" "$schematic_invalid" "$journal_operation_status" "$journal_capabilities" > "$WORK/api-responses.bin"
+python3 - "$WORK/api-responses.bin" <<'PY'
 import json
 import sys
 
+raw_responses = open(sys.argv[1], "rb").read().split(b"\x00")
+assert raw_responses[-1] == b"", "response bundle must end with a NUL delimiter"
 (
     health, bootstrap, ping, caps, version, commands, command_args,
     validation, invalid_validation, processors, debug_session, trace,
     missing_session, missing_idempotency, schematic_export, schematic_inspect,
     schematic_import_preview, schematic_import, schematic_import_replay, schematic_library_export, schematic_invalid, journal_operation_status, journal_capabilities
-) = map(json.loads, sys.argv[1:])
+) = map(json.loads, raw_responses[:-1])
 
 assert health["status"] == "ok", health
 assert health["providerId"] == "com.cogrift.mlogly.agent", health
