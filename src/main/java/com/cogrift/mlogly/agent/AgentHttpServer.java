@@ -58,6 +58,7 @@ public final class AgentHttpServer implements AutoCloseable {
         this.sessions = new AgentSessionStore();
         this.webSocketServer = new AgentWebSocketServer(token, sharedTrace, sessions);
         this.agentApi = new AgentApiV1(game, sharedTrace, sessions, webSocketServer.url(), operationJournalFile);
+        this.webSocketServer.setDeltaSupplier(this.agentApi::deltaMetaForResponse);
 
         // Explicit IPv4 loopback binding: the provider is never exposed on LAN interfaces.
         InetAddress loopback = InetAddress.getByName("127.0.0.1");

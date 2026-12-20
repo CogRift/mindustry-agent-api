@@ -18,10 +18,12 @@ import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Function;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -57,6 +59,7 @@ public final class AgentWebSocketServer implements AutoCloseable {
     private final Map<Socket, Client> clients = new ConcurrentHashMap<>();
     private final AtomicInteger connectionCount = new AtomicInteger();
     private volatile boolean closed;
+    private volatile Function<Map<String,Object>,Map<String,Object>> deltaSupplier = ignored -> Map.of();
 
     public AgentWebSocketServer(String token, AgentTraceBuffer trace, AgentSessionStore sessions) throws IOException {
         if (token == null || token.isBlank()) throw new IllegalArgumentException("Bearer token must not be empty");
@@ -82,6 +85,16 @@ public final class AgentWebSocketServer implements AutoCloseable {
         });
         acceptThread = new Thread(this::acceptLoop, "mlogly-agent-ws-accept");
         acceptThread.setDaemon(true);
+    }
+
+    public void setDeltaSupplier(Function<Map<String,Object>,Map<String,Object>> supplier) { deltaSupplier = supplier == null ? ignored -> Map.of() : supplier; }
+
+    private Map<String,Object> baseMeta() { return AgentJson.object("providerId",AgentHttpServer.PROVIDER_ID,"modVersion",AgentHttpServer.PROVIDER_VERSION); }
+    private Map<String,Object> responseMeta(Map<String,Object> requestMeta) {
+        Map<String,Object> meta=baseMeta();
+        try { Map<String,Object> delta=deltaSupplier.apply(requestMeta); if(delta!=null)meta.putAll(delta); }
+        catch(Throwable failure) { arc.util.Log.err("WebSocket delta snapshot failed",failure); }
+        return meta;
     }
 
     public void start() {
@@ -320,6 +333,8 @@ public final class AgentWebSocketServer implements AutoCloseable {
         private final InputStream input;
         private final OutputStream output;
         private final Map<String, Subscription> subscriptions = new ConcurrentHashMap<>();
+        private String lastSnapshotId;
+        private Map<String,Object> requestMeta = Map.of();
         private final AgentOutboundQueue<Frame> outbound = new AgentOutboundQueue<>(128);
         private final AgentRateLimiter messageRateLimiter = new AgentRateLimiter(120, 2d);
         private volatile boolean open = true;
@@ -393,6 +408,7 @@ public final class AgentWebSocketServer implements AutoCloseable {
                 String operation = request.get("op") instanceof String op ? op : "";
                 Map<String, Object> payload = map(request.get("payload"));
                 Map<String, Object> meta = map(request.get("meta"));
+                requestMeta = meta;
 
                 switch (operation) {
                     case "debug.subscribeTrace" -> subscribe(requestId, payload, meta, "debug.trace");
@@ -482,14 +498,18 @@ public final class AgentWebSocketServer implements AutoCloseable {
         }
 
         private void sendOk(String requestId, Map<String, Object> payload) {
+            Map<String,Object> effectiveMeta = new LinkedHashMap<>(requestMeta);
+            if (!effectiveMeta.containsKey("since") && lastSnapshotId != null) effectiveMeta.put("since", lastSnapshotId);
+            Map<String,Object> responseMeta = AgentWebSocketServer.this.responseMeta(effectiveMeta);
+            Object rawDelta = responseMeta.get("delta");
+            if (rawDelta instanceof Map<?,?> delta && delta.get("snapshotId") instanceof String id) lastSnapshotId = id;
             sendText(AgentJson.stringify(AgentJson.object(
                 "apiVersion", AgentApiV1.API_VERSION,
                 "requestId", requestId,
                 "status", "ok",
                 "payload", payload,
                 "error", null,
-                "meta", AgentJson.object("providerId", AgentHttpServer.PROVIDER_ID,
-                    "modVersion", AgentHttpServer.PROVIDER_VERSION)
+                "meta", responseMeta
             )));
         }
 
@@ -511,8 +531,7 @@ public final class AgentWebSocketServer implements AutoCloseable {
                 "status", "error",
                 "payload", null,
                 "error", error,
-                "meta", AgentJson.object("providerId", AgentHttpServer.PROVIDER_ID,
-                    "modVersion", AgentHttpServer.PROVIDER_VERSION)
+                "meta", baseMeta()
             )));
         }
 

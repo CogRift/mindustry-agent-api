@@ -25,6 +25,11 @@ class AgentApiV1Test {
         AgentApiV1.Response ping = call("core.ping", Map.of(), Map.of());
         assertEquals(200, ping.httpStatus());
         assertEquals("ok", ping.body().get("status"));
+        Map<?, ?> pingMeta = (Map<?, ?>) ping.body().get("meta");
+        assertTrue(pingMeta.containsKey("delta"));
+        assertNull(pingMeta.get("delta"));
+        assertEquals(Boolean.TRUE, pingMeta.get("bootstrapRequired"));
+        assertEquals("call snapshot.create with includeFull:true to initialize cursor", pingMeta.get("bootstrapHint"));
         Map<?, ?> pingPayload = (Map<?, ?>) ping.body().get("payload");
         assertEquals(Boolean.TRUE, pingPayload.get("alive"));
 
@@ -66,7 +71,7 @@ class AgentApiV1Test {
         assertEquals(AgentOperationSchemaCatalog.VERSION, payload.get("operationSchemaVersion"));
         assertEquals(AgentOperationSchemaCatalog.revision(), payload.get("operationSchemaRevision"));
         Map<?, ?> schemas = (Map<?, ?>) payload.get("operationSchemas");
-        assertEquals(130, schemas.size());
+        assertEquals(143, schemas.size());
         assertTrue(schemas.containsKey("ui.activityPanel.enable"));
         assertTrue(schemas.containsKey("ui.activityPanel.getLog"));
         assertTrue(schemas.containsKey("editor.map.new"));
@@ -80,6 +85,8 @@ class AgentApiV1Test {
         assertTrue(schemas.containsKey("player.list"));
         assertTrue(schemas.containsKey("resources.core"));
         assertTrue(schemas.containsKey("chat.sendServer"));
+        assertTrue(schemas.containsKey("chat.typing.set"));
+        assertTrue(schemas.containsKey("chat.typing.get"));
         assertTrue(schemas.containsKey("world.place.conveyorAuto"));
         assertTrue(schemas.containsKey("world.place.confirm"));
         assertTrue(schemas.containsKey("world.edit.place"));
@@ -214,6 +221,43 @@ class AgentApiV1Test {
         assertEquals(400, response.httpStatus());
         assertEquals("INVALID_SCHEMATIC_BASE64",
             ((Map<?, ?>) response.body().get("error")).get("code"));
+    }
+
+    @Test
+    void everySuccessfulResponseCarriesDeltaOrExplicitBootstrapAndErrorsDoNot() {
+        AgentApiV1.Response bootstrap = call("core.ping", Map.of(), Map.of());
+        Map<?, ?> bootstrapMeta = (Map<?, ?>) bootstrap.body().get("meta");
+        assertTrue(bootstrapMeta.containsKey("delta"));
+        assertNull(bootstrapMeta.get("delta"));
+        assertEquals(Boolean.TRUE, bootstrapMeta.get("bootstrapRequired"));
+
+        AgentApiV1.Response error = call("core.unknown", Map.of(), Map.of());
+        Map<?, ?> errorMeta = (Map<?, ?>) error.body().get("meta");
+        assertFalse(errorMeta.containsKey("delta"));
+        assertFalse(errorMeta.containsKey("bootstrapRequired"));
+    }
+
+    @Test
+    void fullSnapshotInitializesCursorAndSubsequentResponsesReturnFilteredDelta() {
+        Map<String,Object> fullPayload = api.createSnapshot(
+            Map.of("includeFull", true, "categories", java.util.List.of("messages", "blockChanges", "chat")), false);
+        assertEquals(Boolean.TRUE, fullPayload.get("includeFull"));
+        String since = String.valueOf(fullPayload.get("snapshotId"));
+        assertFalse(since.isBlank());
+        assertFalse(((Map<?, ?>) fullPayload.get("deltas")).isEmpty());
+
+        AgentApiV1.Response next = call("core.ping", Map.of(),
+            Map.of("since", since, "events", java.util.List.of("blockChanges")));
+        assertEquals(200, next.httpStatus(), AgentJson.stringify(next.body()));
+        Map<?, ?> meta = (Map<?, ?>) next.body().get("meta");
+        Map<?, ?> delta = (Map<?, ?>) meta.get("delta");
+        assertEquals(since, delta.get("since"));
+        assertNotNull(delta.get("snapshotId"));
+        assertNotEquals(since, delta.get("snapshotId"));
+        assertEquals(java.util.List.of(), delta.get("events"));
+        assertEquals(Map.of(), delta.get("tags"));
+        assertEquals(java.util.List.of(), delta.get("chat"));
+        assertEquals(Boolean.FALSE, delta.get("bootstrapRequired"));
     }
 
     @Test

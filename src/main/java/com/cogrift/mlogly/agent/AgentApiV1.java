@@ -39,6 +39,7 @@ import com.cogrift.mlogly.GameIdentity;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -59,6 +60,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -82,7 +84,7 @@ public final class AgentApiV1 {
     private final AgentOperationStore operations;
     private final AgentSessionStore sessions;
     private final String webSocketUrl;
-    private String activeServerSessionId;
+    private volatile String activeServerSessionId;
     // All reads/writes happen on the Mindustry application thread.
     private final Set<Integer> stoppedProcessors = new HashSet<>();
     private final Map<String, QueryCursor> worldQueryCursors = new HashMap<>();
@@ -91,9 +93,18 @@ public final class AgentApiV1 {
     private boolean autoBuildApproachActive;
     private final Map<String, SelectionState> worldSelections = new HashMap<>();
     private final List<Map<String,Object>> chatHistory = new ArrayList<>();
+    private final Map<String,Map<String,Object>> serverPingResults = new ConcurrentHashMap<>();
+    private final Set<String> serverPingsInFlight = ConcurrentHashMap.newKeySet();
+    private final List<PendingChatEcho> pendingChatEchoes = new ArrayList<>();
+    private volatile boolean chatTyping;
+    private volatile long chatTypingUntil;
     private final List<Map<String,Object>> blockChangeHistory = new ArrayList<>();
-    private final Map<String,SnapshotState> snapshots = new LinkedHashMap<>();
+    private final Map<String,SnapshotState> snapshots = new ConcurrentHashMap<>();
     private String lastAcknowledgedSnapshot;
+    private volatile String latestAutomaticSnapshotId;
+    private volatile Map<String,Object> latestAutomaticSnapshot = Map.of();
+    private final ThreadLocal<RequestContext> responseContext = new ThreadLocal<>();
+    private final Map<String,TagRegistration> snapshotTags = new LinkedHashMap<>();
     private final List<Map<String,Object>> activityEntries = new ArrayList<>();
     private boolean activityPanelEnabled;
     private long lastActivityEntryTime;
@@ -114,7 +125,7 @@ public final class AgentApiV1 {
         this.sessions = sessions;
         this.webSocketUrl = webSocketUrl;
         this.operations = new AgentOperationStore(operationJournalFile);
-        Events.on(PlayerChatEvent.class, event -> recordChatMessage(event.player, event.message, false));
+        Events.on(PlayerChatEvent.class, event -> recordIncomingChatMessage(event.player, event.message));
         Events.run(Trigger.update, this::updatePlayerMovement);
     }
 
@@ -151,6 +162,7 @@ public final class AgentApiV1 {
             Map<String, Object> payload = mapOrEmpty(request.get("payload"));
             activityPayload = payload;
             meta = mapOrEmpty(request.get("meta"));
+            responseContext.set(new RequestContext(operation, meta));
             int timeoutMs = boundedInt(meta.get("timeoutMs"), 5000, 100, MAX_TIMEOUT_MS, "meta.timeoutMs");
 
             if (!AgentOperationSchemaCatalog.isHttpOperation(operation)) {
@@ -167,6 +179,12 @@ public final class AgentApiV1 {
                     AgentJson.object("operation", operation, "schemaVersion", AgentOperationSchemaCatalog.VERSION,
                         "schemaRevision", AgentOperationSchemaCatalog.revision(),
                         "diagnostics", payloadValidation.diagnostics()));
+            }
+
+            if (!"snapshot.create".equals(operation)) {
+                String cursor = optionalText(meta.get("since"));
+                if (!cursor.isBlank() && !snapshots.containsKey(cursor))
+                    throw new ApiException("SNAPSHOT_NOT_FOUND", "meta.since is unknown or expired", 404, false);
             }
 
             if (operation.equals("core.ping")) {
@@ -330,7 +348,18 @@ public final class AgentApiV1 {
             case "admin.runCommand" -> adminRunCommand(payload);
             case "admin.save" -> adminSave();
             case "admin.config" -> throw new ApiException("ADMIN_CONFIG_UNAVAILABLE","Runtime server configuration mutation is not exposed by this provider",501,false);
+            case "build.queue.add" -> buildQueueAdd(payload);
+            case "build.queue.list" -> buildQueueList(payload);
+            case "build.queue.remove" -> buildQueueRemove(payload);
+            case "build.queue.clear" -> buildQueueClear();
+            case "build.queue.pause" -> setBuildPlanPaused(true);
+            case "build.queue.resume" -> setBuildPlanPaused(false);
+            case "build.queue.status" -> buildQueueStatus();
+            case "build.queue.preview" -> buildQueuePreview(payload);
             case "snapshot.create" -> createSnapshot(payload);
+            case "tags.register" -> registerSnapshotTag(payload);
+            case "tags.list" -> listSnapshotTags();
+            case "tags.remove" -> removeSnapshotTag(payload);
             case "snapshot.playerChanges" -> snapshotPlayerChanges(payload);
             case "snapshot.ack" -> acknowledgeSnapshot(payload);
             case "snapshot.listCategories" -> snapshotCategories();
@@ -354,6 +383,8 @@ public final class AgentApiV1 {
             case "chat.send" -> sendChat(payload, false);
             case "chat.messages" -> chatMessages(payload);
             case "chat.sendServer" -> sendChat(payload, true);
+            case "chat.typing.set" -> setChatTyping(payload);
+            case "chat.typing.get" -> getChatTyping();
             case "world.place.line" -> placeLine(payload);
             case "world.place.square" -> placeSquare(payload);
             case "world.place.circle" -> placeCircle(payload);
@@ -373,7 +404,10 @@ public final class AgentApiV1 {
             case "world.edit.selectionSaveToSchematic" -> selectionSaveToSchematic(payload);
             case "world.edit.selectionClear" -> selectionClear(payload);
             case "world.edit.selectionDelete" -> selectionDelete(payload);
-            case "world.edit.place" -> editBlocks("place", payload);
+            case "world.edit.place" -> {
+                if (survivalMode()) throw new ApiException("SURVIVAL_USE_QUEUE", "Direct world placement is disabled in survival; use build.queue.add", 409, false, AgentJson.object("hint", "use build.queue.add"));
+                yield editBlocks("place", payload);
+            }
             case "world.edit.destroy" -> editBlocks("destroy", payload);
             case "world.edit.modify" -> editBlocks("modify", payload);
             case "world.edit.setRotation" -> editRotation(payload);
@@ -447,25 +481,75 @@ public final class AgentApiV1 {
     private Map<String,Object> editorQueryEntities(Map<String,Object>payload){requireEditor();Map<String,Object>a=mapOrEmpty(payload.get("start")),b=mapOrEmpty(payload.get("end"));int x1=requiredInt(a.get("x"),"start.x"),y1=requiredInt(a.get("y"),"start.y"),x2=requiredInt(b.get("x"),"end.x"),y2=requiredInt(b.get("y"),"end.y");requireTile(x1,y1);requireTile(x2,y2);if(x2<x1||y2<y1||(long)(x2-x1+1)*(y2-y1+1)>100000)throw new ApiException("INVALID_ARGUMENT","Invalid or oversized editor query bounds",400,false);List<Map<String,Object>>spawns=new ArrayList<>(),buildings=new ArrayList<>(),units=new ArrayList<>();for(int y=y1;y<=y2;y++)for(int x=x1;x<=x2;x++){mindustry.world.Tile tile=Vars.world.tile(x,y);if(tile.build!=null){Map<String,Object>entry=tileDescriptor(tile,x,y);buildings.add(entry);if(tile.block().name.toLowerCase(Locale.ROOT).contains("spawn"))spawns.add(entry);}}Groups.unit.each(unit->{int x=(int)(unit.x/Vars.tilesize),y=(int)(unit.y/Vars.tilesize);if(x>=x1&&x<=x2&&y>=y1&&y<=y2)units.add(unitDescriptor(unit));});return AgentJson.object("spawns",spawns,"units",units,"buildings",buildings);}
 
     private Map<String,Object> listServers(){
+        loadSavedServerCache();
         if(!Vars.fetchedServers){try{JoinDialog.fetchServers();}catch(Throwable ignored){}}
         Map<String,Map<String,Object>> discovered=new LinkedHashMap<>();
         addServerGroups(discovered,Vars.cachedServers,"saved");
         addServerGroups(discovered,Vars.defaultServers,"community");
+        refreshSavedServerStatuses(discovered);
         if(Vars.net!=null&&Vars.net.active()){
             String state=Vars.net.server()?"hosting":"connected";
             discovered.putIfAbsent("current",AgentJson.object("id","current","name",Vars.state!=null&&Vars.state.map!=null?Vars.state.map.name():"Current session","type","current","state",state,"port",Vars.port,"players",Groups.player.size()));
         }
         return AgentJson.object("servers",List.copyOf(discovered.values()),"catalogReady",Vars.fetchedServers);
     }
+    private static void loadSavedServerCache(){
+        if(Vars.loadedServerCache)return;
+        Vars.loadedServerCache=true;
+        try{
+            Fi cache=Vars.serverCacheFile;
+            if(cache==null||!cache.exists())return;
+            Method parser=JoinDialog.class.getDeclaredMethod("parseServerString",String.class);
+            parser.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            arc.struct.Seq<ServerGroup> parsed=(arc.struct.Seq<ServerGroup>)parser.invoke(null,cache.readString());
+            if(parsed!=null)Vars.cachedServers.addAll(parsed);
+        }catch(Throwable failure){
+            Vars.loadedServerCache=false;
+            arc.util.Log.err("Failed to load saved server cache for Agent API",failure);
+        }
+    }
     private static void addServerGroups(Map<String,Map<String,Object>> target,arc.struct.Seq<ServerGroup> groups,String type){
-        if(groups==null)return;
+        if(groups==null||target.size()>=255)return;
         for(ServerGroup group:groups){
+            if(target.size()>=255)return;
             if(group==null||group.addresses==null)continue;
             for(String raw:group.addresses){
+                if(target.size()>=255)return;
                 if(raw==null||raw.isBlank())continue;
                 String address=serverAddress(raw);int port=serverPort(raw);
-                target.putIfAbsent(raw,AgentJson.object("id",raw,"name",group.name==null?address:group.name,"type",type,"state","unknown","address",address,"port",port));
+                target.putIfAbsent(raw,AgentJson.object("id",raw,"name",group.name==null?address:group.name,
+                    "groupName",group.name==null?address:group.name,"type",type,"state","unknown","address",address,"port",port));
             }
+        }
+    }
+    private void refreshSavedServerStatuses(Map<String,Map<String,Object>> servers){
+        if(Vars.net==null)return;
+        int scheduled=0;
+        for(Map<String,Object> server:servers.values()){
+            if(!"saved".equals(server.get("type")))continue;
+            String id=String.valueOf(server.get("id"));
+            Map<String,Object> cached=serverPingResults.get(id);
+            if(cached!=null){server.putAll(cached);continue;}
+            if(scheduled>=64){server.put("state","queued");continue;}
+            if(!serverPingsInFlight.add(id)){server.put("state","checking");continue;}
+            scheduled++;
+            server.put("state","checking");
+            String address=String.valueOf(server.get("address"));
+            int port=((Number)server.get("port")).intValue();
+            Vars.net.pingHost(address,port,host->{
+                Map<String,Object> status=AgentJson.object(
+                    "state","online","name",host.name,"serverName",host.name,"address",host.address,"port",host.port,
+                    "map",host.mapname,"players",host.players,"wave",host.wave,"version",host.version,
+                    "versionType",host.versionType,"mode",String.valueOf(host.mode),"modeName",host.modeName,
+                    "playerLimit",host.playerLimit,"description",host.description,"pingMs",host.ping
+                );
+                serverPingResults.put(id,status);
+                serverPingsInFlight.remove(id);
+            },error->{
+                serverPingResults.put(id,AgentJson.object("state","offline","error",safeMessage(error)));
+                serverPingsInFlight.remove(id);
+            });
         }
     }
     private static String serverAddress(String value){
@@ -478,11 +562,11 @@ public final class AgentApiV1 {
     private static int serverPort(String value){
         String raw=value.trim();int colon=raw.lastIndexOf(':');
         if(colon>0){try{return boundedInt(Integer.parseInt(raw.substring(colon+1)),Vars.port,1,65535,"port");}catch(NumberFormatException ignored){}}
-        return 6567;
+        return Vars.port;
     }
     private Map<String,Object> joinServer(Map<String,Object> payload){
         if(Vars.net==null||Vars.netClient==null||Vars.net.server())throw new ApiException("CLIENT_NETWORK_UNAVAILABLE","Joining an external server requires a Mindustry client instance",503,false);
-        if(Vars.net.active())throw new ApiException("ALREADY_CONNECTED","Mindustry networking is already active",409,false);
+        if(activeServerSessionId!=null||Vars.net.active())throw new ApiException("ALREADY_CONNECTED","Mindustry networking is already active or connecting",409,false);
         String id=requiredText(payload.get("id"),"id");
         if("current".equals(id))throw new ApiException("INVALID_SERVER_ID","The current session is not a remote server",400,false);
         String address=serverAddress(id);int port=serverPort(id);
@@ -495,9 +579,31 @@ public final class AgentApiV1 {
         Vars.net.reset();
         Vars.netClient.beginConnecting();
         String sessionId=UUID.randomUUID().toString();
-        try{Vars.net.connect(address,port,()->{});activeServerSessionId=sessionId;}
-        catch(Throwable failure){Vars.netClient.disconnectQuietly();throw new ApiException("SERVER_CONNECT_FAILED",safeMessage(failure),502,true);}
-        return AgentJson.object("ok",true,"sessionId",sessionId);
+        activeServerSessionId=sessionId;
+
+        // ArcNet's connect call waits for registration; keep the Mindustry update loop free
+        // so Client.update() can process the TCP/UDP handshake while this thread waits.
+        Thread connectThread=new Thread(()->{
+            if(!sessionId.equals(activeServerSessionId))return;
+            try{
+                Vars.net.connect(address,port,()->{});
+            }catch(Throwable failure){
+                arc.util.Log.err("Agent API server connection failed",failure);
+                try{
+                    Core.app.post(()->{
+                        if(!sessionId.equals(activeServerSessionId))return;
+                        activeServerSessionId=null;
+                        if(Vars.net!=null)Vars.net.disconnect();
+                        if(Vars.netClient!=null)Vars.netClient.disconnectQuietly();
+                    });
+                }catch(Throwable schedulingFailure){
+                    arc.util.Log.err("Unable to schedule cleanup after Agent API server connection failure",schedulingFailure);
+                }
+            }
+        },"AgentApiServerConnect");
+        connectThread.setDaemon(true);
+        connectThread.start();
+        return AgentJson.object("ok",true,"sessionId",sessionId,"state","connecting");
     }
     private Map<String,Object> leaveServer(Map<String,Object> payload){
         String sessionId=requiredText(payload.get("sessionId"),"sessionId");
@@ -513,16 +619,154 @@ public final class AgentApiV1 {
     private Map<String,Object> adminRunCommand(Map<String,Object>payload){requireAdminServer();String command=requiredText(payload.get("command"),"command");arc.util.CommandHandler.CommandResponse response=Vars.netServer.clientCommands.handleMessage(command);return AgentJson.object("output",String.valueOf(response));}
     private Map<String,Object> adminSave(){if(Vars.control==null||Vars.control.saves==null||Vars.control.saves.getCurrent()==null)throw new ApiException("SAVE_UNAVAILABLE","There is no active save slot",409,false);mindustry.game.Saves.SaveSlot slot=Vars.control.saves.getCurrent();slot.save();return AgentJson.object("ok",true,"saveName",slot.file.name());}
 
-    private Map<String,Object> createSnapshot(Map<String,Object>payload){List<String>categories=stringList(payload.get("categories"));String sinceId=payload.get("since") instanceof String value?value:null;SnapshotState previous=sinceId==null?null:snapshots.get(sinceId);if(sinceId!=null&&previous==null)throw new ApiException("SNAPSHOT_NOT_FOUND","since snapshot is unknown or expired",404,false);long sinceTime=previous==null?0:previous.createdAt;int maxBlocks=boundedInt(payload.get("maxBlocks"),1000,1,10000,"maxBlocks"),maxMessages=boundedInt(payload.get("maxMessages"),100,1,500,"maxMessages");Map<String,Object>deltas=new LinkedHashMap<>();Map<Integer,Map<String,Object>>players=currentPlayerStates();boolean summaryOnly=false;
-        for(String category:categories){switch(category){case "messages","chat" -> {List<Map<String,Object>>messages=chatHistory.stream().filter(e->((Number)e.get("time")).longValue()>sinceTime).toList();int start=Math.max(0,messages.size()-maxMessages);deltas.put(category,List.copyOf(messages.subList(start,messages.size())));}
-            case "blockChanges" -> {List<Map<String,Object>>changes=blockChangeHistory.stream().filter(e->((Number)e.get("time")).longValue()>sinceTime).toList();if(changes.size()>maxBlocks){summaryOnly=true;Map<String,Object>counts=new LinkedHashMap<>();for(String change:List.of("placed","destroyed","modified"))counts.put(change,changes.stream().filter(e->change.equals(e.get("change"))).count());deltas.put(category,AgentJson.object("summaryOnly",true,"counts",counts,"byPlayer",Map.of(),"perPlayerAvailable",false));}else deltas.put(category,changes);}
+    private Map<String,Object> createSnapshot(Map<String,Object> payload){
+        return createSnapshot(payload, true);
+    }
+
+    Map<String,Object> createSnapshot(Map<String,Object> payload, boolean captureWorldState){
+        boolean includeFull = Boolean.TRUE.equals(payload.get("includeFull"));
+        String sinceId=includeFull?null:(payload.get("since") instanceof String value?value:null);
+        if (!includeFull && (sinceId == null || sinceId.isBlank()))
+            throw new ApiException("BOOTSTRAP_REQUIRED", "A full snapshot is required before requesting deltas", 409, false,
+                AgentJson.object("hint", "call snapshot.create with includeFull:true or pass since"));
+        List<String> categories=stringList(payload.get("categories"));
+        if (categories.isEmpty()) categories=List.of("messages","processorNotifications","blockChanges","attention","playerChanges","chat","resources","displays");
+        SnapshotState previous=sinceId==null?null:snapshots.get(sinceId);
+        if(sinceId!=null&&previous==null)throw new ApiException("SNAPSHOT_NOT_FOUND","since snapshot is unknown or expired",404,false);
+        long sinceTime=previous==null?0:previous.createdAt;
+        Map<String,Object> deltas=new LinkedHashMap<>();
+        Map<Integer,Map<String,Object>> players=captureWorldState?currentPlayerStates():Map.of();
+        List<Map<String,Object>> displayState=captureWorldState?snapshotDisplays():List.of();
+        for(String category:categories){ switch(category){
+            case "messages", "chat" -> {List<Map<String,Object>> values; synchronized(chatHistory){values=chatHistory.stream().filter(e->((Number)e.get("time")).longValue()>sinceTime).toList();} deltas.put(category,values);}
+            case "blockChanges" -> {List<Map<String,Object>> values; synchronized(blockChangeHistory){values=blockChangeHistory.stream().filter(e->((Number)e.get("time")).longValue()>sinceTime).toList();} deltas.put(category,values);}
             case "playerChanges" -> deltas.put(category,computePlayerChanges(previous,players));
             case "resources" -> deltas.put(category,allResources(Map.of()).get("cores"));
-            case "displays" -> deltas.put(category,snapshotDisplays());
-            case "attention","processorNotifications" -> deltas.put(category,List.of());
+            case "displays" -> deltas.put(category,changedDisplayMetadata(previous==null?null:previous.deltas.get("displays"),displayState));
+            case "attention", "processorNotifications" -> deltas.put(category,List.of());
             default -> throw new ApiException("INVALID_CATEGORY","Unsupported snapshot category: "+category,400,false);
         }}
-        String id=UUID.randomUUID().toString();snapshots.put(id,new SnapshotState(System.currentTimeMillis(),deltas,players));while(snapshots.size()>100){String first=snapshots.keySet().iterator().next();snapshots.remove(first);}return AgentJson.object("snapshotId",id,"since",sinceId,"deltas",deltas,"summaryOnly",summaryOnly);
+        Map<String,Object> storedState=new LinkedHashMap<>(deltas); storedState.put("displays",displayState);
+        String id=UUID.randomUUID().toString(); snapshots.put(id,new SnapshotState(System.currentTimeMillis(),storedState,players));
+        while(snapshots.size()>100)snapshots.remove(snapshots.keySet().iterator().next());
+        return AgentJson.object("snapshotId",id,"since",sinceId,"deltas",deltas,"summaryOnly",false,"includeFull",includeFull);
+    }
+    private Map<String,Object> buildResponseDelta(Map<String,Object> requestMeta) {
+        String sinceId=optionalText(requestMeta.get("since"));
+        if(sinceId.isBlank()) return null;
+        CompletableFuture<Map<String,Object>> future=new CompletableFuture<>();
+        Runnable task=()->buildResponseDeltaTask(future,sinceId,requestMeta,true);
+        if(Core.app==null || Vars.world==null || Vars.world.width()<=0 || Vars.world.height()<=0)
+            buildResponseDeltaTask(future,sinceId,requestMeta,false);
+        else try{Core.app.post(task);}
+        catch(Throwable failure){buildResponseDeltaTask(future,sinceId,requestMeta,false);}
+        try{return future.get(5000,TimeUnit.MILLISECONDS);}
+        catch(TimeoutException failure){throw new ApiException("TIMEOUT","Delta snapshot capture exceeded 5000ms",408,true);}
+        catch(InterruptedException failure){Thread.currentThread().interrupt();throw new ApiException("INTERRUPTED","Delta snapshot capture was interrupted",503,true);}
+        catch(ExecutionException failure){Throwable cause=failure.getCause();if(cause instanceof ApiException api)throw api;throw new ApiException("INTERNAL_ERROR",safeMessage(cause),500,false);}
+    }
+
+    private void buildResponseDeltaTask(CompletableFuture<Map<String,Object>> future,String sinceId,
+                                        Map<String,Object> requestMeta,boolean captureWorldState) {
+        try {
+            SnapshotState previous=snapshots.get(sinceId);
+            if(previous==null) throw new ApiException("SNAPSHOT_NOT_FOUND","meta.since is unknown or expired",404,false);
+            long sinceTime=previous.createdAt;
+            List<String> requestedEvents=stringList(requestMeta.get("events"));
+            List<Map<String,Object>> events=collectSnapshotEvents(requestedEvents,sinceTime);
+            Map<String,Object> tags=new LinkedHashMap<>(); List<String> warnings=new ArrayList<>();
+            for(String tag:stringList(requestMeta.get("tags"))) {
+                TagRegistration registration=snapshotTags.get(tag);
+                if(registration==null){warnings.add("Unregistered tag ignored: "+tag);continue;}
+                tags.put(tag,collectSnapshotEvents(registration.events(),sinceTime));
+            }
+            List<Map<String,Object>> chat;
+            synchronized(chatHistory){chat=chatHistory.stream().filter(e->((Number)e.get("time")).longValue()>sinceTime).toList();}
+            List<Map<String,Object>> displayState=captureWorldState?snapshotDisplays():castMapList(previous.deltas.get("displays"));
+            List<Map<String,Object>> displayChanges=changedDisplayMetadata(previous.deltas.get("displays"),displayState);
+            Map<Integer,Map<String,Object>> players=captureWorldState?currentPlayerStates():previous.playerStates;
+            Map<String,Object> storedState=AgentJson.object("displays",displayState,"playerChanges",computePlayerChanges(previous,players));
+            String id=UUID.randomUUID().toString();
+            snapshots.put(id,new SnapshotState(System.currentTimeMillis(),storedState,players));
+            while(snapshots.size()>100)snapshots.remove(snapshots.keySet().iterator().next());
+            Map<String,Object> delta=AgentJson.object("snapshotId",id,"since",sinceId,"events",events,"tags",tags,"chat",chat,
+                "displays",displayChanges,"hasMore",false,"bootstrapRequired",false);
+            Map<String,Object> result=AgentJson.object("delta",delta);
+            if(!warnings.isEmpty())result.put("warnings",warnings);
+            future.complete(result);
+        } catch(Throwable failure) { future.completeExceptionally(failure); }
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<Map<String,Object>> castMapList(Object value) {
+        if(!(value instanceof List<?> list)) return List.of();
+        List<Map<String,Object>> result=new ArrayList<>();
+        for(Object item:list) if(item instanceof Map<?,?> map) result.add(stringMap(map));
+        return List.copyOf(result);
+    }
+
+    private List<Map<String,Object>> collectSnapshotEvents(List<String> requested,long sinceTime){
+        if(requested.isEmpty())return List.of(); List<Map<String,Object>> result=new ArrayList<>();
+        for(String type:requested){
+            if(type.equals("blockChanges")){synchronized(blockChangeHistory){for(Map<String,Object> e:blockChangeHistory)if(((Number)e.get("time")).longValue()>sinceTime)result.add(AgentJson.object("type",type,"event",e));}}
+            else if(type.equals("chat")||type.equals("messages")){synchronized(chatHistory){for(Map<String,Object> e:chatHistory)if(((Number)e.get("time")).longValue()>sinceTime)result.add(AgentJson.object("type",type,"event",e));}}
+        } return List.copyOf(result);
+    }
+
+    private List<Map<String,Object>> changedDisplayMetadata(Object previousRaw,List<Map<String,Object>> current) {
+        Map<String,Map<String,Object>> previous=new LinkedHashMap<>();
+        if(previousRaw instanceof List<?> values) for(Object value:values) {
+            if(value instanceof Map<?,?> map) {
+                Map<String,Object> item=stringMap(map);
+                previous.put(item.get("x")+":"+item.get("y"),item);
+            }
+        }
+        List<Map<String,Object>> changed=new ArrayList<>();
+        Set<String> seen=new HashSet<>();
+        for(Map<String,Object> item:current) {
+            String key=item.get("x")+":"+item.get("y"); seen.add(key);
+            if(!java.util.Objects.equals(previous.get(key),item)) {
+                Map<String,Object> entry=new LinkedHashMap<>(item); entry.put("changed",true); changed.add(entry);
+            }
+        }
+        for(Map.Entry<String,Map<String,Object>> entry:previous.entrySet()) if(!seen.contains(entry.getKey()))
+            changed.add(AgentJson.object("x",entry.getValue().get("x"),"y",entry.getValue().get("y"),"removed",true));
+        return List.copyOf(changed);
+    }
+
+    private Map<String,Object> registerSnapshotTag(Map<String,Object> payload){
+        String tag=requiredText(payload.get("tag"),"tag"); if(tag.length()>64)throw new ApiException("INVALID_ARGUMENT","tag must be at most 64 characters",400,false);
+        List<String> events=stringList(payload.get("events")); if(events.isEmpty())throw new ApiException("INVALID_ARGUMENT","events must contain at least one event type",400,false);
+        Set<String> allowed=Set.of("blockChanges","chat","messages"); if(events.stream().anyMatch(e->!allowed.contains(e)))throw new ApiException("INVALID_ARGUMENT","Unsupported tag event type",400,false);
+        TagRegistration existing=snapshotTags.get(tag); if(existing!=null&&!existing.events().equals(events))throw new ApiException("TAG_CONFLICT","Tag is already registered with different events",409,false);
+        if(existing==null)snapshotTags.put(tag,new TagRegistration(UUID.randomUUID().toString(),List.copyOf(events)));
+        TagRegistration value=snapshotTags.get(tag); return AgentJson.object("ok",true,"tag",tag,"tagId",value.id(),"events",value.events());
+    }
+    private Map<String,Object> listSnapshotTags(){Map<String,Object> result=new LinkedHashMap<>();snapshotTags.forEach((tag,value)->result.put(tag,AgentJson.object("tagId",value.id(),"events",value.events())));return AgentJson.object("tags",result);}
+    private Map<String,Object> removeSnapshotTag(Map<String,Object> payload){return AgentJson.object("ok",snapshotTags.remove(requiredText(payload.get("tag"),"tag"))!=null);}
+    public Map<String,Object> deltaMetaForResponse(Map<String,Object> requestMeta){
+        Map<String,Object> result=AgentJson.object("delta",null,"bootstrapRequired",true,"bootstrapHint","call snapshot.create with includeFull:true to initialize cursor");
+        Map<String,Object> built=buildResponseDelta(requestMeta); if(built!=null){result.clear();result.putAll(built);result.put("bootstrapRequired",false);} return result;
+    }
+
+    private void captureAutomaticSnapshot(){
+        List<String> categories=List.of("messages","processorNotifications","blockChanges","attention","playerChanges","chat","resources","displays");
+        Map<String,Object> payload=AgentJson.object("categories",categories);
+        if(latestAutomaticSnapshotId!=null)payload.put("since",latestAutomaticSnapshotId);
+        Map<String,Object> snapshot=createSnapshot(payload);
+        latestAutomaticSnapshotId=String.valueOf(snapshot.get("snapshotId"));
+        latestAutomaticSnapshot=java.util.Collections.unmodifiableMap(new LinkedHashMap<>(snapshot));
+    }
+    public Map<String,Object> snapshotForResponse(){ refreshAutomaticSnapshot(5000); return latestAutomaticSnapshot; }
+    private void refreshAutomaticSnapshot(int timeoutMs){
+        if(Core.app==null)return;
+        CompletableFuture<Void> future=new CompletableFuture<>();
+        try{Core.app.post(()->{try{captureAutomaticSnapshot();future.complete(null);}catch(Throwable failure){future.completeExceptionally(failure);}});}
+        catch(Throwable failure){arc.util.Log.err("Unable to schedule automatic snapshot capture",failure);return;}
+        try{future.get(timeoutMs,TimeUnit.MILLISECONDS);}
+        catch(TimeoutException failure){arc.util.Log.err("Automatic snapshot capture timed out",failure);}
+        catch(InterruptedException failure){Thread.currentThread().interrupt();arc.util.Log.err("Automatic snapshot capture interrupted",failure);}
+        catch(ExecutionException failure){arc.util.Log.err("Automatic snapshot capture failed",failure.getCause());}
     }
     private Map<Integer,Map<String,Object>> currentPlayerStates(){Map<Integer,Map<String,Object>>states=new LinkedHashMap<>();Groups.player.each(player->states.put(player.id(),playerDescriptor(player)));return states;}
     private List<Map<String,Object>> computePlayerChanges(SnapshotState previous,Map<Integer,Map<String,Object>>current){List<Map<String,Object>>changes=new ArrayList<>();for(Map.Entry<Integer,Map<String,Object>>entry:current.entrySet()){Map<String,Object>old=previous==null?null:previous.playerStates.get(entry.getKey());Map<String,Object>now=entry.getValue();Map<String,Object>delta=new LinkedHashMap<>();if(old==null)delta.put("joined",true);else for(String key:List.of("team","x","y","health","dead"))if(!java.util.Objects.equals(old.get(key),now.get(key)))delta.put(key,AgentJson.object("from",old.get(key),"to",now.get(key)));if(!delta.isEmpty())changes.add(AgentJson.object("playerId",entry.getKey(),"changes",delta));}return changes;}
@@ -533,6 +777,8 @@ public final class AgentApiV1 {
     private Map<String,Object> snapshotAttentionDetail(Map<String,Object>payload){SnapshotState state=requireSnapshot(payload);String category=requiredText(payload.get("category"),"category");Object details=state.deltas.get(category);if(details==null)throw new ApiException("CATEGORY_NOT_IN_SNAPSHOT","Category was not requested in this snapshot",404,false);return AgentJson.object("details",details);}
     private SnapshotState requireSnapshot(Map<String,Object>payload){String id=requiredText(payload.get("snapshotId"),"snapshotId");SnapshotState state=snapshots.get(id);if(state==null)throw new ApiException("SNAPSHOT_NOT_FOUND","Snapshot id is unknown or expired",404,false);return state;}
     private static final class SnapshotState{final long createdAt;final Map<String,Object>deltas;final Map<Integer,Map<String,Object>>playerStates;SnapshotState(long createdAt,Map<String,Object>deltas,Map<Integer,Map<String,Object>>playerStates){this.createdAt=createdAt;this.deltas=deltas;this.playerStates=playerStates;}}
+    private record RequestContext(String operation,Map<String,Object> meta) {}
+    private record TagRegistration(String id,List<String> events) {}
 
     private Map<String,Object> possessPlayer(Map<String,Object>payload){
         Player player=Groups.player.getByID(requiredInt(payload.get("playerId"),"playerId"));
@@ -686,17 +932,129 @@ public final class AgentApiV1 {
     private Map<String,Object> sumCoreResources(Iterable<mindustry.world.blocks.storage.CoreBlock.CoreBuild>cores){Map<String,Object>items=new LinkedHashMap<>(),liquids=new LinkedHashMap<>();for(var core:cores){if(core.items!=null)for(Item item:Vars.content.items()){int count=core.items.get(item);if(count>0)items.put(item.name,((Number)items.getOrDefault(item.name,0)).intValue()+count);}if(core.liquids!=null)for(Liquid liquid:Vars.content.liquids()){float amount=core.liquids.get(liquid);if(amount>0)liquids.put(liquid.name,((Number)liquids.getOrDefault(liquid.name,0f)).floatValue()+amount);}}return AgentJson.object("items",items,"liquids",liquids);}
     private static double numberOrZero(Object value){return value instanceof Number n?n.doubleValue():0d;}
 
-    private Map<String,Object> sendChat(Map<String,Object>payload,boolean server){String message=requiredText(payload.get("message"),"message");String id;
-        if(server){Call.sendMessage(message);id=recordChatMessage(null,message,false,true);return AgentJson.object("ok",true,"messageId",id);}
-        boolean asAdmin=Boolean.TRUE.equals(payload.get("asAdmin"));if(asAdmin&&(Vars.player==null||!Vars.player.admin()))throw new ApiException("ADMIN_REQUIRED","asAdmin requires an active admin player",403,false);
-        if(payload.get("playerId") instanceof Number n){Player target=Groups.player.getByID(n.intValue());if(target==null)throw new ApiException("PLAYER_NOT_FOUND","Target player not found",404,false);target.sendMessage(message);id=recordChatMessage(Vars.player,message,false,asAdmin);}
-        else if(Boolean.TRUE.equals(payload.get("team"))){if(Vars.player==null)throw new ApiException("PLAYER_CONTEXT_REQUIRED","Team chat requires an active player",409,false);int team=Vars.player.team().id;Groups.player.each(player->{if(player.team().id==team)player.sendMessage(message);});id=recordChatMessage(Vars.player,message,true,asAdmin);}
-        else{Call.sendMessage(message,"[accent]Agent API",null);id=recordChatMessage(Vars.player,message,false,asAdmin);}
-        return AgentJson.object("ok",true,"messageId",id);
+    private Map<String,Object> sendChat(Map<String,Object> payload, boolean server) {
+        String message = requiredText(payload.get("message"), "message");
+        boolean serverContext = Vars.net != null && Vars.net.server();
+        if (server) {
+            if (!serverContext) throw new ApiException("SERVER_CONTEXT_REQUIRED", "chat.sendServer is only available inside a Mindustry server process", 409, false);
+            Call.sendMessage(message);
+            String id = recordChatMessage(null, message, false, true);
+            return AgentJson.object("ok", true, "messageId", id);
+        }
+
+        boolean asAdmin = Boolean.TRUE.equals(payload.get("asAdmin"));
+        if (asAdmin && (Vars.player == null || !Vars.player.admin())) {
+            throw new ApiException("ADMIN_REQUIRED", "asAdmin requires an active admin player", 403, false);
+        }
+        if (payload.get("playerId") instanceof Number n) {
+            if (!serverContext) throw new ApiException("SERVER_CONTEXT_REQUIRED", "Private player messages require server-side player access", 409, false);
+            Player target = Groups.player.getByID(n.intValue());
+            if (target == null) throw new ApiException("PLAYER_NOT_FOUND", "Target player not found", 404, false);
+            target.sendMessage(message);
+            String id = recordChatMessage(Vars.player, message, false, asAdmin);
+            return AgentJson.object("ok", true, "messageId", id);
+        }
+        if (Boolean.TRUE.equals(payload.get("team"))) {
+            if (!serverContext) throw new ApiException("SERVER_CONTEXT_REQUIRED", "Team messages require server-side player access", 409, false);
+            if (Vars.player == null) throw new ApiException("PLAYER_CONTEXT_REQUIRED", "Team chat requires an active player", 409, false);
+            int team = Vars.player.team().id;
+            Groups.player.each(player -> { if (player.team().id == team) player.sendMessage(message); });
+            String id = recordChatMessage(Vars.player, message, true, asAdmin);
+            return AgentJson.object("ok", true, "messageId", id);
+        }
+
+        if (serverContext) {
+            Call.sendMessage(message, "[accent]Agent API", null);
+        } else if (Vars.net != null && Vars.net.client() && Vars.net.active() && Vars.player != null) {
+            // This is the vanilla client-to-server chat RPC. The matching PlayerChatEvent
+            // records the message only after the server echoes it back.
+            String id = queueOutgoingChatEcho(Vars.player, message);
+            Call.sendChatMessage(message);
+            return AgentJson.object("ok", true, "messageId", id);
+        } else {
+            throw new ApiException("CHAT_CONNECTION_REQUIRED", "Join a server before sending chat from the client", 409, false);
+        }
+        String id = recordChatMessage(Vars.player, message, false, asAdmin);
+        return AgentJson.object("ok", true, "messageId", id);
     }
 
-    private String recordChatMessage(Player player,String message,boolean team){return recordChatMessage(player,message,team,player!=null&&player.admin());}
-    private String recordChatMessage(Player player,String message,boolean team,boolean admin){String id=UUID.randomUUID().toString();Map<String,Object>entry=AgentJson.object("id",id,"time",System.currentTimeMillis(),"playerId",player==null?null:player.id(),"playerName",player==null?"Agent API":player.name(),"team",team,"teamId",player==null?null:player.team().id,"text",message,"isAdmin",admin);synchronized(chatHistory){chatHistory.add(entry);while(chatHistory.size()>1000)chatHistory.remove(0);}return id;}
+    // Mindustry has no vanilla typing-status RPC; this state is scoped to this local Agent API instance.
+    private Map<String,Object> setChatTyping(Map<String,Object> payload) {
+        boolean typing = Boolean.TRUE.equals(payload.get("typing"));
+        long now = System.currentTimeMillis();
+        if (typing) {
+            int durationMs = boundedInt(payload.get("durationMs"), 5000, 250, 60000, "durationMs");
+            chatTyping = true;
+            chatTypingUntil = now + durationMs;
+        } else {
+            chatTyping = false;
+            chatTypingUntil = 0L;
+        }
+        return chatTypingState(now);
+    }
+
+    private Map<String,Object> getChatTyping() {
+        return chatTypingState(System.currentTimeMillis());
+    }
+
+    private Map<String,Object> chatTypingState(long now) {
+        if (chatTyping && now >= chatTypingUntil) {
+            chatTyping = false;
+            chatTypingUntil = 0L;
+        }
+        long remaining = chatTyping ? Math.max(0L, chatTypingUntil - now) : 0L;
+        return AgentJson.object("typing", chatTyping, "expiresAt", chatTyping ? chatTypingUntil : null, "remainingMs", remaining, "scope", "local");
+    }
+
+    private record PendingChatEcho(String id, int playerId, String message, long expiresAt) {}
+
+    private String queueOutgoingChatEcho(Player player, String message) {
+        String id = UUID.randomUUID().toString();
+        long now = System.currentTimeMillis();
+        synchronized (pendingChatEchoes) {
+            pendingChatEchoes.removeIf(pending -> pending.expiresAt() <= now);
+            pendingChatEchoes.add(new PendingChatEcho(id, player.id(), message, now + 10000L));
+        }
+        return id;
+    }
+
+    private void recordIncomingChatMessage(Player player, String message) {
+        long now = System.currentTimeMillis();
+        if (player != null) {
+            synchronized (pendingChatEchoes) {
+                pendingChatEchoes.removeIf(pending -> pending.expiresAt() <= now);
+                for (int i = 0; i < pendingChatEchoes.size(); i++) {
+                    PendingChatEcho pending = pendingChatEchoes.get(i);
+                    if (pending.playerId() == player.id() && pending.message().equals(message)) {
+                        pendingChatEchoes.remove(i);
+                        recordChatMessage(pending.id(), player, message, false, player.admin());
+                        return;
+                    }
+                }
+            }
+        }
+        recordChatMessage(player, message, false);
+    }
+
+    private String recordChatMessage(Player player, String message, boolean team) {
+        return recordChatMessage(UUID.randomUUID().toString(), player, message, team, player != null && player.admin());
+    }
+
+    private String recordChatMessage(Player player, String message, boolean team, boolean admin) {
+        return recordChatMessage(UUID.randomUUID().toString(), player, message, team, admin);
+    }
+
+    private String recordChatMessage(String id, Player player, String message, boolean team, boolean admin) {
+        Map<String,Object> entry = AgentJson.object("id", id, "time", System.currentTimeMillis(),
+            "playerId", player == null ? null : player.id(),
+            "playerName", player == null ? "Agent API" : player.name(),
+            "team", team, "teamId", player == null ? null : player.team().id,
+            "text", message, "isAdmin", admin);
+        synchronized (chatHistory) {
+            chatHistory.add(entry);
+        }
+        return id;
+    }
 
     private Map<String,Object> chatMessages(Map<String,Object>payload){long since=payload.get("since") instanceof Number n?n.longValue():0L;int limit=boundedInt(payload.get("limit"),100,1,500,"limit");boolean teamOnly=Boolean.TRUE.equals(payload.get("team"));int team=Vars.player==null?-1:Vars.player.team().id;List<Map<String,Object>>result=new ArrayList<>();synchronized(chatHistory){for(Map<String,Object>entry:chatHistory){long time=((Number)entry.get("time")).longValue();if(time<since)continue;if(teamOnly&&(!Boolean.TRUE.equals(entry.get("team"))||!Integer.valueOf(team).equals(entry.get("teamId"))))continue;result.add(entry);}}if(result.size()>limit)return AgentJson.object("messages",List.copyOf(result.subList(result.size()-limit,result.size())));return AgentJson.object("messages",result);}
 
@@ -706,7 +1064,7 @@ public final class AgentApiV1 {
         String type=requiredText(payload.get("type"),"type");List<int[]>points=linePoints(x1,y1,x2,y2);List<Map<String,Object>>blocks=new ArrayList<>();
         int fallback=boundedInt(payload.get("direction"),boundedInt(payload.get("rotation"),0,0,3,"rotation"),0,3,"direction");
         for(int i=0;i<points.size();i++){int[]v=points.get(i);int dir=i+1<points.size()?directionBetween(v,points.get(i+1)):i>0?directionBetween(points.get(i-1),v):fallback;blocks.add(AgentJson.object("x",v[0],"y",v[1],"type",type,"rotation",dir));}
-        return placementPreviewOrApply(blocks,Boolean.TRUE.equals(payload.get("preview")));
+        return placementPreviewOrApply(blocks,Boolean.TRUE.equals(payload.get("preview")),false);
     }
 
     private Map<String,Object> placeSquare(Map<String,Object> payload){
@@ -715,21 +1073,24 @@ public final class AgentApiV1 {
         boolean fill=Boolean.TRUE.equals(payload.get("fill")),border=!Boolean.FALSE.equals(payload.get("border"));if(!fill&&!border)throw new ApiException("INVALID_ARGUMENT","At least fill or border must be true",400,false);
         String type=requiredText(payload.get("type"),"type");int rotation=boundedInt(payload.get("rotation"),0,0,3,"rotation");List<Map<String,Object>>blocks=new ArrayList<>();
         for(int y=y1;y<=y2;y++)for(int x=x1;x<=x2;x++)if(fill||(x==x1||x==x2||y==y1||y==y2))blocks.add(AgentJson.object("x",x,"y",y,"type",type,"rotation",rotation));
-        return placementPreviewOrApply(blocks,Boolean.TRUE.equals(payload.get("preview")));
+        return placementPreviewOrApply(blocks,Boolean.TRUE.equals(payload.get("preview")),false);
     }
 
     private Map<String,Object> placeCircle(Map<String,Object> payload){
         Map<String,Object>c=mapOrEmpty(payload.get("center"));int cx=requiredInt(c.get("x"),"center.x"),cy=requiredInt(c.get("y"),"center.y");double radius=requiredFiniteNumber(payload.get("radius"),"radius");
         if(radius<0||radius>128)throw new ApiException("INVALID_ARGUMENT","radius must be between 0 and 128",400,false);requireTile(cx,cy);boolean fill=Boolean.TRUE.equals(payload.get("fill"));String type=requiredText(payload.get("type"),"type");List<Map<String,Object>>blocks=new ArrayList<>();double r2=radius*radius;
         for(int y=Math.max(0,(int)Math.floor(cy-radius));y<=Math.min(Vars.world.height()-1,(int)Math.ceil(cy+radius));y++)for(int x=Math.max(0,(int)Math.floor(cx-radius));x<=Math.min(Vars.world.width()-1,(int)Math.ceil(cx+radius));x++){double dx=x-cx,dy=y-cy,d=dx*dx+dy*dy;if(d<=r2&&(fill||radius<=0.5||d>Math.max(0,radius-1)*(Math.max(0,radius-1))))blocks.add(AgentJson.object("x",x,"y",y,"type",type,"rotation",0));}
-        return placementPreviewOrApply(blocks,Boolean.TRUE.equals(payload.get("preview")));
+        return placementPreviewOrApply(blocks,Boolean.TRUE.equals(payload.get("preview")),false);
     }
 
-    private Map<String,Object> placementPreviewOrApply(List<Map<String,Object>>blocks,boolean preview){
+    private Map<String,Object> placementPreviewOrApply(List<Map<String,Object>>blocks,boolean preview,boolean previewAlwaysRequired){
         if(blocks.isEmpty())throw new ApiException("EMPTY_PLACEMENT","Placement path contains no tiles",400,false);
-        if(!preview)throw new ApiException("PREVIEW_REQUIRED","High-level placement requires preview:true before commit",409,false);
-        for(Map<String,Object>item:blocks)resolveBlock(requiredText(item.get("type"),"type"));
-        return createEditPreview("place",blocks);
+        boolean hasNonUnit=false;
+        for(Map<String,Object>item:blocks){mindustry.world.Block block=resolveBlock(requiredText(item.get("type"),"type"));if(block.size>1)hasNonUnit=true;}
+        if(!preview&&survivalMode())return buildQueueAdd(AgentJson.object("plans",blocks,"mode","append"));
+        if(!preview&&(previewAlwaysRequired||hasNonUnit))throw new ApiException("PREVIEW_REQUIRED","Non-unit and automatic placement require preview:true before commit",409,false);
+        if(preview)return createEditPreview("place",blocks);
+        return applyEdit("place",blocks,false);
     }
 
     private Map<String,Object> placePowerConnect(Map<String,Object> payload){
@@ -908,11 +1269,30 @@ public final class AgentApiV1 {
         return player;
     }
 
+    private boolean survivalMode(){return Vars.state!=null&&Vars.state.rules!=null&&!Vars.state.rules.infiniteResources;}
+
     private void submitBuildPlan(BuildPlan plan){
         Player player=requireLocalPlayer();
         if(!player.isBuilder()||player.unit()==null)throw new ApiException("PLAYER_NOT_BUILDER","The local player must control a builder unit to submit world build plans",403,false);
         player.unit().plans().add(plan);
     }
+
+    private Map<String,Object> buildQueueAdd(Map<String,Object> payload){
+        Player player=requireLocalPlayer();if(!player.isBuilder())throw new ApiException("PLAYER_NOT_BUILDER","A builder unit is required",403,false);
+        Object raw=payload.get("plans");if(!(raw instanceof List<?> list)||list.isEmpty())throw new ApiException("INVALID_ARGUMENT","plans must be a non-empty array",400,false);
+        String mode=optionalText(payload.get("mode"));if(mode.isBlank())mode="append";if(!Set.of("append","replace","preview").contains(mode))throw new ApiException("INVALID_ARGUMENT","mode must be append, replace or preview",400,false);
+        List<Map<String,Object>> accepted=new ArrayList<>(),rejected=new ArrayList<>();List<BuildPlan> parsed=new ArrayList<>();
+        for(Object value:list){Map<String,Object> item=mapOrEmpty(value);int x=requiredInt(item.get("x"),"plans.x"),y=requiredInt(item.get("y"),"plans.y");try{requireTile(x,y);mindustry.world.Block block=resolveBlock(requiredText(item.get("type"),"plans.type"));Object config=item.containsKey("config")?resolveConfig(block,item.get("config")):null;parsed.add(new BuildPlan(x,y,boundedInt(item.get("rotation"),0,0,3,"rotation"),block,config));accepted.add(AgentJson.object("x",x,"y",y,"type",block.name));}catch(ApiException failure){rejected.add(AgentJson.object("x",x,"y",y,"reason",failure.code));}}
+        if("preview".equals(mode))return AgentJson.object("accepted",List.of(),"rejected",rejected,"preview",accepted);
+        if(!rejected.isEmpty()&&parsed.isEmpty())return AgentJson.object("accepted",List.of(),"rejected",rejected);
+        if("replace".equals(mode))player.unit().plans().clear();for(BuildPlan plan:parsed)player.unit().plans().add(plan);
+        return AgentJson.object("accepted",accepted,"rejected",rejected,"total",player.unit().plans().size,"syncState","clientSnapshot");
+    }
+    private Map<String,Object> buildQueueList(Map<String,Object> payload){Unit unit=requireLocalBuilderUnit();List<Map<String,Object>> plans=new ArrayList<>();for(int i=0;i<unit.plans().size;i++){BuildPlan p=unit.plans().get(i);if(p!=null){Map<String,Object>d=buildPlanDescriptor(p,i);d.put("valid",p.breaking||p.block!=null);plans.add(d);}}return AgentJson.object("plans",plans,"total",plans.size());}
+    private Map<String,Object> buildQueueRemove(Map<String,Object> payload){Unit unit=requireLocalBuilderUnit();Object raw=payload.get("indices");if(!(raw instanceof List<?> list))throw new ApiException("INVALID_ARGUMENT","indices must be an array",400,false);Set<Integer> remove=new HashSet<>();for(Object v:list){if(!(v instanceof Number n))throw new ApiException("INVALID_ARGUMENT","indices must contain integers",400,false);int i=n.intValue();if(i<0||i>=unit.plans().size)throw new ApiException("BUILD_PLAN_INDEX_NOT_FOUND","Build plan index is out of range",404,false);remove.add(i);}List<BuildPlan> kept=new ArrayList<>();List<Integer> removed=new ArrayList<>();for(int i=0;i<unit.plans().size;i++){if(remove.contains(i))removed.add(i);else kept.add(unit.plans().get(i));}unit.plans().clear();for(BuildPlan p:kept)unit.plans().addLast(p);return AgentJson.object("removed",removed,"total",kept.size());}
+    private Map<String,Object> buildQueueClear(){Map<String,Object> r=clearBuildPlan();return AgentJson.object("ok",true,"removedCount",r.get("cleared"));}
+    private Map<String,Object> buildQueueStatus(){Unit u=requireLocalBuilderUnit();BuildPlan p=u.plans().isEmpty()?null:u.plans().first();return AgentJson.object("activePlan",p==null?null:buildPlanDescriptor(p,0),"progress",null,"updateBuilding",u.updateBuilding(),"buildingSpeed",null);}
+    private Map<String,Object> buildQueuePreview(Map<String,Object> payload){Map<String,Object> result=buildQueueAdd(AgentJson.object("plans",payload.get("plans"),"mode","preview"));return AgentJson.object("valid",result.get("preview"),"invalid",result.get("rejected"),"conflicts",List.of(),"nonUnitBlocks",List.of());}
 
     private void purgeEditPreviews(){long now=System.currentTimeMillis();editPreviews.entrySet().removeIf(e->e.getValue().expiresAt<now);}
     private static final class EditPreview{final String action;final List<Map<String,Object>> blocks;final long expiresAt;EditPreview(String action,List<Map<String,Object>> blocks,long expiresAt){this.action=action;this.blocks=blocks;this.expiresAt=expiresAt;}}
@@ -963,7 +1343,7 @@ public final class AgentApiV1 {
         return AgentJson.object("previewId",null,"placed",placed,"destroyed",destroyed,"modified",modified,"failed",failed,"syncState","pending");
     }
 
-    private void recordBlockChange(int x,int y,String change,String oldType,String newType){Map<String,Object>entry=AgentJson.object("time",System.currentTimeMillis(),"x",x,"y",y,"change",change,"type",oldType,"newType",newType,"byPlayerId",Vars.player==null?null:Vars.player.id());synchronized(blockChangeHistory){blockChangeHistory.add(entry);while(blockChangeHistory.size()>10000)blockChangeHistory.remove(0);}}
+    private void recordBlockChange(int x,int y,String change,String oldType,String newType){Map<String,Object>entry=AgentJson.object("time",System.currentTimeMillis(),"x",x,"y",y,"change",change,"type",oldType,"newType",newType,"byPlayerId",Vars.player==null?null:Vars.player.id());synchronized(blockChangeHistory){blockChangeHistory.add(entry);}}
 
     private boolean isNonUnit(String action,Map<String,Object> item,mindustry.world.Tile tile){
         if("place".equals(action))return resolveBlock(requiredText(item.get("type"),"type")).size>1;
@@ -2900,6 +3280,10 @@ public final class AgentApiV1 {
             "schemaRevision", commandSchemaRevision()
         );
         responseMeta.putAll(extraMeta);
+        RequestContext context = responseContext.get();
+        if ("ok".equals(status) && context != null && !"snapshot.create".equals(context.operation()))
+            responseMeta.putAll(deltaMetaForResponse(context.meta()));
+        responseContext.remove();
         return AgentJson.object(
             "apiVersion", API_VERSION,
             "requestId", requestId,

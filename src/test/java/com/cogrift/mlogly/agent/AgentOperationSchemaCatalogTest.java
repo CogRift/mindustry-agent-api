@@ -13,8 +13,8 @@ class AgentOperationSchemaCatalogTest {
     @Test
     void publishesOneVersionedContractForEveryHttpAndWebSocketOperation() {
         Map<String, Object> all = AgentOperationSchemaCatalog.describeAll();
-        assertEquals(130, all.size());
-        assertEquals(126, AgentOperationSchemaCatalog.httpOperations().size());
+        assertEquals(143, all.size());
+        assertEquals(139, AgentOperationSchemaCatalog.httpOperations().size());
         assertTrue(all.keySet().containsAll(AgentOperationSchemaCatalog.httpOperations()));
         assertEquals(1, AgentOperationSchemaCatalog.VERSION);
         assertEquals(7, AgentOperationSchemaCatalog.namespaces().get("debug").size());
@@ -55,15 +55,15 @@ class AgentOperationSchemaCatalogTest {
 
     @Test
     void validatesHighLevelPlacementPreviewContracts() {
-        assertTrue(valid("world.place.line", Map.of("start", Map.of("x", 1, "y", 1), "end", Map.of("x", 5, "y", 1), "type", "conveyor", "preview", true)));
+        assertTrue(valid("world.place.line", Map.of("start", Map.of("x", 1, "y", 1), "end", Map.of("x", 5, "y", 1), "type", "conveyor")));
         assertTrue(valid("world.place.conveyorAuto", Map.of("start", Map.of("x", 1, "y", 1), "end", Map.of("x", 5, "y", 1), "type", "conveyor", "preview", true)));
-        assertFalse(valid("world.place.conveyorAuto", Map.of("start", Map.of("x", 1, "y", 1), "end", Map.of("x", 5, "y", 1), "type", "conveyor", "preview", false)));
-        assertFalse(valid("world.place.line", Map.of("start", Map.of("x", 1, "y", 1), "end", Map.of("x", 1, "y", 1), "type", "conveyor")));
-        assertFalse(valid("world.place.line", Map.of("start", Map.of("x", 1, "y", 1), "end", Map.of("x", 1, "y", 1), "type", "conveyor", "preview", false)));
+        assertFalse(valid("world.place.conveyorAuto", Map.of("start", Map.of("x", 1, "y", 1), "end", Map.of("x", 5, "y", 1), "type", "conveyor")));
+        assertTrue(valid("world.place.line", Map.of("start", Map.of("x", 1, "y", 1), "end", Map.of("x", 1, "y", 1), "type", "conveyor")));
+        assertTrue(valid("world.place.line", Map.of("start", Map.of("x", 1, "y", 1), "end", Map.of("x", 1, "y", 1), "type", "conveyor", "preview", false)));
         assertTrue(valid("world.place.square", Map.of("start", Map.of("x", 1, "y", 1), "end", Map.of("x", 2, "y", 2), "type", "conveyor", "preview", true)));
-        assertFalse(valid("world.place.square", Map.of("start", Map.of("x", 1, "y", 1), "end", Map.of("x", 2, "y", 2), "type", "conveyor")));
+        assertTrue(valid("world.place.square", Map.of("start", Map.of("x", 1, "y", 1), "end", Map.of("x", 2, "y", 2), "type", "conveyor")));
         assertTrue(valid("world.place.circle", Map.of("center", Map.of("x", 1, "y", 1), "radius", 2, "type", "conveyor", "preview", true)));
-        assertFalse(valid("world.place.circle", Map.of("center", Map.of("x", 1, "y", 1), "radius", 2, "type", "conveyor")));
+        assertTrue(valid("world.place.circle", Map.of("center", Map.of("x", 1, "y", 1), "radius", 2, "type", "conveyor")));
         assertFalse(valid("world.place.powerConnect", Map.of("nodeBlock", Map.of("x", 1, "y", 1), "targets", List.of(Map.of("x", 2, "y", 2)))));
         assertTrue(valid("world.place.powerConnect", Map.of("nodeBlock", Map.of("x", 1, "y", 1), "targets", List.of(Map.of("x", 2, "y", 2)), "preview", true)));
         assertFalse(valid("world.place.connect", Map.of("a", Map.of("x", 1, "y", 1), "b", Map.of("x", 2, "y", 2), "mode", "power")));
@@ -98,6 +98,10 @@ class AgentOperationSchemaCatalogTest {
         assertFalse(valid("chat.messages", Map.of("limit", 501)));
         assertTrue(valid("chat.sendServer", Map.of("message", "test")));
         assertFalse(valid("chat.sendServer", Map.of()));
+        assertTrue(valid("chat.typing.set", Map.of("typing", true)));
+        assertTrue(valid("chat.typing.set", Map.of("typing", true, "durationMs", 1500)));
+        assertFalse(valid("chat.typing.set", Map.of("typing", true, "durationMs", 100)));
+        assertTrue(valid("chat.typing.get", Map.of()));
     }
 
     @Test
@@ -114,6 +118,12 @@ class AgentOperationSchemaCatalogTest {
     @Test
     void validatesSnapshotCategoryAndAcknowledgementContracts() {
         assertTrue(valid("snapshot.create", Map.of("categories", List.of("messages", "blockChanges", "displays"), "maxBlocks", 100)));
+        assertTrue(valid("snapshot.create", Map.of("categories", List.of("messages", "blockChanges"), "maxBlocks", Integer.MAX_VALUE, "maxMessages", Integer.MAX_VALUE)));
+        assertTrue(valid("snapshot.create", Map.of("includeFull", true)));
+        assertTrue(valid("snapshot.create", Map.of("since", "snap-1", "categories", List.of("chat"))));
+        assertTrue(valid("tags.register", Map.of("tag", "factory", "events", List.of("blockChanges"))));
+        assertTrue(valid("tags.list", Map.of()));
+        assertTrue(valid("tags.remove", Map.of("tag", "factory")));
         assertTrue(valid("snapshot.playerChanges", Map.of("snapshotId", "snap-1", "playerId", 7)));
         assertTrue(valid("snapshot.ack", Map.of("snapshotId", "snap-1")));
         assertTrue(valid("snapshot.attentionDetail", Map.of("snapshotId", "snap-1", "category", "attention")));

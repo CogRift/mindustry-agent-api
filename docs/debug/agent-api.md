@@ -90,12 +90,33 @@ The following capabilities remain mandatory in MVP; namespace grouping does not 
     "providerId": "provider-id",
     "gameVersion": "game-version",
     "modVersion": "mod-version",
-    "schemaRevision": "schema-id"
+    "schemaRevision": "schema-id",
+    "delta": {
+      "snapshotId": "uuid",
+      "since": "previous-snapshot-uuid",
+      "events": [],
+      "tags": {},
+      "chat": [],
+      "displays": [],
+      "hasMore": false,
+      "bootstrapRequired": false
+    }
   }
 }
 ```
 
 Allowed `status` values: `ok`, `error`, `partial`. On error, `error` contains `code`, `message`, optional structured `details` and `retryable`. A partial response contains the completed portion plus a structured operation/continuation identity.
+
+For every status=ok HTTP response except snapshot.create, meta.delta is present. When meta.since is absent, meta.delta is null, meta.bootstrapRequired is true, and meta.bootstrapHint instructs the client to call snapshot.create with includeFull:true. Error responses omit meta.delta and never advance the snapshot cursor. Existing operation payload shapes remain unchanged.
+
+### Delta snapshot
+
+- HTTP is stateless: send meta.since with the last snapshotId; the response delta echoes it in since and returns a new snapshotId. Persist the new ID and send it on the next request.
+- WebSocket connections retain lastSnapshotId per connection. An explicit meta.since overrides the connection cursor; otherwise the stored cursor is used and advanced after each successful response.
+- meta.events selects event types; omitted means events: []. meta.tags selects registered tags only. Unknown tags are ignored and listed in meta.warnings.
+- chat always contains new chat messages after the cursor. displays contains changed display metadata only; framebuffer pixels remain available through display.getPixels.
+- No full-world data is emitted as a delta. A client without a cursor must explicitly bootstrap with snapshot.create and includeFull:true.
+
 
 ### Event envelope (server → client)
 
