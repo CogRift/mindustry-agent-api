@@ -13,8 +13,8 @@ class AgentOperationSchemaCatalogTest {
     @Test
     void publishesOneVersionedContractForEveryHttpAndWebSocketOperation() {
         Map<String, Object> all = AgentOperationSchemaCatalog.describeAll();
-        assertEquals(125, all.size());
-        assertEquals(121, AgentOperationSchemaCatalog.httpOperations().size());
+        assertEquals(130, all.size());
+        assertEquals(126, AgentOperationSchemaCatalog.httpOperations().size());
         assertTrue(all.keySet().containsAll(AgentOperationSchemaCatalog.httpOperations()));
         assertEquals(1, AgentOperationSchemaCatalog.VERSION);
         assertEquals(7, AgentOperationSchemaCatalog.namespaces().get("debug").size());
@@ -122,6 +122,8 @@ class AgentOperationSchemaCatalogTest {
     @Test
     void validatesServerAndAdminContracts() {
         assertTrue(valid("servers.list", Map.of()));
+        assertTrue(AgentOperationSchemaCatalog.validateResponse("servers.list", Map.of("servers", List.of(), "catalogReady", false)).valid());
+        assertFalse(AgentOperationSchemaCatalog.validateResponse("servers.list", Map.of("servers", List.of())).valid());
         assertTrue(valid("servers.join", Map.of("id", "remote-1")));
         assertTrue(valid("admin.kick", Map.of("playerId", 4, "reason", "test")));
         assertTrue(valid("admin.ban", Map.of("ip", "127.0.0.1")));
@@ -197,6 +199,21 @@ class AgentOperationSchemaCatalogTest {
         assertFalse(valid("build.patchProgram", Map.of(
             "processorId", 1, "expectedProgramRevision", "abc",
             "edits", List.of(Map.of("startLine", -1, "deleteLineCount", 1, "insertText", "set x 2")))));
+    }
+
+    @Test
+    void validatesBuilderPlanOperations() {
+        assertTrue(valid("build.plan.get", Map.of()));
+        assertTrue(valid("build.plan.pause", Map.of()));
+        assertTrue(valid("build.plan.resume", Map.of()));
+        assertTrue(valid("build.plan.clear", Map.of()));
+        assertTrue(valid("build.plan.edit", Map.of("index", 0, "mode", "break")));
+        assertTrue(valid("build.plan.edit", Map.of("index", 2, "mode", "place",
+            "x", 10, "y", 11, "type", "conveyor", "rotation", 1, "config", 42)));
+        assertFalse(valid("build.plan.edit", Map.of("mode", "place")));
+        assertFalse(valid("build.plan.edit", Map.of("index", -1, "mode", "break")));
+        assertFalse(valid("build.plan.edit", Map.of("index", 0, "mode", "invalid")));
+        assertFalse(valid("build.plan.edit", Map.of("index", 0, "mode", "place", "rotation", 4)));
     }
 
     @Test
