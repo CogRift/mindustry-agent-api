@@ -1,21 +1,22 @@
 # Agent API TTY client
 
-`scripts/agent-tty.py` is a Python 3 standard-library client for the Mindustry 160.5 Agent API. It sends compact JSON over one HTTP POST per command and prints only the response payload by default (not the transport envelope). It is designed to reduce the text an agent must emit for each call and to combine sequential operations into one tool invocation with batch mode.
+`agent-tty` is a Python 3 standard-library client for the Mindustry 160.5 Agent API. It sends compact JSON over one HTTP POST per command and prints only the response payload by default (not the transport envelope). It is designed to reduce the text an agent must emit for each call and to combine sequential operations into one tool invocation with batch mode.
 
 ## Setup
 
 ```sh
 chmod +x scripts/agent-tty.py
-scripts/agent-tty.py ping
+# install once in PATH: /usr/local/bin/agent-tty -> repository script
+agent-tty ping
 ```
 
 Authentication is read from `~/.local/share/Mindustry/mods/mlogly-agent/agent.token`; if that file is missing or empty, `AGENT_TOKEN` is used. Missing credentials produce a clear error and exit 2. The token is never printed. Set `AGENT_API_URL` to override the default `http://127.0.0.1:8769/api/v1/agent`.
 
 ## Modes
 
-- One-shot: `scripts/agent-tty.py procs`. Compact JSON payload on success; error JSON and exit 1 on API/command error; network failure exit 2.
-- Batch: `printf 'ping\nprocs\nstate 8163828\n' | scripts/agent-tty.py --batch`. Reads stdin to EOF, skips blank/comment lines, executes sequentially, emits one compact JSON object per line, and exits 1 if any command fails. A single Local Commander invocation can therefore carry several API operations without spawning curl per operation.
-- REPL: `scripts/agent-tty.py --repl`; `help`, `reconnect`, `exit`/Ctrl+D; Ctrl+C interrupts the current command. Uses Python `readline` history when available.
+- One-shot: `agent-tty procs`. Compact JSON payload on success; error JSON and exit 1 on API/command error; network failure exit 2.
+- Batch: `printf 'ping\nprocs\nstate 8163828\n' | agent-tty --batch`. Reads stdin to EOF, skips blank/comment lines, executes sequentially, emits one compact JSON object per line, and exits 1 if any command fails. A single Local Commander invocation can therefore carry several API operations without spawning curl per operation.
+- REPL: `agent-tty --repl`; `help`, `reconnect`, `exit`/Ctrl+D; Ctrl+C interrupts the current command. Uses Python `readline` history when available.
 - Output flags: `--raw` prints the full response envelope; `--pretty` indents JSON; `--quiet` suppresses output and preserves exit status; `--timeout SECONDS` sets the HTTP timeout (default 10); `--help` prints usage.
 
 ## Command aliases
