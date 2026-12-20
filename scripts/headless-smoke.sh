@@ -480,7 +480,7 @@ memory_write_operation_status="$(agent_post '{"apiVersion":"1.0","requestId":"00
 restart_capabilities="$(agent_post '{"apiVersion":"1.0","requestId":"00000000-0000-4000-8000-000000000022","op":"core.getCapabilities","payload":{},"meta":{}}')"
 printf '%s\n' "$restart_replay" "$restart_operation_status" "$restart_capabilities" \
     "$memory_write_replay" "$memory_write_operation_status" > "$WORK/restart-api-responses.bin"
-env -i PATH="$PATH" python3 - "$WORK/restart-api-responses.bin" <<'PY'
+python3 - "$WORK/restart-api-responses.bin" <<'PY'
 import json
 import sys
 
