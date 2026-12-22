@@ -271,6 +271,7 @@ def snapshot_tick(cursor):
  return cursor,{},code
 
 def main():
+ global API_UNREACHABLE,API_RETRY_AT,snapshot_cursor,PLAYER_UNAVAILABLE_LOGGED
  ROOT.mkdir(parents=True,exist_ok=True); STOP.unlink(missing_ok=True); PID.write_text(str(os.getpid()))
  last_snapshot=0; last_state=0; last_server_check=0; last_state_payload={}; failures=0; server_payload={}; inference_executor=concurrent.futures.ThreadPoolExecutor(max_workers=1); inference_future=None; pending_context=None; memory=load_json(MEMORY_FILE,{"summary":"Fresh start","openTasks":[],"nextStep":"Inspect game state","recentEvents":[],"recentChat":[],"pendingEvents":[],"pendingChat":[],"turn":0}); snapshot_cursor=load_json(SNAPSHOT_FILE,{}).get("snapshotId")
  log("START model="+MODEL+" gpu_endpoint="+OLLAMA+" keep_alive=forever_while_controller_active")
