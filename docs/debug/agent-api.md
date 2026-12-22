@@ -466,7 +466,7 @@ See [`docs/tooling.md`](../tooling.md) for the compact Python TTY client, one-sh
 - Chat messages are held for a 10 s aggregation window and emitted as one `chatBatch` event (single-message windows are also emitted after the window closes).
 - The mod retains ownership metadata for the latest 50 placed block positions; destruction of a known local-team block emits a HIGH `ourBlockDestroyed` event. Older/unknown positions do not receive invented ownership.
 - The event feed is bounded to 512 entries, orders HIGH before NORMAL before LOW, and drops lower-priority queued events before rejecting a higher-priority event.
-- Deduplication is keyed per threat/event key. First event is immediate; repeated events are suppressed with a 500 ms exponential interval, capped at 32 seconds. A new accepted event resets the suppression count.
+- Deduplication is keyed per threat/event key. First event is immediate; repeated events are suppressed with a 500 ms exponential interval, capped at 32 seconds. A new accepted event resets the suppression count. For scanned threats (enemyNearCore/fire/coreDamage), the dedup gate is cleared when the threat is no longer observed, so a later incident is immediate again.
 - The controller checks the event feed at 1 s intervals and at 250 ms after an urgent event. Periodic summary cadence is 15 s.
 - Build operations in survival use `build.queue.add`; `world.edit.place` is not a survival write path and returns `SURVIVAL_USE_QUEUE`.
 - No controller allowlist entry can send chat, run admin commands, edit processor source, or call direct world mutation operations.

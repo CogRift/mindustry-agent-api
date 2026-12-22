@@ -113,6 +113,7 @@ public final class AgentApiV1 {
     private final AgentWorkerDispatcher workers = new AgentWorkerDispatcher(8, 3);
     private double lastThreatScanTick;
     private final Map<Integer,Float> coreHealth = new HashMap<>();
+    private final Set<String> activeThreatKeys = new HashSet<>();
     private long blockChangeSequence;
     private final Map<String,SnapshotState> snapshots = new ConcurrentHashMap<>();
     private String lastAcknowledgedSnapshot;
@@ -1447,12 +1448,15 @@ public final class AgentApiV1 {
     private void scanCriticalThreats(){
         if(Vars.world==null||Vars.state==null||Vars.state.rules==null||Vars.player==null)return;
         double tick=Vars.state.tick; if(tick-lastThreatScanTick<30)return;lastThreatScanTick=tick;
+        Set<String> observed=new HashSet<>();
         for(Building core:Groups.build){if(core==null||!core.block.name.contains("core")||core.team!=Vars.player.team())continue;
-            Float old=coreHealth.put(core.id,core.health);if(old!=null&&core.health<old){Map<String,Object> e=AgentJson.object("type","coreDamage","block",core.block.name,"x",core.tileX(),"y",core.tileY(),"health",core.health,"previousHealth",old,"time",System.currentTimeMillis());publishAttention("coreDamage:"+core.id,e);}
-            float radius=30f*Vars.tilesize;for(Unit enemy:Groups.unit){if(enemy.team==core.team||enemy.dead()||enemy.dst2(core)>radius*radius)continue;Map<String,Object> e=AgentJson.object("type","enemyNearCore","unitType",enemy.type==null?"unknown":enemy.type.name,"teamId",enemy.team.id,"x",enemy.tileX(),"y",enemy.tileY(),"time",System.currentTimeMillis());publishAttention("enemyNearCore:"+core.id+":"+enemy.id,e);}
+            Float old=coreHealth.put(core.id,core.health);if(old!=null&&core.health<old){String key="coreDamage:"+core.id;Map<String,Object> e=AgentJson.object("type","coreDamage","block",core.block.name,"x",core.tileX(),"y",core.tileY(),"health",core.health,"previousHealth",old,"time",System.currentTimeMillis());publishAttention(key,e);observed.add(key);}
+            float radius=30f*Vars.tilesize;for(Unit enemy:Groups.unit){if(enemy.team==core.team||enemy.dead()||enemy.dst2(core)>radius*radius)continue;String key="enemyNearCore:"+core.id+":"+enemy.id;Map<String,Object> e=AgentJson.object("type","enemyNearCore","unitType",enemy.type==null?"unknown":enemy.type.name,"teamId",enemy.team.id,"x",enemy.tileX(),"y",enemy.tileY(),"time",System.currentTimeMillis());publishAttention(key,e);observed.add(key);}
             int minX=Math.max(0,core.tileX()-30),maxX=Math.min(Vars.world.width()-1,core.tileX()+30),minY=Math.max(0,core.tileY()-30),maxY=Math.min(Vars.world.height()-1,core.tileY()+30);
-            for(int y=minY;y<=maxY;y++)for(int x=minX;x<=maxX;x++){mindustry.world.Tile tile=Vars.world.tile(x,y);if(tile!=null&&tile.overlay()!=null&&tile.overlay().name.equals("fire")){Map<String,Object> e=AgentJson.object("type","fire","x",x,"y",y,"time",System.currentTimeMillis());publishAttention("fire:"+x+":"+y,e);}}
+            for(int y=minY;y<=maxY;y++)for(int x=minX;x<=maxX;x++){mindustry.world.Tile tile=Vars.world.tile(x,y);if(tile!=null&&tile.overlay()!=null&&tile.overlay().name.equals("fire")){String key="fire:"+x+":"+y;Map<String,Object> e=AgentJson.object("type","fire","x",x,"y",y,"time",System.currentTimeMillis());publishAttention(key,e);observed.add(key);}}
         }
+        for(String previous:activeThreatKeys)if(!observed.contains(previous))eventFeed.clear(previous);
+        activeThreatKeys.clear();activeThreatKeys.addAll(observed);
     }
     private void publishAttention(String key,Map<String,Object> event){synchronized(attentionHistory){attentionHistory.add(event);if(attentionHistory.size()>256)attentionHistory.remove(0);}eventFeed.publish(key,AgentEventFeed.Priority.HIGH,event,System.currentTimeMillis());}
     private Map<String,Object> eventFeedPoll(Map<String,Object> payload){int max=boundedInt(payload.get("limit"),64,1,256,"limit");List<Map<String,Object>> out=new ArrayList<>();for(AgentEventFeed.Entry e:eventFeed.drain(max))out.add(AgentJson.object("priority",e.priority().name().toLowerCase(Locale.ROOT),"sequence",e.sequence(),"time",e.time(),"key",e.key(),"event",e.payload()));return AgentJson.object("events",out,"remaining",eventFeed.size());}

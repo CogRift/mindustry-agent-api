@@ -16,6 +16,7 @@ public final class AgentEventFeed {
   queue.add(new Entry(priority,sequence.incrementAndGet(),now,key,Collections.unmodifiableMap(new LinkedHashMap<>(payload))));accepted++;
   gate.nextAllowedAt=now+Math.min(60000L,500L<<Math.min(gate.exponent,6));gate.exponent=Math.min(7,gate.exponent+1);gate.suppressed=0;return true;
  }
+ public synchronized void clear(String key){gates.remove(key);queue.removeIf(entry->entry.key().equals(key));}
  public synchronized Entry poll(){return queue.poll();}
  public synchronized List<Entry> drain(int max){List<Entry> out=new ArrayList<>();while(out.size()<max){Entry e=queue.poll();if(e==null)break;out.add(e);}return List.copyOf(out);}
  public synchronized Map<String,Object> summary(long now,long interval){if(now-lastSummaryAt<interval)return null;lastSummaryAt=now;return AgentJson.object("time",now,"queued",queue.size(),"accepted",accepted,"dropped",dropped,"dedupKeys",gates.size(),"suppressed",gates.values().stream().mapToLong(g->g.suppressed).sum());}
