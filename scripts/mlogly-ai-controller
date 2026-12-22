@@ -1,17 +1,44 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$HOME/.local/share/Mindustry/mods/mlogly-agent"
-SCRIPT="$(cd "$(dirname "$0")" && pwd)/mlogly-ai-controller.py"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+PYTHON_SCRIPT="$SCRIPT_DIR/mlogly-ai-controller.py"
+UNIT=mlogly-ai-controller.service
+OLLAMA_HOST="${OLLAMA_HOST:-http://127.0.0.1:11435}"
+MLOGLY_MODEL="${MLOGLY_MODEL:-qwen3.5:4b}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
 mkdir -p "$ROOT"
 case "${1:-status}" in
  start)
-  if [[ -s "$ROOT/ai-controller.pid" ]] && kill -0 "$(cat "$ROOT/ai-controller.pid")" 2>/dev/null; then echo "RUNNING pid=$(cat "$ROOT/ai-controller.pid")"; exit 0; fi
-  nohup setsid python3 "$SCRIPT" </dev/null >/dev/null 2>&1 & echo $! > "$ROOT/ai-controller.pid"
-  sleep 1; kill -0 "$(cat "$ROOT/ai-controller.pid")"; echo "STARTED pid=$(cat "$ROOT/ai-controller.pid")" ;;
+  if systemctl --user is-active --quiet "$UNIT"; then
+   echo "RUNNING pid=$(systemctl --user show -p MainPID --value "$UNIT")"
+   exit 0
+  fi
+  systemctl --user reset-failed "$UNIT" >/dev/null 2>&1 || true
+  systemd-run --user --unit=mlogly-ai-controller \
+   --property=Restart=on-failure --property=RestartSec=5 \
+   --property=KillSignal=SIGINT --property=TimeoutStopSec=15 \
+   --setenv="OLLAMA_HOST=$OLLAMA_HOST" \
+   --setenv="MLOGLY_MODEL=$MLOGLY_MODEL" \
+   --setenv="PATH=$PATH" \
+   /usr/bin/python3 "$PYTHON_SCRIPT"
+  sleep 1
+  if ! systemctl --user is-active --quiet "$UNIT"; then
+   systemctl --user status "$UNIT" --no-pager -l || true
+   exit 1
+  fi
+  echo "RUNNING pid=$(systemctl --user show -p MainPID --value "$UNIT")" ;;
  stop)
-  touch "$ROOT/ai-controller.stop"; if [[ -s "$ROOT/ai-controller.pid" ]]; then kill "$(cat "$ROOT/ai-controller.pid")" 2>/dev/null || true; fi; echo STOP_REQUESTED ;;
+  touch "$ROOT/ai-controller.stop"
+  systemctl --user stop "$UNIT" 2>/dev/null || true
+  echo STOPPED ;;
  status)
-  if [[ -s "$ROOT/ai-controller.pid" ]] && kill -0 "$(cat "$ROOT/ai-controller.pid")" 2>/dev/null; then echo "RUNNING pid=$(cat "$ROOT/ai-controller.pid")"; else echo STOPPED; fi
-  tail -n 20 "$ROOT/ai-controller.log" 2>/dev/null || true ;;
- *) echo "usage: $0 start|stop|status" >&2; exit 2 ;;
+  if systemctl --user is-active --quiet "$UNIT"; then
+   echo "RUNNING pid=$(systemctl --user show -p MainPID --value "$UNIT")"
+  else
+   echo STOPPED
+  fi
+  tail -n 30 "$ROOT/ai-controller.log" 2>/dev/null || true ;;
+ *) echo "usage: $0 start|status|stop" >&2; exit 2 ;;
 esac

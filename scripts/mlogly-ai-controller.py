@@ -3,7 +3,7 @@
 import json, os, pathlib, subprocess, time, urllib.request, urllib.error, uuid, sys
 ROOT=pathlib.Path.home()/".local/share/Mindustry/mods/mlogly-agent"
 LOG=ROOT/"ai-controller.log"; STOP=ROOT/"ai-controller.stop"; PID=ROOT/"ai-controller.pid"
-MODEL=os.getenv("MLOGLY_MODEL","qwen3.5:4b"); OLLAMA=os.getenv("OLLAMA_HOST","http://127.0.0.1:11434")
+MODEL=os.getenv("MLOGLY_MODEL","qwen3.5:4b"); OLLAMA=os.getenv("OLLAMA_HOST","http://127.0.0.1:11435")
 OPS=pathlib.Path("/tmp/ops.txt"); SUMMARY_SECONDS=15
 ALLOWED={"build.queue.add","build.queue.list","resources.core","player.list","world.query.blocksInRadius","worker.register","worker.pause","worker.resume","worker.stop","worker.remove","worker.report","worker.list","plan.list","plan.get","plan.restore","plan.pause","plan.resume","plan.activate"}
 SYSTEM='''You control a Mindustry base through Mlogly. Return ONLY JSON: {"reason":"...","actions":[{"op":"...","payload":{}}],"workerReports":[{"id":"...","status":"...","detail":"..."}]}. Never send chat. Never use admin, server, processor source, direct world edits, or any operation outside the allowlist. In survival use build.queue.add only. Keep actions bounded to at most 8 blocks per cycle. Use event urgency to prioritize defense. Workers are named persistent tasks; do not create duplicates. If data is insufficient, return no actions and explain why.'''
@@ -21,7 +21,7 @@ def tty(lines):
  return results
 
 def infer(context, system=SYSTEM):
- body=json.dumps({"model":MODEL,"stream":False,"format":"json","messages":[{"role":"system","content":system},{"role":"user","content":json.dumps(context,ensure_ascii=False)}]},ensure_ascii=False).encode()
+ body=json.dumps({"model":MODEL,"stream":False,"format":"json","think":False,"keep_alive":"10m","messages":[{"role":"system","content":system},{"role":"user","content":json.dumps(context,ensure_ascii=False)}]},ensure_ascii=False).encode()
  req=urllib.request.Request(OLLAMA+"/api/chat",data=body,headers={"Content-Type":"application/json"})
  with urllib.request.urlopen(req,timeout=90) as r: data=json.loads(r.read())
  return json.loads(data.get("message",{}).get("content","{}"))
