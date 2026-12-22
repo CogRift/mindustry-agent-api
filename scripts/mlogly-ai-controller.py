@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Persistent local Qwen controller. Agent API traffic is exclusively through agent-tty batch files."""
-import json, os, pathlib, subprocess, time, urllib.request, urllib.error, uuid, sys, re, concurrent.futures
+import json, os, pathlib, subprocess, time, threading, urllib.request, urllib.error, uuid, sys, re, concurrent.futures
 ROOT=pathlib.Path.home()/".local/share/Mindustry/mods/mlogly-agent"
 LOG=ROOT/"ai-controller.log"; STOP=ROOT/"ai-controller.stop"; PID=ROOT/"ai-controller.pid"; MEMORY_FILE=ROOT/"ai-memory.json"; SNAPSHOT_FILE=ROOT/"snapshot-cursor.json"
 MODEL=os.getenv("MLOGLY_MODEL","qwen3.5:4b"); OLLAMA=os.getenv("OLLAMA_HOST","http://127.0.0.1:11435")
 OPS=pathlib.Path("/tmp/ops.txt"); SUMMARY_SECONDS=15; SNAPSHOT_SECONDS=8; SERVER_CHECK_SECONDS=60; API_MIN_INTERVAL=1.05; LAST_API_CALL=0.0
-TARGET_SERVER_ID="15.204.51.206:30657"; AGENT_PLAYER_NAME="MloglyAgent"; SERVER_SESSION_FILE=ROOT/"server-session.json"
+TARGET_SERVER_ID="31.76.108.228:6003"; AGENT_PLAYER_NAME="MloglyAgent"; SERVER_SESSION_FILE=ROOT/"server-session.json"
 ALLOWED={"build.queue.add","build.queue.list","resources.core","player.list","world.query.blocksInRadius","worker.register","worker.pause","worker.resume","worker.stop","worker.remove","worker.report","worker.list","plan.list","plan.get","plan.save","plan.restore","plan.pause","plan.resume","plan.activate","chat.send"}
-SYSTEM='''You are the persistent Mindustry agent controlled by Mlogly. You are an action-taking game agent, not a passive narrator. Every cycle inspect supplied live events, current state, durable memory and runnable worker tasks. Return compact JSON only with exactly these fields: {"memory":"short durable state, decisions, open tasks and next step (max 600 chars)","actions":[{"op":"...","payload":{}}],"workerReports":[{"id":"...","status":"...","detail":"..."}]}. Use only supplied observations and allowlisted operations; never invent game events, players, blocks, coordinates or results. Choose a safe useful operation when state/task warrants it; do not wait for a player for read-only inspection, worker reports or named-plan storage. If MloglyAgent is absent, never submit build.queue.add or plan.restore. At most 4 actions and 8 blocks per build action. Never send chat; chat.send is prohibited. Never use admin, server lifecycle, processor source or direct world edits. In survival, construction must use build.queue.add. Do not duplicate persistent workers or delete stored plans. Return one workerReports entry for each runnable worker with its finding or blocked/waiting condition. Ignore resource snapshots and NOT_COLLECTED metadata as actionable events. If no safe operation is warranted, return actions:[] and explain why in memory.'''
+SYSTEM='''Primary goal: develop and maintain a safe, productive Mindustry base on the selected server. Every cycle inspect core resources, nearby ore, existing defenses, active plans, build queue, worker findings and recent events; choose a concrete safe next step rather than waiting for events. You are the persistent Mindustry agent controlled by Mlogly. You are an action-taking game agent, not a passive narrator. Every cycle inspect supplied live events, current state, durable memory and runnable worker tasks. Return compact JSON only with exactly these fields: {"memory":"short durable state, decisions, open tasks and next step (max 600 chars)","actions":[{"op":"...","payload":{}}],"workerReports":[{"id":"...","status":"...","detail":"..."}]}. Use only supplied observations and allowlisted operations; never invent game events, players, blocks, coordinates or results. Choose a safe useful operation when state/task warrants it; do not wait for a player for read-only inspection, worker reports or named-plan storage. If MloglyAgent is absent, never submit build.queue.add or plan.restore. At most 4 actions and 8 blocks per build action. Never send chat; chat.send is prohibited. Never use admin, server lifecycle, processor source or direct world edits. In survival, construction must use build.queue.add. Do not duplicate persistent workers or delete stored plans. Return one workerReports entry for each runnable worker with its finding or blocked/waiting condition. Ignore resource snapshots and NOT_COLLECTED metadata as actionable events. If no safe operation is warranted, return actions:[] and explain why in memory.'''
 
 OUTPUT_SCHEMA={
  "type":"object",
@@ -225,6 +225,13 @@ def ollama_keepalive(seconds):
  req=urllib.request.Request(OLLAMA+"/api/generate",data=body,headers={"Content-Type":"application/json"})
  with urllib.request.urlopen(req,timeout=90) as r: return json.loads(r.read())
 
+def keepalive_background():
+ try:
+  ollama_keepalive(-1)
+  log("MODEL_PINNED keep_alive=Forever")
+ except Exception as e:
+  log("MODEL_KEEPALIVE_ERROR "+type(e).__name__+": "+str(e)[:240])
+
 def server_state():
  rows=tty(['raw servers.list {}'])
  payload=rows[0].get("payload",{}) if rows else {}
@@ -276,14 +283,20 @@ def main():
  last_snapshot=0; last_state=0; last_server_check=0; last_state_payload={}; failures=0; server_payload={}; inference_executor=concurrent.futures.ThreadPoolExecutor(max_workers=1); inference_future=None; pending_context=None; memory=load_json(MEMORY_FILE,{"summary":"Fresh start","openTasks":[],"nextStep":"Inspect game state","recentEvents":[],"recentChat":[],"pendingEvents":[],"pendingChat":[],"turn":0}); snapshot_cursor=load_json(SNAPSHOT_FILE,{}).get("snapshotId")
  log("START model="+MODEL+" gpu_endpoint="+OLLAMA+" keep_alive=forever_while_controller_active")
  try:
-  ollama_keepalive(-1)
-  log("MODEL_PINNED keep_alive=Forever")
+  server_payload={}; last_server_check=0.0
+  try:
+   server_payload=server_state()
+   last_server_check=time.monotonic()
+   log("STARTUP_SERVER_CHECK target="+TARGET_SERVER_ID+" complete")
+  except Exception as e:
+   log_classified("STARTUP_SERVER_SWITCH_PENDING",type(e).__name__+": "+str(e)[:240],interval=30)
+  threading.Thread(target=keepalive_background,name="mlogly-model-keepalive",daemon=True).start()
+  log("MODEL_KEEPALIVE_BACKGROUND started; controller loop is not blocked")
   try:
    snapshot_cursor=bootstrap_snapshot("controller-start")
   except ApiUnavailable as e:
    log_classified("STARTUP_API_UNAVAILABLE",str(e),interval=60)
    API_UNREACHABLE=True; API_RETRY_AT=time.monotonic()+10.0
-  server_payload={}; last_server_check=0.0
   while not STOP.exists():
    try:
     now=time.monotonic()
@@ -363,11 +376,13 @@ def main():
        if queue_rows and queue_rows[0].get("status")=="ok": last_state_payload["build.queue.status"]=queue_rows[0].get("payload",{})
      fresh_chat=memory.get("pendingChat",[])[-10:]
      context={
+      "goal":"Develop the base safely: use live core resources, nearby ore, defenses, active plans and worker findings; queue only verified safe tasks. If resources are saturated or a route is blocked, report the measured reason instead of inventing a build.",
       "events":[compact_event(x) for x in ([e for e in memory.get("pendingEvents",[]) if actionable_event(e)][-8:]+[e for e in event_payload.get("events",[])[-2:] if isinstance(e,dict) and e.get("status")!="NOT_COLLECTED"])],
       "snapshot":[],
       "resources":compact_value(last_state_payload.get("resources.core",{}),700),
       "players":{"players":[{k:p.get(k) for k in ("id","name","team","x","y","health","dead","unitId")} for p in last_state_payload.get("player.list",{}).get("players",[])[:5]]},
       "workers":{"runnable":[{k:w.get(k) for k in ("id","task","priority","persistent")} for w in last_state_payload.get("worker.list",{}).get("runnable",[])[:4]]},
+      "workerFindings":compact_value(last_state_payload.get("worker.list",{}).get("reports",[])[-6:],1400),
       "plans":compact_value(last_state_payload.get("plan.list",{}),700),
       "building":compact_value(last_state_payload.get("build.queue.status",{}),700),
       "chat":[compact_event({"type":"chat","data":x}) for x in fresh_chat[-5:]],
