@@ -66,3 +66,12 @@ Live verification | Bootstrap: meta.delta:null, bootstrapRequired:true and boots
 5. Exercise `plan.save/list/get/pause/resume/activate/restore/delete` on a sandbox build plan; verify original coordinates are retained.
 6. Exercise worker register/limit/pause/resume/stop/report/list and verify reports remain internal (no game chat).
 7. Verify no chat output from the controller.
+
+## Live verification — runtime session
+
+- Agent API is reachable on the running Mindustry v8 build 160.5 process; `ping` reports `alive:true`. A single `snapfull` completed the initial bootstrap.
+- `world.query.worldSnapshot` and `world.query.tile` returned live tile data with the documented tile shape. `resources.core`, `event.feed.poll`, and `event.feed.summary` returned valid responses; the sampled event feed was empty, so no threat event is claimed as observed.
+- `player.list` returned an empty player collection while the world query and core-resource query were available. Local/remote authorship, build/destroy attribution, and survival restore therefore remain `LIVE_VERIFY_PENDING`; no actor is inferred or substituted.
+- Named-plan live lifecycle verified: save, list, get, pause, resume, activate, and delete returned successful responses. Stored block coordinates, rotations, and types round-tripped through `get`. Restore remains `LIVE_VERIFY_PENDING` because there is no local player/builder in the current API player collection; no build was submitted for this probe.
+- Three persistent workers registered successfully. Pause/resume, stop, and worker report/list paths returned their documented states; a stopped worker rejects resume with `WORKER_STOPPED`. Worker registry and reports survived a controller stop/start cycle and were returned from the persistent `workers.json` store. The scheduler exposes at most three runnable workers; no chat operation is in the controller allowlist. The first Qwen inference timed out on CPU; the controller was restarted and is running again, but a successful autonomous inference cycle is not yet confirmed.
+- Live fire, core damage, enemy-near-core, and critical-block-destruction scenarios were not safely reproducible in this session and remain `LIVE_VERIFY_PENDING`. `processorNotifications`, `reactorNoCooling`, `playerDamage`, and precise destruction cause remain `NOT_COLLECTED`.
