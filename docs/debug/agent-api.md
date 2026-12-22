@@ -455,3 +455,52 @@ See [`docs/tooling.md`](../tooling.md) for the compact Python TTY client, one-sh
 - `player.respawn`: partial/deferred. The live-player guard returns `PLAYER_NOT_DEAD`; successful respawn and explicit `coreBlock` binding remain unverified because no safe supported damage/kill operation is available in this test session.
 - `player.damage`: live read-only check passed; repeated calls did not apply damage. `lastDamage` and `sourceType` currently return `null` because attribution is not implemented.
 - Stage 5 live discovery: when the player controls a turret, `player.unit()` is a Player-controlled unit. `unit.control` executes its action but response serialization failed because `unitDescriptor` called `Unit.command()`; `isCommandable()` alone is not a sufficient guard for this controller. `unitDescriptor`, `unit.command` and `unit.enemyCommands` now require `unit.controller() instanceof CommandAI`. Live re-verification requires loading the updated mod.
+
+
+# Agent API: event-driven AI contract
+
+## Response and observation invariants
+
+- Ordinary successful API responses do not embed `meta.delta` or advance snapshot cursors. Full snapshots are explicit and must be requested with `snapshot.create` / `agent-tty snapfull`.
+- The AI controller polls `event.feed.poll` and `event.feed.summary`; it does not request full snapshots in its steady-state loop.
+- Chat messages are held for a 10 s aggregation window and emitted as one `chatBatch` event (single-message windows are also emitted after the window closes).
+- The mod retains ownership metadata for the latest 50 placed block positions; destruction of a known local-team block emits a HIGH `ourBlockDestroyed` event. Older/unknown positions do not receive invented ownership.
+- The event feed is bounded to 512 entries, orders HIGH before NORMAL before LOW, and drops lower-priority queued events before rejecting a higher-priority event.
+- Deduplication is keyed per threat/event key. First event is immediate; repeated events are suppressed with a 500 ms exponential interval, capped at 32 seconds. A new accepted event resets the suppression count.
+- The controller checks the event feed at 1 s intervals and at 250 ms after an urgent event. Periodic summary cadence is 15 s.
+- Build operations in survival use `build.queue.add`; `world.edit.place` is not a survival write path and returns `SURVIVAL_USE_QUEUE`.
+- No controller allowlist entry can send chat, run admin commands, edit processor source, or call direct world mutation operations.
+
+## Block attribution
+
+- `BlockBuildBeginEvent` / `BlockBuildEndEvent` expose the initiating `Unit` and `Team`; those are recorded as `byType=unit` with the event team.
+- A player ID is only recorded when the event unit can be matched to a live `Player.unit()` reference. The local-player flag is true only for an exact match to `Vars.player`.
+- `BlockDestroyEvent` alone does not expose an actor. It is recorded with `byPlayerId=null`, `byType=unknown`, `isLocalPlayer=false`; the local player is never substituted as author.
+- This provider does not claim to attribute remote player-controlled units unless Mindustry exposes a matching live `Player.unit()` reference.
+- `teamId` is the event team when available, otherwise `-1`.
+
+## Attention coverage
+
+Collected:
+- `blockDestroyed` for critical block-name classes (core/reactor/turret), with `reason=enemyHit` only when a matched event actor (unit/player) belongs to a non-local team; otherwise `reason=unknown`. Mindustry does not expose a causal proof for fire/explosion through this event path.
+- `coreDamage` from sampled allied core health decreases.
+- `enemyNearCore` from enemy units inside the 30-tile core radius.
+- `fire` from fire overlay tiles inside the 30-tile core scan region.
+
+NOT_COLLECTED (Mindustry v160.5 public event/API limitations; no synthetic empty events are emitted):
+- `reactorNoCooling`: no stable public event for reactor cooling failure is exposed by this provider; heat/liquid simulation state is not currently instrumented.
+- `playerDamage`: no stable player-damage event attribution path is currently wired into the provider.
+- Exact destruction cause (`enemyHit` vs `fire` vs `explosion`): `BlockDestroyEvent` has a tile only; causal source is not part of the event payload. The `reason` value is only attributed when an actor team is available; fire/explosion cause is not inferred.
+- `processorNotifications`: no stable public hook is exposed for processor `print`/`message` output. Native processor execution is not patched or bytecode-instrumented.
+
+## Named plans
+
+`plan.save` stores a named block list `{x,y,type,rotation,config}` with metadata in `named-plans.json`, outside snapshot state. `plan.list/get/delete/pause/resume/activate` manage the store. `plan.restore` submits saved positions through `build.queue.add` in survival and `world.edit.place` in sandbox. Survival restore requires a live local builder unit. The plan is not a schematic and retains original world coordinates.
+
+## Worker dispatcher
+
+The provider holds up to 8 named workers and advertises at most 3 runnable per scheduling query. Workers have priority, persistent flag, RUNNING/PAUSED/STOPPED state and bounded 200-entry reports. The dispatcher is a task registry; Qwen performs worker reasoning and emits reports through the controller. It does not create independent OS processes or separate LLM contexts.
+
+## Controller
+
+`scripts/mlogly-ai-controller start|status|stop` runs a local Qwen 4B loop. API traffic is sent only through `agent-tty --batch < /tmp/ops.txt`. Ollama traffic is local at `127.0.0.1:11434`. The controller allowlist is read-only plus `build.queue.add`, plan lifecycle, and worker lifecycle/report operations. Each build action is capped at 8 blocks per inference cycle. Chat operations are excluded.

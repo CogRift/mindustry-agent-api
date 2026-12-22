@@ -26,10 +26,8 @@ class AgentApiV1Test {
         assertEquals(200, ping.httpStatus());
         assertEquals("ok", ping.body().get("status"));
         Map<?, ?> pingMeta = (Map<?, ?>) ping.body().get("meta");
-        assertTrue(pingMeta.containsKey("delta"));
-        assertNull(pingMeta.get("delta"));
-        assertEquals(Boolean.TRUE, pingMeta.get("bootstrapRequired"));
-        assertEquals("call snapshot.create with includeFull:true to initialize cursor", pingMeta.get("bootstrapHint"));
+        assertFalse(pingMeta.containsKey("delta"));
+        assertFalse(pingMeta.containsKey("bootstrapRequired"));
         Map<?, ?> pingPayload = (Map<?, ?>) ping.body().get("payload");
         assertEquals(Boolean.TRUE, pingPayload.get("alive"));
 
@@ -71,7 +69,7 @@ class AgentApiV1Test {
         assertEquals(AgentOperationSchemaCatalog.VERSION, payload.get("operationSchemaVersion"));
         assertEquals(AgentOperationSchemaCatalog.revision(), payload.get("operationSchemaRevision"));
         Map<?, ?> schemas = (Map<?, ?>) payload.get("operationSchemas");
-        assertEquals(143, schemas.size());
+        assertEquals(160, schemas.size());
         assertTrue(schemas.containsKey("ui.activityPanel.enable"));
         assertTrue(schemas.containsKey("ui.activityPanel.getLog"));
         assertTrue(schemas.containsKey("editor.map.new"));
@@ -224,13 +222,11 @@ class AgentApiV1Test {
     }
 
     @Test
-    void everySuccessfulResponseCarriesDeltaOrExplicitBootstrapAndErrorsDoNot() {
-        AgentApiV1.Response bootstrap = call("core.ping", Map.of(), Map.of());
-        Map<?, ?> bootstrapMeta = (Map<?, ?>) bootstrap.body().get("meta");
-        assertTrue(bootstrapMeta.containsKey("delta"));
-        assertNull(bootstrapMeta.get("delta"));
-        assertEquals(Boolean.TRUE, bootstrapMeta.get("bootstrapRequired"));
-
+    void ordinaryResponsesDoNotCarryAutomaticDeltaSnapshots() {
+        AgentApiV1.Response response = call("core.ping", Map.of(), Map.of());
+        Map<?, ?> meta = (Map<?, ?>) response.body().get("meta");
+        assertFalse(meta.containsKey("delta"));
+        assertFalse(meta.containsKey("bootstrapRequired"));
         AgentApiV1.Response error = call("core.unknown", Map.of(), Map.of());
         Map<?, ?> errorMeta = (Map<?, ?>) error.body().get("meta");
         assertFalse(errorMeta.containsKey("delta"));
@@ -238,26 +234,15 @@ class AgentApiV1Test {
     }
 
     @Test
-    void fullSnapshotInitializesCursorAndSubsequentResponsesReturnFilteredDelta() {
+    void fullSnapshotIsExplicitAndOrdinaryResponsesDoNotAdvanceIt() {
         Map<String,Object> fullPayload = api.createSnapshot(
             Map.of("includeFull", true, "categories", java.util.List.of("messages", "blockChanges", "chat")), false);
         assertEquals(Boolean.TRUE, fullPayload.get("includeFull"));
-        String since = String.valueOf(fullPayload.get("snapshotId"));
-        assertFalse(since.isBlank());
-        assertFalse(((Map<?, ?>) fullPayload.get("deltas")).isEmpty());
-
-        AgentApiV1.Response next = call("core.ping", Map.of(),
-            Map.of("since", since, "events", java.util.List.of("blockChanges")));
-        assertEquals(200, next.httpStatus(), AgentJson.stringify(next.body()));
+        assertFalse(String.valueOf(fullPayload.get("snapshotId")).isBlank());
+        AgentApiV1.Response next = call("core.ping", Map.of(), Map.of());
+        assertEquals(200, next.httpStatus());
         Map<?, ?> meta = (Map<?, ?>) next.body().get("meta");
-        Map<?, ?> delta = (Map<?, ?>) meta.get("delta");
-        assertEquals(since, delta.get("since"));
-        assertNotNull(delta.get("snapshotId"));
-        assertNotEquals(since, delta.get("snapshotId"));
-        assertEquals(java.util.List.of(), delta.get("events"));
-        assertEquals(Map.of(), delta.get("tags"));
-        assertEquals(java.util.List.of(), delta.get("chat"));
-        assertEquals(Boolean.FALSE, delta.get("bootstrapRequired"));
+        assertFalse(meta.containsKey("delta"));
     }
 
     @Test
@@ -308,6 +293,23 @@ class AgentApiV1Test {
         assertEquals("conveyor", event.get("newType"));
         Map<?,?> tags = (Map<?,?>) delta.get("tags");
         assertEquals(1, ((java.util.List<?>) tags.get("blocks-test")).size());
+    }
+
+    @Test
+    void blockEventsNeverInventLocalActorAndCriticalBlocksReachAttentionFeed() {
+        api.recordBlockChange(12, 34, "placed", null, "core-shard");
+        Map<String,Object> full = api.createSnapshot(Map.of("includeFull", true,
+            "categories", java.util.List.of("blockChanges", "attention", "processorNotifications")), false);
+        Map<?,?> deltas = (Map<?,?>) full.get("deltas");
+        java.util.List<?> blocks = (java.util.List<?>) deltas.get("blockChanges");
+        Map<?,?> placed = (Map<?,?>) blocks.get(0);
+        assertNull(placed.get("byPlayerId"));
+        assertEquals("unknown", placed.get("byType"));
+        assertEquals(Boolean.FALSE, placed.get("isLocalPlayer"));
+        assertEquals(Boolean.FALSE, placed.get("isOurBlock"));
+        assertEquals(-1, placed.get("teamId"));
+        Map<?,?> processor = (Map<?,?>) deltas.get("processorNotifications");
+        assertEquals("NOT_COLLECTED", processor.get("status"));
     }
 
     @Test

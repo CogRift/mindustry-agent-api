@@ -103,7 +103,16 @@ public final class AgentApiV1 {
     private volatile boolean chatTyping;
     private volatile long chatTypingUntil;
     private final List<Map<String,Object>> blockChangeHistory = new ArrayList<>();
-    private final Map<Integer,String> pendingBlockDestructions = new HashMap<>();
+    private final Map<Integer,PendingBlockChange> pendingBlockDestructions = new HashMap<>();
+    private final LinkedHashMap<String,Map<String,Object>> recentBlockOwners = new LinkedHashMap<>();
+    private final List<Map<String,Object>> pendingChatFeed = new ArrayList<>();
+    private long chatFeedWindowStarted;
+    private final AgentEventFeed eventFeed = new AgentEventFeed(512);
+    private final List<Map<String,Object>> attentionHistory = new ArrayList<>();
+    private final NamedPlanStore namedPlans;
+    private final AgentWorkerDispatcher workers = new AgentWorkerDispatcher(8, 3);
+    private double lastThreatScanTick;
+    private final Map<Integer,Float> coreHealth = new HashMap<>();
     private long blockChangeSequence;
     private final Map<String,SnapshotState> snapshots = new ConcurrentHashMap<>();
     private String lastAcknowledgedSnapshot;
@@ -132,28 +141,32 @@ public final class AgentApiV1 {
         this.sessions = sessions;
         this.webSocketUrl = webSocketUrl;
         this.operations = new AgentOperationStore(operationJournalFile);
+        Path planFile = operationJournalFile == null ? Path.of(System.getProperty("user.home"), ".local/share/Mindustry/mods/mlogly-agent/plans.json") : operationJournalFile.resolveSibling("named-plans.json");
+        this.namedPlans = new NamedPlanStore(planFile);
         Events.on(PlayerChatEvent.class, event -> recordIncomingChatMessage(event.player, event.message));
         Events.on(BlockBuildBeginEvent.class, event -> {
             if (event.breaking && event.tile != null) {
                 String oldType = event.tile.build instanceof mindustry.world.blocks.ConstructBlock.ConstructBuild construct
                     && construct.current != null ? construct.current.name : event.tile.block().name;
-                pendingBlockDestructions.put(event.tile.pos(), oldType);
+                pendingBlockDestructions.put(event.tile.pos(), new PendingBlockChange(oldType, event.unit, event.team));
             }
         });
         Events.on(BlockBuildEndEvent.class, event -> {
             if (event.tile == null) return;
             if (event.breaking) {
-                String oldType = pendingBlockDestructions.remove(event.tile.pos());
-                recordBlockChange(event.tile.x, event.tile.y, "destroyed", oldType, null);
+                PendingBlockChange origin = pendingBlockDestructions.remove(event.tile.pos());
+                recordBlockChange(event.tile.x, event.tile.y, "destroyed", origin == null ? null : origin.oldType, null, origin == null ? null : origin.unit, origin == null ? event.team : origin.team);
             } else {
-                recordBlockChange(event.tile.x, event.tile.y, "placed", null, event.tile.block().name);
+                recordBlockChange(event.tile.x, event.tile.y, "placed", null, event.tile.block().name, event.unit, event.team);
             }
         });
         Events.on(BlockDestroyEvent.class, event -> {
             if (event.tile != null)
-                recordBlockChange(event.tile.x, event.tile.y, "destroyed", event.tile.block().name, null);
+                recordBlockChange(event.tile.x, event.tile.y, "destroyed", event.tile.block().name, null, null, event.tile.build == null ? null : event.tile.build.team);
         });
         Events.run(Trigger.update, this::updatePlayerMovement);
+        Events.run(Trigger.update, this::scanCriticalThreats);
+        Events.run(Trigger.update, this::flushChatFeed);
     }
 
     public List<Map<String, Object>> commandDescriptors() {
@@ -382,6 +395,23 @@ public final class AgentApiV1 {
             case "build.queue.pause" -> setBuildPlanPaused(true);
             case "build.queue.resume" -> setBuildPlanPaused(false);
             case "build.queue.status" -> buildQueueStatus();
+            case "event.feed.poll" -> eventFeedPoll(payload);
+            case "event.feed.summary" -> AgentJson.object("summary", eventFeed.summary(System.currentTimeMillis(), boundedInt(payload.get("intervalMs"), 10000, 1000, 300000, "intervalMs")));
+            case "plan.save" -> namedPlans.save(requiredText(payload.get("name"), "name"), mapList(payload.get("blocks")), stringList(payload.get("tags")));
+            case "plan.list" -> AgentJson.object("plans", namedPlans.list(), "active", namedPlans.active());
+            case "plan.get" -> namedPlans.get(requiredText(payload.get("name"), "name"));
+            case "plan.delete" -> AgentJson.object("deleted", namedPlans.delete(requiredText(payload.get("name"), "name")));
+            case "plan.pause" -> namedPlans.pause(requiredText(payload.get("name"), "name"), true);
+            case "plan.resume" -> namedPlans.pause(requiredText(payload.get("name"), "name"), false);
+            case "plan.activate" -> namedPlans.activate(requiredText(payload.get("name"), "name"));
+            case "plan.restore" -> restoreNamedPlan(payload);
+            case "worker.register" -> workers.register(requiredText(payload.get("id"), "id"), requiredText(payload.get("task"), "task"), boundedInt(payload.get("priority"), 50, 0, 100, "priority"), Boolean.TRUE.equals(payload.get("persistent")));
+            case "worker.list" -> AgentJson.object("workers", workers.list(), "runnable", workers.runnable(3), "reports", workers.reports(50));
+            case "worker.pause" -> workers.pause(requiredText(payload.get("id"), "id"));
+            case "worker.resume" -> workers.resume(requiredText(payload.get("id"), "id"));
+            case "worker.stop" -> workers.stop(requiredText(payload.get("id"), "id"));
+            case "worker.remove" -> AgentJson.object("removed", workers.remove(requiredText(payload.get("id"), "id")));
+            case "worker.report" -> workers.report(requiredText(payload.get("id"), "id"), requiredText(payload.get("status"), "status"), optionalText(payload.get("detail")));
             case "build.queue.preview" -> buildQueuePreview(payload);
             case "snapshot.create" -> createSnapshot(payload);
             case "tags.register" -> registerSnapshotTag(payload);
@@ -674,7 +704,8 @@ public final class AgentApiV1 {
             case "playerChanges" -> deltas.put(category,computePlayerChanges(previous,players));
             case "resources" -> deltas.put(category,allResources(Map.of()).get("cores"));
             case "displays" -> deltas.put(category,changedDisplayMetadata(previous==null?null:previous.deltas.get("displays"),displayState));
-            case "attention", "processorNotifications" -> deltas.put(category,List.of());
+            case "attention" -> { synchronized(attentionHistory){ deltas.put(category, attentionHistory.stream().filter(e -> ((Number)e.get("time")).longValue() > sinceTime).toList()); } }
+            case "processorNotifications" -> deltas.put(category, AgentJson.object("status", "NOT_COLLECTED", "reason", "Mindustry v160.5 exposes no stable public hook for LogicDisplay/MessageBlock processor print output; native LExecutor internals are not instrumented."));
             default -> throw new ApiException("INVALID_CATEGORY","Unsupported snapshot category: "+category,400,false);
         }}
         Map<String,Object> storedState=new LinkedHashMap<>(deltas); storedState.put("displays",displayState);
@@ -815,7 +846,7 @@ public final class AgentApiV1 {
     private List<Map<String,Object>> snapshotDisplays(){List<Map<String,Object>>result=new ArrayList<>();if(Vars.world==null)return result;for(int y=0;y<Vars.world.height();y++)for(int x=0;x<Vars.world.width();x++){mindustry.world.Tile tile=Vars.world.tile(x,y);if(tile==null||!(tile.build instanceof mindustry.world.blocks.logic.LogicDisplay.LogicDisplayBuild display))continue;int width=display.buffer==null?0:display.buffer.getWidth(),height=display.buffer==null?0:display.buffer.getHeight();result.add(AgentJson.object("x",x,"y",y,"type",tile.block().name,"width",width,"height",height,"changed",false,"lastFlushTick",null,"coordinateSystem","bottom-left-origin, y-up"));}return result;}
     private Map<String,Object> snapshotPlayerChanges(Map<String,Object>payload){SnapshotState state=requireSnapshot(payload);int playerId=requiredInt(payload.get("playerId"),"playerId");Map<String,Object>changes=new LinkedHashMap<>();Object raw=state.deltas.get("playerChanges");if(raw instanceof List<?> list)for(Object value:list){Map<String,Object>entry=mapOrEmpty(value);if(entry.get("playerId") instanceof Number n&&n.intValue()==playerId)changes.putAll(mapOrEmpty(entry.get("changes")));}return AgentJson.object("playerId",playerId,"changes",changes);}
     private Map<String,Object> acknowledgeSnapshot(Map<String,Object>payload){String id=requiredText(payload.get("snapshotId"),"snapshotId");if(!snapshots.containsKey(id))throw new ApiException("SNAPSHOT_NOT_FOUND","Snapshot id is unknown",404,false);lastAcknowledgedSnapshot=id;return AgentJson.object("ok",true);}
-    private Map<String,Object> snapshotCategories(){return AgentJson.object("categories",List.of(AgentJson.object("name","messages","description","Chat and system messages","supportsDetailPerPlayer",false),AgentJson.object("name","processorNotifications","description","Processor print/message notifications (not yet captured)","supportsDetailPerPlayer",false),AgentJson.object("name","blockChanges","description","Completed block placement and destruction events","supportsDetailPerPlayer",true),AgentJson.object("name","attention","description","Damage/fire/reactor attention events (not yet captured)","supportsDetailPerPlayer",false),AgentJson.object("name","playerChanges","description","Player state deltas","supportsDetailPerPlayer",true),AgentJson.object("name","chat","description","Chat event history","supportsDetailPerPlayer",false),AgentJson.object("name","resources","description","Per-core resource snapshot","supportsDetailPerPlayer",false),AgentJson.object("name","displays","description","Display metadata with Mindustry coordinate system","supportsDetailPerPlayer",false)));}
+    private Map<String,Object> snapshotCategories(){return AgentJson.object("categories",List.of(AgentJson.object("name","messages","description","Chat and system messages","supportsDetailPerPlayer",false),AgentJson.object("name","processorNotifications","description","NOT_COLLECTED: no stable public processor output hook in Mindustry v160.5","supportsDetailPerPlayer",false),AgentJson.object("name","blockChanges","description","Completed block placement and destruction events","supportsDetailPerPlayer",true),AgentJson.object("name","attention","description","Collected: coreDamage, enemyNearCore, fire and critical blockDestroyed; other attention types are NOT_COLLECTED","supportsDetailPerPlayer",false),AgentJson.object("name","playerChanges","description","Player state deltas","supportsDetailPerPlayer",true),AgentJson.object("name","chat","description","Chat event history","supportsDetailPerPlayer",false),AgentJson.object("name","resources","description","Per-core resource snapshot","supportsDetailPerPlayer",false),AgentJson.object("name","displays","description","Display metadata with Mindustry coordinate system","supportsDetailPerPlayer",false)));}
     private Map<String,Object> snapshotAttentionDetail(Map<String,Object>payload){SnapshotState state=requireSnapshot(payload);String category=requiredText(payload.get("category"),"category");Object details=state.deltas.get(category);if(details==null)throw new ApiException("CATEGORY_NOT_IN_SNAPSHOT","Category was not requested in this snapshot",404,false);return AgentJson.object("details",details);}
     private SnapshotState requireSnapshot(Map<String,Object>payload){String id=requiredText(payload.get("snapshotId"),"snapshotId");SnapshotState state=snapshots.get(id);if(state==null)throw new ApiException("SNAPSHOT_NOT_FOUND","Snapshot id is unknown or expired",404,false);return state;}
     private static final class SnapshotState{final long createdAt;final long chatSequence;final long blockSequence;final Map<String,Object>deltas;final Map<Integer,Map<String,Object>>playerStates;SnapshotState(long createdAt,long chatSequence,long blockSequence,Map<String,Object>deltas,Map<Integer,Map<String,Object>>playerStates){this.createdAt=createdAt;this.chatSequence=chatSequence;this.blockSequence=blockSequence;this.deltas=deltas;this.playerStates=playerStates;}}
@@ -1097,12 +1128,14 @@ public final class AgentApiV1 {
                 "team", team, "teamId", player == null ? null : player.team().id,
                 "text", message, "isAdmin", admin);
             chatHistory.add(entry);
+            synchronized(pendingChatFeed){ if(pendingChatFeed.isEmpty())chatFeedWindowStarted=System.currentTimeMillis(); pendingChatFeed.add(new LinkedHashMap<>(entry)); }
         }
         return id;
     }
 
     private Map<String,Object> chatMessages(Map<String,Object>payload){long since=payload.get("since") instanceof Number n?n.longValue():0L;int limit=boundedInt(payload.get("limit"),100,1,500,"limit");boolean teamOnly=Boolean.TRUE.equals(payload.get("team"));int team=Vars.player==null?-1:Vars.player.team().id;List<Map<String,Object>>result=new ArrayList<>();synchronized(chatHistory){for(Map<String,Object>entry:chatHistory){long time=((Number)entry.get("time")).longValue();if(time<since)continue;if(teamOnly&&(!Boolean.TRUE.equals(entry.get("team"))||!Integer.valueOf(team).equals(entry.get("teamId"))))continue;result.add(entry);}}if(result.size()>limit)return AgentJson.object("messages",List.copyOf(result.subList(result.size()-limit,result.size())));return AgentJson.object("messages",result);}
 
+    private void flushChatFeed(){long now=System.currentTimeMillis();List<Map<String,Object>> batch; synchronized(pendingChatFeed){if(pendingChatFeed.isEmpty()||now-chatFeedWindowStarted<10000)return;batch=List.copyOf(pendingChatFeed);pendingChatFeed.clear();chatFeedWindowStarted=0;}Map<String,Object> event=AgentJson.object("type","chatBatch","count",batch.size(),"messages",batch,"time",now);eventFeed.publish("chat-window:"+(now/10000),AgentEventFeed.Priority.NORMAL,event,now);}
     private Map<String,Object> placeLine(Map<String,Object> payload){
         Map<String,Object>a=mapOrEmpty(payload.get("start")),b=mapOrEmpty(payload.get("end"));
         int x1=requiredInt(a.get("x"),"start.x"),y1=requiredInt(a.get("y"),"start.y"),x2=requiredInt(b.get("x"),"end.x"),y2=requiredInt(b.get("y"),"end.y");
@@ -1388,7 +1421,43 @@ public final class AgentApiV1 {
         return AgentJson.object("previewId",null,"placed",placed,"destroyed",destroyed,"modified",modified,"failed",failed,"syncState","pending");
     }
 
-    void recordBlockChange(int x,int y,String change,String oldType,String newType){synchronized(blockChangeHistory){long sequence=++blockChangeSequence;Map<String,Object>entry=AgentJson.object("time",System.currentTimeMillis(),"sequence",sequence,"x",x,"y",y,"change",change,"type",oldType,"newType",newType,"byPlayerId",Vars.player==null?null:Vars.player.id());blockChangeHistory.add(entry);}}
+    void recordBlockChange(int x,int y,String change,String oldType,String newType){ recordBlockChange(x,y,change,oldType,newType,null,null); }
+    void recordBlockChange(int x,int y,String change,String oldType,String newType,Unit unit,Team team){
+        Player[] actorMatch = new Player[1];
+        if(unit != null) Groups.player.each(player -> { if(player.unit() == unit) actorMatch[0] = player; });
+        Player actor = actorMatch[0];
+        String byType = actor != null ? "player" : unit != null ? "unit" : "unknown";
+        Integer byPlayerId = actor == null ? null : actor.id();
+        boolean local = actor != null && Vars.player != null && actor.id() == Vars.player.id();
+        int teamId = team == null ? -1 : team.id;
+        Map<String,Object> entry=AgentJson.object("time",System.currentTimeMillis(),"sequence",0,"x",x,"y",y,"change",change,"type",oldType,"newType",newType,"byPlayerId",byPlayerId,"byType",byType,"isLocalPlayer",local,"teamId",teamId);
+        String position=x+":"+y; Map<String,Object> priorOwner;
+        synchronized(recentBlockOwners){priorOwner=recentBlockOwners.get(position);if("placed".equals(change)){recentBlockOwners.put(position,AgentJson.object("teamId",teamId,"byPlayerId",byPlayerId,"byType",byType));while(recentBlockOwners.size()>50)recentBlockOwners.remove(recentBlockOwners.keySet().iterator().next());}else if("destroyed".equals(change))recentBlockOwners.remove(position);}
+        boolean ourBlock=priorOwner!=null&&Vars.player!=null&&Integer.valueOf(Vars.player.team().id).equals(priorOwner.get("teamId"));
+        entry.put("isOurBlock",ourBlock);
+        synchronized(blockChangeHistory){long sequence=++blockChangeSequence;entry.put("sequence",sequence);blockChangeHistory.add(entry);if(blockChangeHistory.size()>500)blockChangeHistory.remove(0);}
+        if("destroyed".equals(change)&&ourBlock){Map<String,Object> e=AgentJson.object("type","ourBlockDestroyed","reason",criticalReason(byType,teamId),"x",x,"y",y,"block",oldType,"ownerTeamId",priorOwner.get("teamId"),"byPlayerId",byPlayerId,"byType",byType,"teamId",teamId,"time",System.currentTimeMillis());publishAttention("our-block:"+position,e);}
+        String key="block:"+x+":"+y+":"+change;
+        eventFeed.publish(key, "destroyed".equals(change) ? AgentEventFeed.Priority.HIGH : AgentEventFeed.Priority.NORMAL, entry, System.currentTimeMillis());
+        if("destroyed".equals(change) && isCriticalBlock(oldType)){Map<String,Object> attention=AgentJson.object("type","blockDestroyed","reason",criticalReason(byType,teamId),"x",x,"y",y,"block",oldType,"byPlayerId",byPlayerId,"byType",byType,"isLocalPlayer",local,"teamId",teamId,"time",System.currentTimeMillis());synchronized(attentionHistory){attentionHistory.add(attention);if(attentionHistory.size()>256)attentionHistory.remove(0);}eventFeed.publish("critical:"+x+":"+y,AgentEventFeed.Priority.HIGH,attention,System.currentTimeMillis());}
+    }
+    private boolean isCriticalBlock(String type){return type!=null&&(type.contains("core")||type.contains("reactor")||type.contains("turret")||type.contains("foreshadow")||type.contains("spectre"));}
+    private String criticalReason(String byType,int teamId){return  ("unit".equals(byType)||"player".equals(byType))&&Vars.player!=null&&teamId>=0&&teamId!=Vars.player.team().id?"enemyHit":"unknown";}
+    private List<Map<String,Object>> mapList(Object value){if(!(value instanceof List<?> list))throw new IllegalArgumentException("Expected array");List<Map<String,Object>> out=new ArrayList<>();for(Object item:list)out.add(mapOrEmpty(item));return out;}
+    private void scanCriticalThreats(){
+        if(Vars.world==null||Vars.state==null||Vars.state.rules==null||Vars.player==null)return;
+        double tick=Vars.state.tick; if(tick-lastThreatScanTick<30)return;lastThreatScanTick=tick;
+        for(Building core:Groups.build){if(core==null||!core.block.name.contains("core")||core.team!=Vars.player.team())continue;
+            Float old=coreHealth.put(core.id,core.health);if(old!=null&&core.health<old){Map<String,Object> e=AgentJson.object("type","coreDamage","block",core.block.name,"x",core.tileX(),"y",core.tileY(),"health",core.health,"previousHealth",old,"time",System.currentTimeMillis());publishAttention("coreDamage:"+core.id,e);}
+            float radius=30f*Vars.tilesize;for(Unit enemy:Groups.unit){if(enemy.team==core.team||enemy.dead()||enemy.dst2(core)>radius*radius)continue;Map<String,Object> e=AgentJson.object("type","enemyNearCore","unitType",enemy.type==null?"unknown":enemy.type.name,"teamId",enemy.team.id,"x",enemy.tileX(),"y",enemy.tileY(),"time",System.currentTimeMillis());publishAttention("enemyNearCore:"+core.id+":"+enemy.id,e);}
+            int minX=Math.max(0,core.tileX()-30),maxX=Math.min(Vars.world.width()-1,core.tileX()+30),minY=Math.max(0,core.tileY()-30),maxY=Math.min(Vars.world.height()-1,core.tileY()+30);
+            for(int y=minY;y<=maxY;y++)for(int x=minX;x<=maxX;x++){mindustry.world.Tile tile=Vars.world.tile(x,y);if(tile!=null&&tile.overlay()!=null&&tile.overlay().name.equals("fire")){Map<String,Object> e=AgentJson.object("type","fire","x",x,"y",y,"time",System.currentTimeMillis());publishAttention("fire:"+x+":"+y,e);}}
+        }
+    }
+    private void publishAttention(String key,Map<String,Object> event){synchronized(attentionHistory){attentionHistory.add(event);if(attentionHistory.size()>256)attentionHistory.remove(0);}eventFeed.publish(key,AgentEventFeed.Priority.HIGH,event,System.currentTimeMillis());}
+    private Map<String,Object> eventFeedPoll(Map<String,Object> payload){int max=boundedInt(payload.get("limit"),64,1,256,"limit");List<Map<String,Object>> out=new ArrayList<>();for(AgentEventFeed.Entry e:eventFeed.drain(max))out.add(AgentJson.object("priority",e.priority().name().toLowerCase(Locale.ROOT),"sequence",e.sequence(),"time",e.time(),"key",e.key(),"event",e.payload()));return AgentJson.object("events",out,"remaining",eventFeed.size());}
+    private Map<String,Object> restoreNamedPlan(Map<String,Object> payload){Map<String,Object> plan=namedPlans.get(requiredText(payload.get("name"),"name"));if(Boolean.TRUE.equals(plan.get("paused")))throw new ApiException("PLAN_PAUSED","Resume the named plan before restore",409,false);List<Map<String,Object>> blocks=castMapList(plan.get("blocks"));Map<String,Object> result=survivalMode()?buildQueueAdd(AgentJson.object("plans",blocks,"mode",optionalText(payload.get("mode")).isBlank()?"append":payload.get("mode"))):applyEdit("place",blocks,true);return AgentJson.object("name",plan.get("name"),"restoredVia",survivalMode()?"build.queue.add":"world.edit.place","result",result);}
+    private record PendingBlockChange(String oldType,Unit unit,Team team) {}
 
     private boolean isNonUnit(String action,Map<String,Object> item,mindustry.world.Tile tile){
         if("place".equals(action))return resolveBlock(requiredText(item.get("type"),"type")).size>1;
@@ -3325,9 +3394,6 @@ public final class AgentApiV1 {
             "schemaRevision", commandSchemaRevision()
         );
         responseMeta.putAll(extraMeta);
-        RequestContext context = responseContext.get();
-        if ("ok".equals(status) && context != null && !"snapshot.create".equals(context.operation()))
-            responseMeta.putAll(deltaMetaForResponse(context.meta()));
         responseContext.remove();
         return AgentJson.object(
             "apiVersion", API_VERSION,

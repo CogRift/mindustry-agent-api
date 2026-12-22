@@ -90,12 +90,7 @@ public final class AgentWebSocketServer implements AutoCloseable {
     public void setDeltaSupplier(Function<Map<String,Object>,Map<String,Object>> supplier) { deltaSupplier = supplier == null ? ignored -> Map.of() : supplier; }
 
     private Map<String,Object> baseMeta() { return AgentJson.object("providerId",AgentHttpServer.PROVIDER_ID,"modVersion",AgentHttpServer.PROVIDER_VERSION); }
-    private Map<String,Object> responseMeta(Map<String,Object> requestMeta) {
-        Map<String,Object> meta=baseMeta();
-        try { Map<String,Object> delta=deltaSupplier.apply(requestMeta); if(delta!=null)meta.putAll(delta); }
-        catch(Throwable failure) { arc.util.Log.err("WebSocket delta snapshot failed",failure); }
-        return meta;
-    }
+    private Map<String,Object> responseMeta(Map<String,Object> requestMeta) { return baseMeta(); }
 
     public void start() {
         acceptThread.start();

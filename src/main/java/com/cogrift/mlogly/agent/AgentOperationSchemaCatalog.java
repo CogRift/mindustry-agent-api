@@ -234,6 +234,20 @@ public final class AgentOperationSchemaCatalog {
         add("snapshot.listCategories","http-json","none",false,true,schema(List.of(),props()),response(List.of("categories"),props("categories",array(objectAny(),16))));
         add("snapshot.attentionDetail","http-json","none",false,true,schema(List.of("snapshotId","category"),props("snapshotId",str(128),"category",str(128),"pos",point)),response(List.of("details"),props("details",objectAny())));
 
+        add("event.feed.poll", "http-json", "none", false, true, schema(List.of(), props("limit", integer(1,256,64))), response(List.of("events","remaining"), props("events",array(objectAny(),256),"remaining",integer(0,null,null))));
+        add("event.feed.summary", "http-json", "none", false, true, schema(List.of(), props("intervalMs",integer(1000,300000,10000))), response(List.of("summary"), props("summary",anyValue())));
+        add("plan.save", "http-json", "always", false, true, "write", schema(List.of("name","blocks"), props("name",str(64),"blocks",array(objectAny(),4096),"tags",array(str(64),32))), response(List.of("name","blocks","meta","paused"), props("name",str(64),"blocks",array(objectAny(),4096),"meta",objectAny(),"paused",bool())));
+        add("plan.list", "http-json", "none", false, true, empty(), response(List.of("plans","active"), props("plans",array(objectAny(),4096),"active",nullableString(64))));
+        add("plan.get", "http-json", "none", false, true, schema(List.of("name"),props("name",str(64))), response(List.of("name","blocks","meta","paused"),props("name",str(64),"blocks",array(objectAny(),4096),"meta",objectAny(),"paused",bool())));
+        add("plan.delete", "http-json", "always", false, true, "write", schema(List.of("name"),props("name",str(64))), response(List.of("deleted"),props("deleted",bool())));
+        for(String op:List.of("pause","resume","activate")) add("plan."+op,"http-json","always",false,true,"write",schema(List.of("name"),props("name",str(64))),response(List.of(),props()));
+        add("plan.restore", "http-json", "always", false, true, "write", schema(List.of("name"),props("name",str(64),"mode",objectWith("type","string","enum",List.of("append","replace")))), response(List.of("name","restoredVia","result"),props("name",str(64),"restoredVia",str(32),"result",objectAny())));
+        add("worker.register", "http-json", "always", false, true, "write", schema(List.of("id","task"),props("id",str(48),"task",str(2048),"priority",integer(0,100,50),"persistent",bool(false))), response(List.of("id","task","state"),props("id",str(48),"task",str(2048),"state",str(16))));
+        add("worker.list", "http-json", "none", false, true, empty(), response(List.of("workers","runnable","reports"),props("workers",array(objectAny(),8),"runnable",array(objectAny(),3),"reports",array(objectAny(),100))));
+        for(String op:List.of("pause","resume","stop")) add("worker."+op,"http-json","always",false,true,"write",schema(List.of("id"),props("id",str(48))),response(List.of("id","state"),props("id",str(48),"state",str(16))));
+        add("worker.report", "http-json", "always", false, true, "write", schema(List.of("id","status"),props("id",str(48),"status",str(64),"detail",str(2048))), response(List.of("workerId","status","detail","time"),props("workerId",str(48),"status",str(64),"detail",str(2048),"time",number(0,null,null))));
+        add("worker.remove", "http-json", "always", false, true, "write", schema(List.of("id"),props("id",str(48))), response(List.of("removed"),props("removed",bool())));
+
         add("servers.list","http-json","none",false,true,schema(List.of(),props()),response(List.of("servers","catalogReady"),props("servers",array(objectAny(),256),"catalogReady",bool())));
         add("servers.join","http-json","always",false,true,"admin",schema(List.of("id"),props("id",str(128),"asPlayerName",str(64),"password",str(128))),response(List.of("ok","sessionId"),props("ok",bool(),"sessionId",str(128))));
         add("servers.leave","http-json","always",false,true,"admin",schema(List.of("sessionId"),props("sessionId",str(128))),response(List.of("ok"),props("ok",bool())));

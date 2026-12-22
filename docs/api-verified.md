@@ -45,3 +45,24 @@ Bootstrap | An HTTP request without meta.since returns meta.delta:null, meta.boo
 Delta filtering | meta.events selects event types (omitted means empty); meta.tags selects registered tags (unknown tags are ignored with meta.warnings); chat always includes new messages since the cursor; displays contains changed metadata only, not pixels.
 agent-tty | Stores meta.delta.snapshotId in /tmp/agent-api-session.json and auto-injects it as meta.since on the next API request. --no-auto-since disables this; --since <id> overrides it. All Agent API calls use the PATH command agent-tty.
 Live verification | Bootstrap: meta.delta:null, bootstrapRequired:true and bootstrapHint; agent-tty exits 0 and preserves cursor. snapshot.create includeFull:true returns full non-summary snapshot and cursor; subsequent ping returns empty delta with new snapshotId. Canonical tags.register types are exactly blockChanges, chat and messages; chatMessage and blockDestroyed are rejected. chat.send records before RPC dispatch, suppresses matching echo, and uses monotonic chat sequence; live send followed by ping with original since returned the message in meta.delta.chat and meta.delta.tags. BlockBuildBeginEvent captures the original type for breaking; BlockBuildEndEvent records completed place/destroy; BlockDestroyEvent records other destruction. Block events use monotonic sequence boundaries. Live build.queue.add placed conveyor; next ping returned placed event in meta.delta.blockChanges, meta.delta.events and tag. world.edit.destroy removed it; next ping returned destroyed event with original type conveyor in all three views; tile query confirmed air.
+
+
+# API verification status
+
+## 2026-12-22 implementation status
+
+- Unit tests: constrained `cleanTest test jar` completed successfully after fixing null-valued event payload copying and updating tests for the event-only response contract.
+- Agent API live state: `agent-tty ping` returned `NETWORK_ERROR` / connection refused. Mindustry process and Agent API are not active at the time of this check.
+- `LIVE_VERIFY_PENDING`: no live world was available. No claim is made for player-vs-player authorship, build queue restore, event priorities under live combat, or worker interaction in a running world.
+- `processorNotifications`, `reactorNoCooling`, `playerDamage`, and exact destruction cause are explicitly `NOT_COLLECTED`; see `docs/debug/agent-api.md` for reasons.
+- No live Agent API chat-send operation was invoked during this implementation; unit tests use isolated fixtures.
+
+## Required live verification when game/API is running
+
+1. `agent-tty ping` must return `alive=true`.
+2. `agent-tty snapfull` is an explicit one-time bootstrap; subsequent ordinary responses must not include `meta.delta`.
+3. Poll `event.feed.poll` and verify HIGH priority for core damage, enemy-near-core, fire and critical block destruction; repeat an identical event and verify increasing suppression interval.
+4. Submit a harmless builder plan through `build.queue.add`; inspect the resulting block change. Compare local-player and remote-player build/destroy actions. Unknown actors must remain null/unknown, never the local player by default.
+5. Exercise `plan.save/list/get/pause/resume/activate/restore/delete` on a sandbox build plan; verify original coordinates are retained.
+6. Exercise worker register/limit/pause/resume/stop/report/list and verify reports remain internal (no game chat).
+7. Verify no chat output from the controller.

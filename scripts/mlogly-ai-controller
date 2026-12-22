@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$HOME/.local/share/Mindustry/mods/mlogly-agent"
+SCRIPT="$(cd "$(dirname "$0")" && pwd)/mlogly-ai-controller.py"
+mkdir -p "$ROOT"
+case "${1:-status}" in
+ start)
+  if [[ -s "$ROOT/ai-controller.pid" ]] && kill -0 "$(cat "$ROOT/ai-controller.pid")" 2>/dev/null; then echo "RUNNING pid=$(cat "$ROOT/ai-controller.pid")"; exit 0; fi
+  nohup setsid python3 "$SCRIPT" </dev/null >/dev/null 2>&1 & echo $! > "$ROOT/ai-controller.pid"
+  sleep 1; kill -0 "$(cat "$ROOT/ai-controller.pid")"; echo "STARTED pid=$(cat "$ROOT/ai-controller.pid")" ;;
+ stop)
+  touch "$ROOT/ai-controller.stop"; if [[ -s "$ROOT/ai-controller.pid" ]]; then kill "$(cat "$ROOT/ai-controller.pid")" 2>/dev/null || true; fi; echo STOP_REQUESTED ;;
+ status)
+  if [[ -s "$ROOT/ai-controller.pid" ]] && kill -0 "$(cat "$ROOT/ai-controller.pid")" 2>/dev/null; then echo "RUNNING pid=$(cat "$ROOT/ai-controller.pid")"; else echo STOPPED; fi
+  tail -n 20 "$ROOT/ai-controller.log" 2>/dev/null || true ;;
+ *) echo "usage: $0 start|stop|status" >&2; exit 2 ;;
+esac

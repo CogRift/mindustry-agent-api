@@ -65,6 +65,7 @@ public final class MloglyAgentMod extends Mod {
             boundPort = agentServer.port();
             Events.on(ClientLoadEvent.class, event -> { if(agentServer != null) activityPanel = new AgentActivityPanel(agentServer); });
             state = "ready";
+            startAiController();
 
             Core.app.addListener(new ApplicationListener() {
                 @Override
@@ -121,6 +122,26 @@ public final class MloglyAgentMod extends Mod {
                 failureCode.isEmpty() ? "none" : failureCode
             )
         );
+    }
+
+    private void startAiController() {
+        try {
+            Path controller = Path.of(System.getProperty("user.home"), ".local", "bin", "mlogly-ai-controller");
+            if (!java.nio.file.Files.isExecutable(controller)) {
+                controller = Path.of(System.getProperty("user.home"), "Проекты", "Mlogly", "scripts", "mlogly-ai-controller");
+            }
+            if (!java.nio.file.Files.isExecutable(controller)) {
+                Log.warn("[Mlogly] AI controller autostart unavailable; install scripts/mlogly-ai-controller into ~/.local/bin");
+                return;
+            }
+            Process process = new ProcessBuilder(controller.toString(), "start")
+                .redirectErrorStream(true)
+                .redirectOutput(ProcessBuilder.Redirect.appendTo(Path.of(System.getProperty("user.home"), ".local/share/Mindustry/mods/mlogly-agent/ai-autostart.log").toFile()))
+                .start();
+            Log.info("[Mlogly] AI controller start requested (launcher pid=@)", process.pid());
+        } catch (IOException failure) {
+            Log.err("[Mlogly] AI controller autostart failed", failure);
+        }
     }
 
     private static int configuredPort() {
