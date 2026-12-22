@@ -4,7 +4,7 @@ import json, os, pathlib, subprocess, time, threading, urllib.request, urllib.er
 ROOT=pathlib.Path.home()/".local/share/Mindustry/mods/mlogly-agent"
 LOG=ROOT/"ai-controller.log"; STOP=ROOT/"ai-controller.stop"; PID=ROOT/"ai-controller.pid"; MEMORY_FILE=ROOT/"ai-memory.json"; SNAPSHOT_FILE=ROOT/"snapshot-cursor.json"
 MODEL=os.getenv("MLOGLY_MODEL","qwen3.5:4b"); OLLAMA=os.getenv("OLLAMA_HOST","http://127.0.0.1:11435")
-OPS=pathlib.Path("/tmp/ops.txt"); SUMMARY_SECONDS=15; SNAPSHOT_SECONDS=8; SERVER_CHECK_SECONDS=60; API_MIN_INTERVAL=1.05; LAST_API_CALL=0.0
+OPS=pathlib.Path("/tmp/ops.txt"); SUMMARY_SECONDS=15; SNAPSHOT_SECONDS=8; SERVER_CHECK_SECONDS=60; API_MIN_INTERVAL=1.05; LAST_API_CALL=0.0; API_LOCK=threading.RLock()
 TARGET_SERVER_ID="31.76.108.228:6003"; AGENT_PLAYER_NAME="MloglyAgent"; SERVER_SESSION_FILE=ROOT/"server-session.json"
 ALLOWED={"build.queue.add","build.queue.list","resources.core","player.list","world.query.blocksInRadius","worker.register","worker.pause","worker.resume","worker.stop","worker.remove","worker.report","worker.list","plan.list","plan.get","plan.save","plan.restore","plan.pause","plan.resume","plan.activate","chat.send"}
 SYSTEM='''Primary goal: develop and maintain a safe, productive Mindustry base on the selected server. Every cycle inspect core resources, nearby ore, existing defenses, active plans, build queue, worker findings and recent events; choose a concrete safe next step rather than waiting for events. You are the persistent Mindustry agent controlled by Mlogly. You are an action-taking game agent, not a passive narrator. Every cycle inspect supplied live events, current state, durable memory and runnable worker tasks. Return compact JSON only with exactly these fields: {"memory":"short durable state, decisions, open tasks and next step (max 600 chars)","actions":[{"op":"...","payload":{}}],"workerReports":[{"id":"...","status":"...","detail":"..."}]}. Use only supplied observations and allowlisted operations; never invent game events, players, blocks, coordinates or results. Choose a safe useful operation when state/task warrants it; do not wait for a player for read-only inspection, worker reports or named-plan storage. If MloglyAgent is absent, never submit build.queue.add or plan.restore. At most 4 actions and 8 blocks per build action. Never send chat; chat.send is prohibited. Never use admin, server lifecycle, processor source or direct world edits. In survival, construction must use build.queue.add. Do not duplicate persistent workers or delete stored plans. Return one workerReports entry for each runnable worker with its finding or blocked/waiting condition. Ignore resource snapshots and NOT_COLLECTED metadata as actionable events. If no safe operation is warranted, return actions:[] and explain why in memory.'''
@@ -81,6 +81,10 @@ def bootstrap_snapshot(reason):
  finally: SNAPSHOT_REBOOTSTRAPPING=False
 
 def tty(lines,health_probe=False):
+ with API_LOCK:
+  return _tty_locked(lines,health_probe)
+
+def _tty_locked(lines,health_probe=False):
  global LAST_API_CALL,PLAYER_RETRY_AFTER,PLAYER_UNAVAILABLE_LOGGED
  if API_UNREACHABLE and not health_probe: raise ApiUnavailable("API_UNREACHABLE; waiting for core.ping")
  if API_FAILURES and time.monotonic()<API_RETRY_AT and not health_probe: raise ApiUnavailable("API retry backoff active")
@@ -213,12 +217,27 @@ def run_worker(worker, context):
  if not worker_id or not task: return
  worker_context=dict(context); worker_context["activeWorker"]={"id":worker_id,"task":task,"priority":worker.get("priority"),"persistent":worker.get("persistent")}
  system=SYSTEM+"\nYou are the dedicated worker "+worker_id+". Execute only this assigned task: "+task+". Do not manage unrelated subsystems. Return a concise worker report even if no action is needed. Never duplicate another worker's task."
- answer=infer(worker_context,system)
- execute_actions(answer.get("actions",[]),"worker:"+worker_id,allow_build=any("MloglyAgent" in str(p.get("name","")) for p in context.get("players",{}).get("players",[])))
- reports=answer.get("workerReports",[])
- own=next((r for r in reports if isinstance(r,dict) and r.get("id")==worker_id),None)
- if own: report_worker(worker_id,own.get("status","tick"),own.get("detail",answer.get("reason","")))
- else: report_worker(worker_id,"tick",answer.get("reason","No change; task remains active."))
+ try:
+  answer=infer(worker_context,system)
+  execute_actions(answer.get("actions",[]),"worker:"+worker_id,allow_build=any("MloglyAgent" in str(p.get("name","")) for p in context.get("players",{}).get("players",[])))
+  reports=answer.get("workerReports",[])
+  own=next((r for r in reports if isinstance(r,dict) and r.get("id")==worker_id),None)
+  if own: report_worker(worker_id,own.get("status","tick"),own.get("detail",answer.get("reason","")))
+  else: report_worker(worker_id,"tick",answer.get("reason","No change; task remains active."))
+  return answer
+ except Exception as e:
+  detail=type(e).__name__+": "+str(e)[:400]
+  try: report_worker(worker_id,"cycle-error",detail)
+  except Exception as report_error: log("WORKER_REPORT_ERROR id="+worker_id+" "+type(report_error).__name__+": "+str(report_error)[:240])
+  log("WORKER_CYCLE_ERROR id="+worker_id+" "+detail)
+  raise
+
+def select_runnable_worker(workers, cursor=0):
+ candidates=[w for w in workers if isinstance(w,dict) and w.get("id") and w.get("task") and w.get("state")=="RUNNING"]
+ candidates.sort(key=lambda w:(-int(w.get("priority",0)),str(w.get("id",""))))
+ if not candidates: return None,0
+ index=cursor % len(candidates)
+ return candidates[index],(index+1)%len(candidates)
 
 def ollama_keepalive(seconds):
  body=json.dumps({"model":MODEL,"prompt":"","stream":False,"keep_alive":seconds,"options":{"num_predict":1}}).encode()
@@ -280,7 +299,7 @@ def snapshot_tick(cursor):
 def main():
  global API_UNREACHABLE,API_RETRY_AT,snapshot_cursor,PLAYER_UNAVAILABLE_LOGGED
  ROOT.mkdir(parents=True,exist_ok=True); STOP.unlink(missing_ok=True); PID.write_text(str(os.getpid()))
- last_snapshot=0; last_state=0; last_server_check=0; last_state_payload={}; failures=0; server_payload={}; inference_executor=concurrent.futures.ThreadPoolExecutor(max_workers=1); inference_future=None; pending_context=None; memory=load_json(MEMORY_FILE,{"summary":"Fresh start","openTasks":[],"nextStep":"Inspect game state","recentEvents":[],"recentChat":[],"pendingEvents":[],"pendingChat":[],"turn":0}); snapshot_cursor=load_json(SNAPSHOT_FILE,{}).get("snapshotId")
+ last_snapshot=0; last_state=0; last_server_check=0; last_state_payload={}; failures=0; server_payload={}; inference_executor=concurrent.futures.ThreadPoolExecutor(max_workers=1); inference_future=None; worker_future=None; worker_id_active=None; worker_cursor=0; next_cycle_kind="worker"; pending_context=None; memory=load_json(MEMORY_FILE,{"summary":"Fresh start","openTasks":[],"nextStep":"Inspect game state","recentEvents":[],"recentChat":[],"pendingEvents":[],"pendingChat":[],"turn":0}); snapshot_cursor=load_json(SNAPSHOT_FILE,{}).get("snapshotId")
  log("START model="+MODEL+" gpu_endpoint="+OLLAMA+" keep_alive=forever_while_controller_active")
  try:
   server_payload={}; last_server_check=0.0
@@ -335,6 +354,13 @@ def main():
     urgent=any(e.get("priority")=="high" for e in event_payload.get("events",[]))
     if time.monotonic()-last_server_check>=SERVER_CHECK_SECONDS:
      server_payload=server_state(); last_server_check=time.monotonic()
+    if worker_future is not None and worker_future.done():
+     try:
+      worker_future.result()
+      log("WORKER_CYCLE_DONE id="+str(worker_id_active))
+     except Exception as e:
+      log("WORKER_CYCLE_FAILED id="+str(worker_id_active)+" "+type(e).__name__+": "+str(e)[:300])
+     worker_future=None; worker_id_active=None
     if inference_future is not None and inference_future.done():
      try:
       answer=inference_future.result()
@@ -365,7 +391,7 @@ def main():
      except Exception as e:
       log("INFERENCE_ERROR "+type(e).__name__+": "+str(e)[:400])
      inference_future=None; pending_context=None
-    if inference_future is None and time.monotonic()-last_state>=SUMMARY_SECONDS:
+    if inference_future is None and worker_future is None and time.monotonic()-last_state>=SUMMARY_SECONDS:
      rows=tty(['raw resources.core {}','raw player.list {}','raw worker.list {}','raw plan.list {}'])
      last_state_payload={str(x.get("op")):x.get("payload",{}) for x in rows if x.get("status")=="ok"}
      agent_present=any("MloglyAgent" in str(p.get("name","")) for p in last_state_payload.get("player.list",{}).get("players",[]))
@@ -389,10 +415,23 @@ def main():
       "servers":compact_value(server_payload,400),
       "memory":{"summary":str(memory.get("summary",""))[:500],"openTasks":memory.get("openTasks",[])[:5],"nextStep":str(memory.get("nextStep",""))[:200],"lastReason":str(memory.get("lastReason",""))[:250],"lastActions":memory.get("lastActions",[])[:2],"turn":memory.get("turn",0)}
      }
-     inference_future=inference_executor.submit(infer,context)
-     pending_context=context
-     last_state=time.monotonic()
-     log("INFERENCE_SUBMITTED events="+str(len(context["events"]))+" chat="+str(len(context["chat"]))+" players="+str(len(context["players"].get("players",[])))+" memory_turn="+str(memory.get("turn",0)))
+     runnable=last_state_payload.get("worker.list",{}).get("runnable",[])
+     if next_cycle_kind=="worker":
+      worker,worker_cursor=select_runnable_worker(runnable,worker_cursor)
+     else:
+      worker=None
+     if worker is not None:
+      worker_id_active=str(worker.get("id"))
+      worker_future=inference_executor.submit(run_worker,worker,context)
+      next_cycle_kind="main"
+      last_state=time.monotonic()
+      log("WORKER_CYCLE_SUBMITTED id="+worker_id_active+" priority="+str(worker.get("priority",0))+" players="+str(len(context["players"].get("players",[]))))
+     else:
+      inference_future=inference_executor.submit(infer,context)
+      pending_context=context
+      next_cycle_kind="worker"
+      last_state=time.monotonic()
+      log("INFERENCE_SUBMITTED events="+str(len(context["events"]))+" chat="+str(len(context["chat"]))+" players="+str(len(context["players"].get("players",[])))+" memory_turn="+str(memory.get("turn",0)))
     failures=0
     time.sleep(0.25 if urgent else 0.5)
    except ApiUnavailable as e:

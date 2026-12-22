@@ -31,6 +31,35 @@ class ControllerReliabilityTests(unittest.TestCase):
         controller.PLAYER_RETRY_AFTER = 0
         controller.snapshot_cursor = None
 
+    def test_persistent_workers_are_selected_round_robin(self):
+        workers = [
+            {"id": "surge-production", "task": "produce", "priority": 100, "state": "RUNNING"},
+            {"id": "defense-perimeter", "task": "defend", "priority": 99, "state": "RUNNING"},
+            {"id": "explore", "task": "scan", "priority": 98, "state": "RUNNING"},
+            {"id": "runtime-auditor", "task": "audit", "priority": 60, "state": "STOPPED"},
+        ]
+        first, cursor = controller.select_runnable_worker(workers, 0)
+        second, cursor = controller.select_runnable_worker(workers, cursor)
+        third, cursor = controller.select_runnable_worker(workers, cursor)
+        self.assertEqual([first["id"], second["id"], third["id"]],
+                         ["surge-production", "defense-perimeter", "explore"])
+        wrapped, cursor = controller.select_runnable_worker(workers, cursor)
+        self.assertEqual(wrapped["id"], "surge-production")
+        self.assertIsNone(controller.select_runnable_worker([], 0)[0])
+
+    def test_worker_cycle_reports_inference_failure(self):
+        with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
+            root = pathlib.Path(td)
+            self.isolated(stack, root)
+            reports = []
+            stack.enter_context(patch.object(controller, "infer", side_effect=TimeoutError("model timeout")))
+            stack.enter_context(patch.object(controller, "report_worker",
+                                              side_effect=lambda wid, status, detail: reports.append((wid, status, detail)) or True))
+            with self.assertRaises(TimeoutError):
+                controller.run_worker({"id": "explore", "task": "scan"}, {"players": {"players": []}})
+            self.assertEqual(reports[0][0:2], ("explore", "cycle-error"))
+            self.assertIn("TimeoutError", reports[0][2])
+
     def test_api_error_classes(self):
         self.assertEqual(controller.classify_api_error("NETWORK_ERROR"), "api_unreachable")
         self.assertEqual(controller.classify_api_error("PROVIDER_RESTARTED"), "rebootstrap")
