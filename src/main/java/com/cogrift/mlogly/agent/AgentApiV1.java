@@ -110,7 +110,7 @@ public final class AgentApiV1 {
     private final AgentEventFeed eventFeed = new AgentEventFeed(512);
     private final List<Map<String,Object>> attentionHistory = new ArrayList<>();
     private final NamedPlanStore namedPlans;
-    private final AgentWorkerDispatcher workers = new AgentWorkerDispatcher(8, 3);
+    private final AgentWorkerDispatcher workers;
     private double lastThreatScanTick;
     private final Map<Integer,Float> coreHealth = new HashMap<>();
     private final Set<String> activeThreatKeys = new HashSet<>();
@@ -144,6 +144,8 @@ public final class AgentApiV1 {
         this.operations = new AgentOperationStore(operationJournalFile);
         Path planFile = operationJournalFile == null ? Path.of(System.getProperty("user.home"), ".local/share/Mindustry/mods/mlogly-agent/plans.json") : operationJournalFile.resolveSibling("named-plans.json");
         this.namedPlans = new NamedPlanStore(planFile);
+        Path workerFile = operationJournalFile == null ? Path.of(System.getProperty("user.home"), ".local/share/Mindustry/mods/mlogly-agent/workers.json") : operationJournalFile.resolveSibling("workers.json");
+        this.workers = new AgentWorkerDispatcher(8, 3, workerFile);
         Events.on(PlayerChatEvent.class, event -> recordIncomingChatMessage(event.player, event.message));
         Events.on(BlockBuildBeginEvent.class, event -> {
             if (event.breaking && event.tile != null) {

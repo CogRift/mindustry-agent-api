@@ -499,7 +499,7 @@ NOT_COLLECTED (Mindustry v160.5 public event/API limitations; no synthetic empty
 
 ## Worker dispatcher
 
-The provider holds up to 8 named workers and advertises at most 3 runnable per scheduling query. Workers have priority, persistent flag, RUNNING/PAUSED/STOPPED state and bounded 200-entry reports. The dispatcher is a task registry; Qwen performs worker reasoning and emits reports through the controller. It does not create independent OS processes or separate LLM contexts.
+The provider persists up to 8 named workers in `workers.json` and advertises at most 3 runnable per scheduling query. Workers have priority, persistent/temporary flag, RUNNING/PAUSED/STOPPED state and bounded 200-entry reports. The controller gives each runnable worker its own Qwen inference cycle with its assigned task and shared event/state context, then writes its report back into the common context. Worker cycles are sequential and bounded; they are not separate OS processes or independent model instances.
 
 ## Controller
 

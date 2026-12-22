@@ -20,11 +20,40 @@ def tty(lines):
  if p.returncode not in (0,1): raise RuntimeError("agent-tty unavailable: "+(p.stderr.strip()[:300] or str(p.returncode)))
  return results
 
-def infer(context):
- body=json.dumps({"model":MODEL,"stream":False,"format":"json","messages":[{"role":"system","content":SYSTEM},{"role":"user","content":json.dumps(context,ensure_ascii=False)}]},ensure_ascii=False).encode()
+def infer(context, system=SYSTEM):
+ body=json.dumps({"model":MODEL,"stream":False,"format":"json","messages":[{"role":"system","content":system},{"role":"user","content":json.dumps(context,ensure_ascii=False)}]},ensure_ascii=False).encode()
  req=urllib.request.Request(OLLAMA+"/api/chat",data=body,headers={"Content-Type":"application/json"})
  with urllib.request.urlopen(req,timeout=90) as r: data=json.loads(r.read())
  return json.loads(data.get("message",{}).get("content","{}"))
+
+def execute_actions(actions, label):
+ for action in actions[:8]:
+  if not isinstance(action,dict): continue
+  op=action.get("op"); data=action.get("payload",{})
+  if op not in ALLOWED: log("REJECT "+label+" op="+str(op)); continue
+  if op=="build.queue.add":
+   plans=data.get("plans",[])
+   if not isinstance(plans,list) or not plans or len(plans)>8: log("REJECT "+label+" build batch size"); continue
+   if any(not isinstance(b,dict) or not isinstance(b.get("x"),int) or not isinstance(b.get("y"),int) or not isinstance(b.get("type"),str) for b in plans): log("REJECT "+label+" malformed build plan"); continue
+  result=tty(["raw "+op+" "+json.dumps(data,separators=(",",":"))])
+  log("ACTION "+label+" op="+op+" status="+str(result[0].get("status") if result else "missing"))
+
+def report_worker(worker_id, status, detail):
+ payload={"id":worker_id,"status":str(status)[:64],"detail":str(detail)[:1500]}
+ result=tty(["raw worker.report "+json.dumps(payload,separators=(",",":"))])
+ log("WORKER_REPORT id="+worker_id+" status="+str(result[0].get("status") if result else "missing"))
+
+def run_worker(worker, context):
+ worker_id=str(worker.get("id","")); task=str(worker.get("task",""))
+ if not worker_id or not task: return
+ worker_context=dict(context); worker_context["activeWorker"]={"id":worker_id,"task":task,"priority":worker.get("priority"),"persistent":worker.get("persistent")}
+ system=SYSTEM+"\nYou are the dedicated worker "+worker_id+". Execute only this assigned task: "+task+". Do not manage unrelated subsystems. Return a concise worker report even if no action is needed. Never duplicate another worker's task."
+ answer=infer(worker_context,system)
+ execute_actions(answer.get("actions",[]),"worker:"+worker_id)
+ reports=answer.get("workerReports",[])
+ own=next((r for r in reports if isinstance(r,dict) and r.get("id")==worker_id),None)
+ if own: report_worker(worker_id,own.get("status","tick"),own.get("detail",answer.get("reason","")))
+ else: report_worker(worker_id,"tick",answer.get("reason","No change; task remains active."))
 
 def main():
  ROOT.mkdir(parents=True,exist_ok=True); STOP.unlink(missing_ok=True); PID.write_text(str(os.getpid()))
@@ -39,20 +68,11 @@ def main():
     urgent=any(e.get("priority")=="high" for e in context["events"])
     if context["events"] or time.time()-last_summary>=SUMMARY_SECONDS:
      answer=infer(context); last_state={"reason":str(answer.get("reason",""))[:500]}
-     actions=answer.get("actions",[])
-     for action in actions[:8]:
-      op=action.get("op"); data=action.get("payload",{})
-      if op not in ALLOWED: log("REJECT op="+str(op)); continue
-      if op=="build.queue.add":
-       plans=data.get("plans",[])
-       if not isinstance(plans,list) or not plans or len(plans)>8: log("REJECT build batch size"); continue
-       if any(not isinstance(b,dict) or not isinstance(b.get("x"),int) or not isinstance(b.get("y"),int) or not isinstance(b.get("type"),str) for b in plans): log("REJECT malformed build plan"); continue
-      line="raw "+op+" "+json.dumps(data,separators=(",",":"))
-      result=tty([line]); log("ACTION op="+op+" status="+str(result[0].get("status") if result else "missing"))
+     actions=answer.get("actions",[]); execute_actions(actions,"main")
      for report in answer.get("workerReports",[])[:8]:
-      if isinstance(report,dict) and isinstance(report.get("id"),str):
-       tty(["raw worker.report "+json.dumps({"id":report["id"],"status":str(report.get("status","update"))[:64],"detail":str(report.get("detail",""))[:1500]},separators=(",",":"))])
-     last_summary=time.time(); log("INFERENCE events="+str(len(context["events"]))+" actions="+str(min(8,len(actions))))
+      if isinstance(report,dict) and isinstance(report.get("id"),str): report_worker(report["id"],report.get("status","update"),report.get("detail",""))
+     for worker in context["workers"].get("runnable",[])[:3]: run_worker(worker,context)
+     last_summary=time.time(); log("INFERENCE events="+str(len(context["events"]))+" actions="+str(min(8,len(actions)))+" workers="+str(min(3,len(context["workers"].get("runnable",[])))))
     failures=0
     time.sleep(0.25 if urgent else 1.0)
    except Exception as e:
