@@ -519,7 +519,7 @@ def execute_actions(actions, label, allow_chat=False, allow_build=False, allow_p
       tr=tty(["raw world.query.tile "+json.dumps({"x":b["x"],"y":b["y"]},separators=(",",":"))]); tp=tr[0].get("payload",{}) if tr and tr[0].get("status")=="ok" else {}; tiles.append({"x":b["x"],"y":b["y"],"type":tp.get("type"),"team":tp.get("team")})
      built=[tiles[i].get("type")==data["plans"][i].get("type") and (agent_team is None or tiles[i].get("team")==agent_team) for i in range(min(len(tiles),len(data.get("plans",[]))))]
      verified=bool(matched) and all(matched[i] or built[i] for i in range(len(matched)))
-     readback={"queueTotal":qp.get("total"),"matched":matched,"tiles":tiles,"attempt":attempt+1,"builtForAgentTeam":built}
+     readback={"queueTotal":qp.get("total"),"matched":matched,"tiles":tiles,"attempt":attempt+1,"builtForAgentTeam":built,"verified":verified}
      if verified: break
      if attempt<11: time.sleep(1)
     entry["readback"]=readback; entry["verified"]=verified; entry["stateChanged"]=bool(verified)
@@ -760,7 +760,11 @@ def run_worker(worker, context):
   directive="Choose one concrete safe world action. Read-only inspection alone is not task completion."
  system=WORKER_SYSTEM+"\nDedicated worker "+worker_id+": "+directive+" Execute task: "+task+". Reports require action plus independent readback. Never report ok/completed for scans, waiting, or no-op."
  try:
-  answer=infer(worker_context,system)
+  if worker_id in ("surge-production","explore","defense-perimeter"):
+   answer={"memory":"Deterministic world-state task selection; action will be read back.","actions":[],"workerReports":[]}
+   log("WORKER_FASTPATH id="+worker_id+" inference=skipped")
+  else:
+   answer=infer(worker_context,system)
   actions=answer.get("actions",[])
   if worker_id=="explore":
    player=worker_context.get("agentPlayer",{}); target=worker_context.get("exploreTarget",{})
@@ -770,7 +774,18 @@ def run_worker(worker, context):
    actions=[{"op":"player.moveTo","payload":{"playerId":player.get("id"),"mode":"to","target":target}}] if isinstance(player,dict) and isinstance(target,dict) and isinstance(target.get("x"),int) and isinstance(target.get("y"),int) else []
   elif worker_id=="surge-production":
    candidate=choose_production_build(context)
-   actions=[{"op":"build.queue.add","payload":{"plans":[{"x":candidate["x"],"y":candidate["y"],"type":candidate["type"]}],"mode":"append"}}] if candidate else []
+   player=worker_context.get("players",{}).get("players",[{}])[0] if worker_context.get("players",{}).get("players") else {}
+   if candidate and isinstance(player,dict):
+    px=float(player.get("x",0)); py=float(player.get("y",0))
+    tx=candidate["x"]*8+4; ty=candidate["y"]*8+4
+    dx=tx-px; dy=ty-py; distance=(dx*dx+dy*dy)**0.5
+    if distance>72:
+     approach=max(0.0,distance-64.0)/max(1.0,distance)
+     target={"x":round(px+dx*approach),"y":round(py+dy*approach)}
+     actions=[{"op":"player.moveTo","payload":{"playerId":player.get("id"),"mode":"to","target":target}}]
+     log("WORKER_PRODUCTION_APPROACH x="+str(candidate["x"])+" y="+str(candidate["y"])+" distance="+str(round(distance)))
+    else:
+     actions=[{"op":"build.queue.add","payload":{"plans":[{"x":candidate["x"],"y":candidate["y"],"type":candidate["type"]}],"mode":"append"}}]
   if worker_id in ("explore","defense-perimeter") and isinstance(actions,list):
    actions=[a for a in actions if not (isinstance(a,dict) and a.get("op") in ("player.possess","player.unpossess"))]
   if not actions:
@@ -811,7 +826,7 @@ def run_worker(worker, context):
       audit.append({"action":{"op":"player.possess","payload":entry.get("payload",{})},"apiStatus":entry.get("status"),"readback":rb,"stateChanged":bool(rb.get("verified"))})
       restore_verified=bool(rb.get("verified"))
       if restore_verified: ACTIVE_POSSESSIONS.pop(agent_player.get("id"),None)
-  if worker_id=="surge-production": verified=build_verified
+  if worker_id=="surge-production": verified=build_verified or movement_verified
   elif worker_id in ("explore","defense-perimeter"):
    possessed=possession_verified and isinstance(possessed_id,int) and isinstance(restore_id,int) and possessed_id!=restore_id
    verified=unit_command_verified or (possessed and movement_verified and restore_verified) or (not possession_verified and movement_verified)
@@ -1096,6 +1111,7 @@ def main():
      rows=tty(['raw resources.core {}','raw resources.all {}','raw player.list {}','raw worker.list {}','raw plan.list {}'])
      last_state_payload={str(x.get("op")):x.get("payload",{}) for x in rows if x.get("status")=="ok"}
      agent_present=any(is_agent_player(p) for p in last_state_payload.get("player.list",{}).get("players",[]))
+     world_ready=agent_present and bool(last_state_payload.get("resources.all",{}).get("cores",[]))
      if agent_present:
       PLAYER_UNAVAILABLE_LOGGED=False
       if time.monotonic()>=PLAYER_RETRY_AFTER:
@@ -1126,11 +1142,11 @@ def main():
       "memory":{"summary":str(memory.get("summary",""))[:300],"openTasks":memory.get("openTasks",[])[:3],"nextStep":str(memory.get("nextStep",""))[:120],"lastReason":str(memory.get("lastReason",""))[:150],"lastActions":memory.get("lastActions",[])[:1],"turn":memory.get("turn",0)}
      }
      runnable=last_state_payload.get("worker.list",{}).get("runnable",[])
-     if inference_future is None:
+     if inference_future is None and world_ready:
       inference_future=inference_executor.submit(infer,context)
       pending_context=context; force_main=False
       log("INFERENCE_SUBMITTED events="+str(len(context["events"]))+" chat="+str(len(context["chat"]))+" players="+str(len(context["players"].get("players",[])))+" memory_turn="+str(memory.get("turn",0)))
-     if runnable and not worker_futures:
+     if runnable and world_ready and not worker_futures:
       worker,worker_cursor=select_runnable_worker(runnable,worker_cursor)
       if isinstance(worker,dict):
        wid=str(worker.get("id",""))

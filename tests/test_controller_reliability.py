@@ -203,9 +203,21 @@ class ControllerReliabilityTests(unittest.TestCase):
             stack.enter_context(patch.object(controller, "report_worker",
                                               side_effect=lambda wid, status, detail: reports.append((wid, status, detail)) or True))
             with self.assertRaises(TimeoutError):
-                controller.run_worker({"id": "explore", "task": "scan"}, {"players": {"players": []}})
-            self.assertEqual(reports[0][0:2], ("explore", "error"))
+                controller.run_worker({"id": "runtime-auditor", "task": "audit"}, {"players": {"players": []}})
+            self.assertEqual(reports[0][0:2], ("runtime-auditor", "error"))
             self.assertIn("TimeoutError", reports[0][2])
+
+
+    def test_routine_worker_fastpath_does_not_wait_for_model_without_player(self):
+        with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
+            self.isolated(stack, pathlib.Path(td))
+            reports = []
+            stack.enter_context(patch.object(controller, "infer", side_effect=AssertionError("routine worker must not call model")))
+            stack.enter_context(patch.object(controller, "report_worker",
+                                              side_effect=lambda wid, status, detail: reports.append((wid, status, detail)) or True))
+            controller.run_worker({"id": "explore", "task": "explore"}, {"players": {"players": []}})
+            self.assertEqual(reports[0][0:2], ("explore", "error"))
+            self.assertIn("No action selected", reports[0][2])
 
     def test_api_error_classes(self):
         self.assertEqual(controller.classify_api_error("NETWORK_ERROR"), "api_unreachable")
