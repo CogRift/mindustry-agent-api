@@ -441,6 +441,9 @@ def execute_actions(actions, label, allow_chat=False, allow_build=False, allow_p
    data={k:v for k,v in data.items() if k in ("team","radius","x","y")}
   if op not in ALLOWED: log("REJECT "+label+" op="+str(op)); continue
   if op=="chat.send" and not allow_chat: log("REJECT "+label+" chat.send without incoming chat context"); continue
+  if label.startswith("worker:") and op in ("player.possess","player.unpossess"):
+   error={"code":"WORKER_POSSESSION_DISABLED","message":"Routine workers must use player.moveTo; possession replaces the current player unit on this server.","retryable":False}
+   executed.append({"op":op,"payload":data,"status":"error","error":error}); continue
   if op in ("unit.command","unit.control","unit.controlMultiple","player.possess","player.unpossess","player.moveTo") and not allow_player:
    log("REJECT "+label+" "+str(op)+" without configured agent player"); continue
   if op=="player.moveTo" and not allow_player: log("REJECT "+label+" player.moveTo without configured agent player"); continue
@@ -714,9 +717,9 @@ def run_worker(worker, context):
   answer=infer(worker_context,system)
   actions=answer.get("actions",[])
   if worker_id=="explore":
-   player=worker_context.get("agentPlayer",{}); unit=worker_context.get("exploreUnit",{}); target=worker_context.get("exploreTarget",{})
+   player=worker_context.get("agentPlayer",{}); unit=worker_context.get("exploreUnit",{}); target=worker_context.get("exploreTarget",{}); builder=worker_context.get("restoreBuilder",{})
    actions=[{"op":"player.possess","payload":{"playerId":player.get("id"),"target":"unit","targetId":unit.get("id")}},
-            {"op":"player.moveTo","payload":{"playerId":player.get("id"),"mode":"to","target":target}}] if isinstance(player,dict) and isinstance(unit,dict) and isinstance(unit.get("id"),int) and isinstance(target,dict) and isinstance(target.get("x"),int) and isinstance(target.get("y"),int) else []
+            {"op":"player.moveTo","payload":{"playerId":player.get("id"),"mode":"to","target":target}}] if isinstance(player,dict) and isinstance(unit,dict) and isinstance(unit.get("id"),int) and isinstance(target,dict) and isinstance(target.get("x"),int) and isinstance(target.get("y"),int) and isinstance(builder,dict) and isinstance(builder.get("id"),int) else []
   elif worker_id=="defense-perimeter":
    player=worker_context.get("agentPlayer",{}); target=worker_context.get("defenseTarget",{})
    actions=[{"op":"player.moveTo","payload":{"playerId":player.get("id"),"mode":"to","target":target}}] if isinstance(player,dict) and isinstance(target,dict) and isinstance(target.get("x"),int) and isinstance(target.get("y"),int) else []
@@ -1048,10 +1051,14 @@ def main():
       if time.monotonic()>=PLAYER_RETRY_AFTER:
        queue_rows=tty(['raw build.queue.status {}'])
        if queue_rows:
-        if queue_rows[0].get("status")=="ok": last_state_payload["build.queue.status"]=queue_rows[0].get("payload",{})
+        if queue_rows[0].get("status")=="ok":
+         qpayload=queue_rows[0].get("payload",{}); last_state_payload["build.queue.status"]=qpayload
+         speed=qpayload.get("buildingSpeed") if isinstance(qpayload,dict) else None
+         if not isinstance(speed,(int,float)) or speed<=0:
+          last_state_payload["build.queue.status.error"]={"code":"PLAYER_NOT_BUILDER","message":"Current player unit has no positive buildingSpeed; a builder-capable unit must be controlled before queueing construction."}
         else: last_state_payload["build.queue.status.error"]=queue_rows[0].get("error",{})
      context={
-      "goal":"Autonomously keep the base productive. Search for useful work every cycle: inspect resources, nearby and farther ore, unexplored terrain, defenses, active plans, build queue and worker findings. If nearby ore is exhausted or the core is full, expand scouting and select another safe task; never treat one blocked task as completion. Queue only verified safe work and persist findings for the next cycle.",
+      "goal":"Execute one concrete gameplay task per cycle. Select a safe action, perform it, independently read back the world state, and report the action/payload, readback and measured state change. Scanning is only a prerequisite for choosing a target, never a completed task; deduplicate every scanned area and keep scan time under 30%. If construction is blocked by PLAYER_NOT_BUILDER, stop retrying and choose a verified movement/defense action. Never report success for empty actions, scans, or API ok without world readback.",
       "events":[compact_event(x) for x in ([e for e in memory.get("pendingEvents",[]) if actionable_event(e)][-8:]+[e for e in event_payload.get("events",[])[-2:] if isinstance(e,dict) and e.get("status")!="NOT_COLLECTED"])],
       "snapshot":[],
       "_pendingEventCount":len(memory.get("pendingEvents",[])),
@@ -1063,7 +1070,7 @@ def main():
       "workerFindings":compact_value(last_state_payload.get("worker.list",{}).get("reports",[])[-6:],1400),
       "plans":compact_value(last_state_payload.get("plan.list",{}),700),
       "building":compact_value(last_state_payload.get("build.queue.status",{}),700),
-      "buildCapability":{"available":bool(last_state_payload.get("build.queue.status")),"error":last_state_payload.get("build.queue.status.error",{})},
+      "buildCapability":{"available":isinstance(last_state_payload.get("build.queue.status",{}).get("buildingSpeed"),(int,float)) and last_state_payload.get("build.queue.status",{}).get("buildingSpeed",0)>0,"error":last_state_payload.get("build.queue.status.error",{})},
       "actionErrors":load_json(FEEDBACK_FILE,{"actionErrors":[]}).get("actionErrors",[])[-4:],
       "recentScans":load_json(FEEDBACK_FILE,{"recentScans":[]}).get("recentScans",[])[-20:],
       "chat":[],

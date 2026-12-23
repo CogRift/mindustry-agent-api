@@ -637,5 +637,21 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(compact["exploreTarget"], {"x": 500, "y": 600})
 
 
+    def test_production_fallback_requires_verified_empty_ore_footprint(self):
+        blocks = [{"type": "air", "oreItem": "lead", "team": -1} for _ in range(4)]
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(controller, "is_agent_player", return_value=True))
+            stack.enter_context(patch.object(controller, "tty", side_effect=[
+                [{"status": "ok", "payload": {"plans": []}}],
+                [{"status": "ok", "payload": {"blocks": blocks, "hasMore": False}}],
+            ]))
+            candidate = controller.choose_production_build({
+                "players": {"players": [{"id": 1, "team": 1}]},
+                "coreLocations": [],
+                "recentScans": [{"oreSamples": {"lead": [{"x": 363, "y": 469, "block": "air", "oreItem": "lead", "teamId": -1}]}}],
+            })
+        self.assertEqual(candidate, {"x": 363, "y": 469, "type": "mechanical-drill", "ore": "lead"})
+
+
 if __name__ == "__main__":
     unittest.main()
