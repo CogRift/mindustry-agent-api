@@ -5,7 +5,7 @@ ROOT=pathlib.Path.home()/".local/share/Mindustry/mods/mlogly-agent"
 LOG=ROOT/"ai-controller.log"; STOP=ROOT/"ai-controller.stop"; PID=ROOT/"ai-controller.pid"; MEMORY_FILE=ROOT/"ai-memory.json"; SNAPSHOT_FILE=ROOT/"snapshot-cursor.json"; FEEDBACK_FILE=ROOT/"action-feedback.json"; FEEDBACK_LOCK=threading.RLock()
 MODEL=os.getenv("MLOGLY_MODEL","qwen3.5:4b"); CHAT_MODEL=os.getenv("MLOGLY_CHAT_MODEL","qwen3.5:4b"); MAIN_THINK=os.getenv("MLOGLY_MAIN_THINK","true").casefold() not in ("0","false","no","off"); CHAT_THINK=False; OLLAMA=os.getenv("OLLAMA_HOST","http://127.0.0.1:11435")
 WORKERS_ENABLED=True
-MAIN_NUM_PREDICT=384  # 128 repeatedly truncates Qwen thinking before its JSON action is emitted.
+MAIN_NUM_PREDICT=768  # 128 repeatedly truncates Qwen thinking before its JSON action is emitted.
 WORKER_CAPABILITIES={"fast-command":"one-shot command selected by Main", "surge-production":"deterministic common-ore production", "explore":"player exploration movement", "defense-perimeter":"player defense patrol"}
 WORKER_LANES={"fast-command":"world-mutation", "surge-production":"world-mutation", "explore":"world-mutation", "defense-perimeter":"world-mutation"}
 OPS=pathlib.Path("/tmp/ops.txt"); SUMMARY_SECONDS=2; SNAPSHOT_SECONDS=3600; SERVER_CHECK_SECONDS=60; SERVER_JOIN_RETRY_SECONDS=300.0; SERVER_JOIN_RETRY_UNTIL=0.0; API_MIN_INTERVAL=0.25; LAST_API_CALL=0.0; API_LOCK=threading.RLock(); OPERATION_HELP_CACHE={}
