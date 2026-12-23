@@ -149,6 +149,23 @@ class AgentApiV1Test {
     }
 
     @Test
+    void rejectsOverlongChatMessagesWithSpecificApiErrorBeforeDispatch() {
+        String tooLong = "x".repeat(AgentOperationSchemaCatalog.MAX_CHAT_MESSAGE_LENGTH + 1);
+        for (String operation : java.util.List.of("chat.send", "chat.sendServer")) {
+            AgentApiV1.Response response = call(operation, AgentJson.object("message", tooLong), Map.of());
+            assertEquals(400, response.httpStatus(), operation);
+            assertEquals("error", response.body().get("status"), operation);
+            Map<?, ?> error = (Map<?, ?>) response.body().get("error");
+            assertEquals("CHAT_MESSAGE_TOO_LONG", error.get("code"), operation);
+            assertEquals(Boolean.FALSE, error.get("retryable"), operation);
+            Map<?, ?> details = (Map<?, ?>) error.get("details");
+            assertEquals("message", details.get("field"), operation);
+            assertEquals(AgentOperationSchemaCatalog.MAX_CHAT_MESSAGE_LENGTH, details.get("maxLength"), operation);
+            assertEquals(AgentOperationSchemaCatalog.MAX_CHAT_MESSAGE_LENGTH + 1, details.get("actualLength"), operation);
+        }
+    }
+
+    @Test
     void exposesLiveCommandDescriptorsToTheEmbeddedEditor() {
         var commands = api.commandDescriptors();
 

@@ -95,7 +95,8 @@ class AgentOperationSchemaCatalogTest {
         assertTrue(valid("resources.all", Map.of()));
         assertTrue(valid("chat.send", Map.of("message", "test", "team", true)));
         assertTrue(valid("chat.send", Map.of("message", "private", "playerId", 0)));
-        assertFalse(valid("chat.send", Map.of("message", "x".repeat(2049))));
+        assertTrue(valid("chat.send", Map.of("message", "x".repeat(AgentOperationSchemaCatalog.MAX_CHAT_MESSAGE_LENGTH))));
+        assertFalse(valid("chat.send", Map.of("message", "x".repeat(AgentOperationSchemaCatalog.MAX_CHAT_MESSAGE_LENGTH + 1))));
         assertTrue(valid("chat.messages", Map.of("since", 0, "limit", 10)));
         assertFalse(valid("chat.messages", Map.of("limit", 501)));
         assertTrue(valid("chat.sendServer", Map.of("message", "test")));

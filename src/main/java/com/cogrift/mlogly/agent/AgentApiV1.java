@@ -205,6 +205,15 @@ public final class AgentApiV1 {
 
             Map<String, Object> payload = mapOrEmpty(request.get("payload"));
             activityPayload = payload;
+            if ((operation.equals("chat.send") || operation.equals("chat.sendServer"))
+                && payload.get("message") instanceof String message
+                && message.length() > AgentOperationSchemaCatalog.MAX_CHAT_MESSAGE_LENGTH) {
+                throw new ApiException("CHAT_MESSAGE_TOO_LONG",
+                    "Chat message exceeds the maximum allowed length of " + AgentOperationSchemaCatalog.MAX_CHAT_MESSAGE_LENGTH + " characters",
+                    400, false, AgentJson.object("field", "message",
+                        "maxLength", AgentOperationSchemaCatalog.MAX_CHAT_MESSAGE_LENGTH,
+                        "actualLength", message.length()));
+            }
             meta = mapOrEmpty(request.get("meta"));
             responseContext.set(new RequestContext(operation, meta));
             int timeoutMs = boundedInt(meta.get("timeoutMs"), 5000, 100, MAX_TIMEOUT_MS, "meta.timeoutMs");

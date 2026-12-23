@@ -21,6 +21,7 @@ import java.util.regex.Pattern;
  */
 public final class AgentOperationSchemaCatalog {
     public static final int VERSION = 1;
+    public static final int MAX_CHAT_MESSAGE_LENGTH = 2048;
     public static final String SCHEMA_DIALECT = "https://json-schema.org/draft/2020-12/schema";
     private static final Map<String, Operation> OPERATIONS = new LinkedHashMap<>();
 
@@ -217,9 +218,9 @@ public final class AgentOperationSchemaCatalog {
         add("resources.block","http-json","none",false,true,schema(List.of("x","y"),props("x",integer(0,32767,null),"y",integer(0,32767,null),"mode",objectWith("type","string","enum",List.of("items","liquids","both")))),response(List.of("items","liquids","capacity"),props("items",objectAny(),"liquids",objectAny(),"capacity",objectAny())));
         add("resources.core","http-json","none",false,true,schema(List.of(),props("teamId",integer(0,255,null))),response(List.of("items","liquids"),props("items",objectAny(),"liquids",objectAny(),"teamId",integer(0,255,null))));
         add("resources.all","http-json","none",false,true,schema(List.of(),props()),response(List.of("cores"),props("cores",array(objectAny(),256))));
-        add("chat.send","http-json","always",false,true,"write",schema(List.of("message"),props("message",str(2048),"team",bool(false),"playerId",integer(0,Integer.MAX_VALUE,null),"asAdmin",bool(false))),response(List.of("ok","messageId"),props("ok",bool(),"messageId",str(128))));
+        add("chat.send","http-json","always",false,true,"write",schema(List.of("message"),props("message",str(MAX_CHAT_MESSAGE_LENGTH),"team",bool(false),"playerId",integer(0,Integer.MAX_VALUE,null),"asAdmin",bool(false))),response(List.of("ok","messageId"),props("ok",bool(),"messageId",str(128))));
         add("chat.messages","http-json","none",false,true,schema(List.of(),props("since",number(0,null,null),"limit",integer(1,500,100),"team",bool(false))),response(List.of("messages"),props("messages",array(objectAny(),500))));
-        add("chat.sendServer","http-json","always",false,true,"write",schema(List.of("message"),props("message",str(2048))),response(List.of("ok","messageId"),props("ok",bool(),"messageId",str(128))));
+        add("chat.sendServer","http-json","always",false,true,"write",schema(List.of("message"),props("message",str(MAX_CHAT_MESSAGE_LENGTH))),response(List.of("ok","messageId"),props("ok",bool(),"messageId",str(128))));
         add("chat.typing.set","http-json","always",false,true,"write",schema(List.of("typing"),props("typing",bool(),"durationMs",integer(250,60000,5000))),response(List.of("typing","remainingMs","scope"),props("typing",bool(),"expiresAt",nullableNumber(0,null),"remainingMs",integer(0,60000,null),"scope",str(16))));
         add("chat.typing.get","http-json","none",false,true,schema(List.of(),props()),response(List.of("typing","remainingMs","scope"),props("typing",bool(),"expiresAt",nullableNumber(0,null),"remainingMs",integer(0,60000,null),"scope",str(16))));
 
