@@ -120,12 +120,23 @@ Live verification | Bootstrap: meta.delta:null, bootstrapRequired:true and boots
 - Ollama HTTP 400 caused by context length is retried once with a smaller context and compact output schema. Invalid JSON has a separate compact retry.
 - Model name, inference endpoint, generation parameters, and Qwen settings are not changed by this controller fix.
 
-### Verification record
+### Test coverage contract
 
-- Build: `cleanTest test jar` completed successfully; Java unit tests passed.
-- Controller tests: all 27 Python tests passed, including a 13-page, 1,257-block cursor scan and an HTTP 400 reduced-context retry.
-- Live client: Mindustry 160.5 / mod 0.3.0 reported `alive`; installed JAR SHA-256 matched the build artifact.
-- Live journal: healthy and durable, below the 8 MiB cap; journal inspection contained no read-only operations.
-- Live read test: ten `snapshot.create` requests produced no `snapshot.create` journal entries and no megabyte-scale growth. A small byte increase came from concurrent mutation/acknowledgement records.
-- Live scan: `WORLD_SCAN_COMPLETE`, 13 pages, 1,257/1,257 blocks.
-- Live workers: `runtime-auditor` returned to `RUNNING` and emitted a successful report. Seven consecutive main inference cycles completed; one context-length HTTP 400 and one invalid-JSON response were recovered by their compact retries, with no terminal inference errors in that run.
+- Controller tests cover cursor exhaustion, partial scans, retryable API failures, reduced-context inference retries, and worker scheduling.
+- Read-only snapshots must not create durable mutation-journal entries.
+- A scan is complete only when all cursor pages are consumed and the accumulated block count reaches the server-reported total.
+- Worker success is verified from a world-state readback, not from an HTTP/API success response alone.
+
+## 2026-12-23 — worker action/readback contract
+
+- A worker's `completed`/`ok` report is valid only when its audit contains a mutating operation and an independent readback with `verified=true` (or `stateChanged=true`). Scan-only, read-only, empty-action, and failed-readback cycles report `error`.
+- `build.queue.add` is verified by matching the requested plan in `build.queue.list` or by observing the requested block type at the planned tile with `world.query.tile`. A queue that drains immediately is not treated as failure when the world tile confirms the placed block.
+- `unit.command` is verified by `unit.getState` target readback; an API `ok` or non-empty `applied` response alone is not proof of movement. On remote multiplayer servers, a local CommandAI target can be overwritten by authoritative server state; for an actual unit move, the exploration worker uses same-team `player.possess` → `player.moveTo`, verifies coordinate progress, then restores the original player unit with a second same-team `player.possess`. `player.unpossess` without a restore target is not used for worker handoff. The controller restores the original unit with a second same-team `player.possess` and accepts restoration only when `player.get.unitId` equals the original unit ID. A bare `Call.unitClear` response is not proof of restoring the original unit.
+- `player.moveTo` is verified by `player.get`: the local player's position must change and become closer to the requested target. Test-mode calls are excluded from live verification.
+- `chat.send` accepts a non-empty string `message` of at most 2,048 characters. The controller normalizes text aliases and verifies the returned message ID in chat history. It omits `playerId` and `team` because private and team messages require unavailable server-side player access in client mode; the client sends a public reply through `Call.sendChatMessage`. A single reply is allowed per incoming message, with one bounded fallback only when the model reply is absent or invalid; malformed model payloads are normalized to `{message}` before dispatch.
+- Scan centers/bounds are deduplicated across recent scans. `NO_FRESH_SCAN_CENTER` is an action error, never a successful worker report. Scanning is limited to 30% of a rolling 60-second window; workers must use the remaining cycle budget for build, movement, unit, or other gameplay actions.
+- A tile with `type=air` and `team=-1` is empty neutral terrain, not a foreign structure. Building placement still requires a complete footprint check and must not overlap any existing structure, core, reactor, or enemy-owned tile.
+- `explore` and production workers are assigned execution directives rather than scan-only duties. Exploration targets are expressed in world coordinates; tile-to-world conversion is performed by the controller context.
+
+- Live possession experiment: `player.possess` → `player.moveTo` moved a same-team Corvus by a measured 7.4 world units toward the requested point. `player.unpossess`/`Call.unitClear` did not restore the original Mono; a unique-idempotency-key `player.possess` to the original unit restored it, verified by `player.get.unitId`. The controller now encodes this restoration as a second `player.possess` call, avoiding reliance on an unavailable `restoreUnitId` field in the current client API.
+- Build capability: the live client currently controls a Mono and `build.queue.status`/`build.queue.add` return `PLAYER_NOT_BUILDER`; no allied builder-capable unit is present in `unit.list`. The production worker must report this as blocked and back off rather than scanning or reporting success.

@@ -33,7 +33,8 @@ class ControllerReliabilityTests(unittest.TestCase):
         controller.PLAYER_UNAVAILABLE_LOGGED = False
         controller.PLAYER_RETRY_AFTER = 0
         controller.snapshot_cursor = None
-
+        controller.SCAN_DURATION_SAMPLES = []
+        controller.ACTIVE_POSSESSIONS.clear()
     def test_persistent_workers_are_selected_round_robin(self):
         workers = [
             {"id": "surge-production", "task": "produce", "priority": 100, "state": "RUNNING"},
@@ -203,7 +204,7 @@ class ControllerReliabilityTests(unittest.TestCase):
                                               side_effect=lambda wid, status, detail: reports.append((wid, status, detail)) or True))
             with self.assertRaises(TimeoutError):
                 controller.run_worker({"id": "explore", "task": "scan"}, {"players": {"players": []}})
-            self.assertEqual(reports[0][0:2], ("explore", "cycle-error"))
+            self.assertEqual(reports[0][0:2], ("explore", "error"))
             self.assertIn("TimeoutError", reports[0][2])
 
     def test_api_error_classes(self):
@@ -390,7 +391,7 @@ class ControllerReliabilityTests(unittest.TestCase):
             self.assertEqual(calls, [])
             allowed = controller.execute_actions([action], "test", allow_player=True)
         self.assertEqual(allowed[0]["status"], "ok")
-        self.assertIn("raw player.moveTo", calls[0][0])
+        self.assertTrue(any("raw player.moveTo" in call[0] for call in calls))
 
     def test_chat_fastpath_executes_chat_send_without_model(self):
         calls = []
@@ -532,6 +533,108 @@ class ControllerReliabilityTests(unittest.TestCase):
             memory = json.loads((root / "feedback.json").read_text())
             self.assertEqual(memory["recentScans"][-1]["x"], 376)
             self.assertEqual(memory["recentScans"][-1]["y"], 174)
+
+
+    def test_chat_send_normalizes_schema_and_omits_private_recipient(self):
+        payload = controller.normalize_action_payload("chat.send", {"text": "  ответ  ", "color": "red", "team": True}, 123)
+        self.assertEqual(payload, {"message": "ответ"})
+        self.assertLessEqual(len(payload["message"]), 2048)
+
+    def test_worker_success_report_requires_verified_readback(self):
+        calls = []
+        with patch.object(controller, "tty", side_effect=lambda lines, **kwargs: calls.append(json.loads(lines[0].split(" ", 2)[2])) or [{"status": "ok", "payload": {}}]), patch.object(controller, "log"):
+            controller.report_worker("explore", "completed", json.dumps({"audit": [{"action": {"op": "player.moveTo", "payload": {"playerId": 1}}, "readback": {"verified": True}, "stateChanged": True}]}))
+            controller.report_worker("surge-production", "completed", json.dumps({"audit": [{"action": {"op": "build.queue.add", "payload": {"plans": []}}, "readback": {"verified": False}, "stateChanged": False}]}))
+        self.assertEqual(calls[0]["status"], "completed")
+        self.assertEqual(calls[1]["status"], "error")
+        self.assertIn("readback=not-run", calls[1]["detail"])
+
+    def test_worker_scan_without_mutation_is_reported_as_error(self):
+        reports = []
+        answer = {"actions": [{"op": "world.query.blocksInRadius", "payload": {"x": 1, "y": 1, "radius": 20}}], "workerReports": []}
+        with patch.object(controller, "tty", return_value=[{"status": "ok", "payload": {"units": []}}]), patch.object(controller, "infer", return_value=answer), patch.object(controller, "execute_actions", return_value=[{"op": "world.query.blocksInRadius", "status": "ok", "scan": {"pages": 1, "read": 10}}]), patch.object(controller, "report_worker", side_effect=lambda wid, status, detail: reports.append((wid, status, detail)) or True):
+            controller.run_worker({"id": "explore", "task": "scan"}, {"players": {"players": []}, "coreLocations": []})
+        self.assertEqual(reports[0][1], "error")
+        self.assertIn("scan-only", reports[0][2]); self.assertIn("verified", reports[0][2])
+
+
+    def test_build_readback_accepts_completed_tile_when_queue_has_drained(self):
+        def fake_tty(lines, **kwargs):
+            if "build.queue.list" in lines[0]:
+                return [{"status": "ok", "payload": {"plans": [], "total": 0}}]
+            return [{"status": "ok", "payload": {"x": 270, "y": 459, "type": "surge-smelter", "team": 1}}]
+        entry = {"op": "build.queue.add", "status": "ok", "payload": {"plans": [{"x": 270, "y": 459, "type": "surge-smelter"}]}, "response": {"accepted": [{"x": 270, "y": 459, "type": "surge-smelter"}]}}
+        with patch.object(controller, "tty", side_effect=fake_tty):
+            readback = controller.readback_action(entry)
+        self.assertTrue(readback["verified"])
+        self.assertTrue(readback["plans"][0]["built"])
+
+
+    def test_possession_readback_verifies_unit_and_release(self):
+        responses = [
+            [{"status": "ok", "payload": {"unitId": 77, "controllerType": "Player"}}],
+            [{"status": "ok", "payload": {"unitId": 88, "controllerType": "Player"}}],
+        ]
+        with patch.object(controller, "tty", side_effect=responses):
+            possessed = controller.readback_action({"op": "player.possess", "status": "ok", "payload": {"playerId": 1, "target": "unit", "targetId": 77}})
+            released = controller.readback_action({"op": "player.unpossess", "status": "ok", "payload": {"playerId": 1, "restoreUnitId": 88}})
+        self.assertTrue(possessed["verified"])
+        self.assertTrue(released["verified"])
+
+
+
+
+    def test_unpossess_restores_original_unit_from_possession_ledger(self):
+        controller.ACTIVE_POSSESSIONS[1] = 77
+        payload = controller.normalize_action_payload("player.unpossess", {"playerId": 1})
+        self.assertEqual(payload, {"playerId": 1, "restoreUnitId": 77})
+
+    def test_chat_send_uses_first_nonempty_string_alias(self):
+        payload = controller.normalize_action_payload("chat.send", {"message": None, "text": " ответ ", "content": "ignored"})
+        self.assertEqual(payload, {"message": "ответ"})
+
+    def test_unit_list_drops_hallucinated_filter_and_maps_team_alias(self):
+        payload = controller.normalize_action_payload("unit.list", {"teamId": 1, "typeFilter": "worker", "radius": 120})
+        self.assertEqual(payload, {"team": 1, "radius": 120})
+
+    def test_worker_without_action_reports_error_not_success(self):
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(controller, "infer", return_value={"actions": [], "reason": "no-op"}))
+            stack.enter_context(patch.object(controller, "execute_actions", return_value=[]))
+            report = stack.enter_context(patch.object(controller, "report_worker"))
+            controller.run_worker({"id": "explore", "task": "scan", "priority": 1}, {"players": {"players": []}, "coreLocations": []})
+        report.assert_called_once()
+        self.assertEqual(report.call_args.args[1], "error")
+        self.assertIn("No action selected", report.call_args.args[2])
+
+    def test_player_move_readback_requires_coordinate_delta_toward_target(self):
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(controller, "tty", return_value=[{"status": "ok", "payload": {"id": 7, "x": 18.0, "y": 20.0}}]))
+            stack.enter_context(patch.object(controller.time, "sleep"))
+            result = controller.readback_action({"op": "player.moveTo", "status": "ok", "payload": {"playerId": 7}, "response": {"x": 10.0, "y": 20.0, "targetX": 30.0, "targetY": 20.0}})
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["before"], {"x": 10.0, "y": 20.0})
+        self.assertEqual(result["after"], {"x": 18.0, "y": 20.0})
+
+    def test_scan_budget_caps_exploration_to_thirty_percent(self):
+        controller.SCAN_DURATION_SAMPLES = [(controller.time.monotonic(), 19.0)]
+        self.assertFalse(controller.scan_budget_available())
+        controller.SCAN_DURATION_SAMPLES = [(controller.time.monotonic(), 10.0)]
+        self.assertTrue(controller.scan_budget_available())
+
+
+    def test_compact_context_preserves_explore_possession_handoff(self):
+        compact = controller.compact_inference_context({
+            "activeWorker": {"id": "explore", "task": "move an allied unit"},
+            "agentPlayer": {"id": 1, "team": 1, "unitId": 7, "x": 100.0, "y": 200.0},
+            "exploreUnit": {"id": 8, "type": "antumbra", "team": 1},
+            "exploreTarget": {"x": 500, "y": 600},
+            "coreWorldLocations": [{"x": 100, "y": 200}],
+            "players": {"players": [{"id": 1, "unitId": 7, "team": 1}]},
+        })
+        self.assertEqual(compact["agentPlayer"]["unitId"], 7)
+        self.assertEqual(compact["exploreUnit"]["id"], 8)
+        self.assertEqual(compact["exploreTarget"], {"x": 500, "y": 600})
 
 
 if __name__ == "__main__":
