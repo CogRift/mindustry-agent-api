@@ -20,6 +20,8 @@ class ControllerReliabilityTests(unittest.TestCase):
         stack.enter_context(patch.object(controller, "ROOT", root))
         stack.enter_context(patch.object(controller, "LOG", root / "controller.log"))
         stack.enter_context(patch.object(controller, "SNAPSHOT_FILE", root / "snapshot.json"))
+        stack.enter_context(patch.object(controller, "MEMORY_FILE", root / "memory.json"))
+        stack.enter_context(patch.object(controller, "FEEDBACK_FILE", root / "feedback.json"))
         stack.enter_context(patch.object(controller, "OPS", root / "ops.txt"))
         stack.enter_context(patch.object(controller, "API_MIN_INTERVAL", 0))
         controller.LAST_API_CALL = 0
@@ -48,14 +50,14 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(wrapped["id"], "surge-production")
         self.assertIsNone(controller.select_runnable_worker([], 0)[0])
 
-    def test_model_operation_enum_excludes_hallucinated_and_chat_operations(self):
+    def test_model_operation_enum_allows_chat_but_excludes_hallucinated_operations(self):
         allowed = controller.OUTPUT_SCHEMA["properties"]["actions"]["items"]["properties"]["op"]["enum"]
         self.assertIn("world.query.blocksInRadius", allowed)
         self.assertNotIn("resources.all", allowed)
         self.assertNotIn("worker.find", allowed)
         self.assertNotIn("worker.runnable", allowed)
         self.assertNotIn("world.query.blocksInRadiusNext", allowed)
-        self.assertNotIn("chat.send", allowed)
+        self.assertIn("chat.send", allowed)
         self.assertNotIn("worker.register", allowed)
         self.assertNotIn("worker.pause", allowed)
         self.assertNotIn("worker.list", allowed)
@@ -150,6 +152,46 @@ class ControllerReliabilityTests(unittest.TestCase):
             self.assertEqual(request["model"], controller.MODEL)
             self.assertIs(request["think"], False)
             self.assertEqual(request["options"], {"num_predict": 256, "temperature": 0.1})
+
+    def test_http400_chat_retry_preserves_message_and_allows_chat_send(self):
+        captured = []
+        response = {"message": {"content": json.dumps({"memory": "replied", "actions": [{"op": "chat.send", "payload": {"message": "Привет!"}}], "workerReports": []})}}
+        class FakeResponse:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self): return json.dumps(response).encode()
+        def fake_urlopen(request, timeout):
+            captured.append(json.loads(request.data.decode()))
+            if len(captured) == 1:
+                raise controller.urllib.error.HTTPError("http://ollama/api/chat", 400, "context too long", {}, io.BytesIO(b'{"error":"context length exceeded"}'))
+            return FakeResponse()
+        context = {"goal": "chat", "chat": [{"playerName": "User", "text": "привет"}], "players": {"players": []}}
+        with patch.object(controller.urllib.request, "urlopen", side_effect=fake_urlopen):
+            answer = controller.infer(context, "short chat prompt")
+        self.assertEqual(answer["actions"][0]["op"], "chat.send")
+        second_context = json.loads(captured[1]["messages"][1]["content"])
+        self.assertEqual(second_context["chat"][0]["text"], "привет")
+        self.assertIn("always return exactly one chat.send", captured[1]["messages"][0]["content"])
+
+    def test_invalid_json_chat_retry_does_not_forbid_chat_send(self):
+        captured = []
+        responses = [
+            {"message": {"content": "not json"}},
+            {"message": {"content": json.dumps({"memory": "replied", "actions": [{"op": "chat.send", "payload": {"message": "Привет!"}}], "workerReports": []})}},
+        ]
+        class FakeResponse:
+            def __init__(self, data): self.data = data
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self): return json.dumps(self.data).encode()
+        def fake_urlopen(request, timeout):
+            captured.append(json.loads(request.data.decode()))
+            return FakeResponse(responses[len(captured)-1])
+        context = {"goal": "chat", "chat": [{"playerName": "User", "text": "привет"}], "players": {"players": []}}
+        with patch.object(controller.urllib.request, "urlopen", side_effect=fake_urlopen):
+            answer = controller.infer(context, "short chat prompt")
+        self.assertEqual(answer["actions"][0]["op"], "chat.send")
+        self.assertIn("always return exactly one chat.send", captured[1]["messages"][0]["content"])
 
     def test_worker_cycle_reports_inference_failure(self):
         with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
@@ -282,6 +324,161 @@ class ControllerReliabilityTests(unittest.TestCase):
             log = (root / "controller.log").read_text()
             self.assertEqual(log.count("API_CLASS PLAYER_UNAVAILABLE"), 1)
             self.assertGreater(controller.PLAYER_RETRY_AFTER, time.monotonic())
+
+
+    def test_unanswered_chat_is_recovered_after_controller_restart(self):
+        memory = {
+            "lastChatResponseAt": 1000,
+            "pendingChat": [],
+            "recentChat": [
+                {"id": "old", "time": 900, "playerName": "Other", "text": "old"},
+                {"id": "new", "time": 1100, "playerName": "Other", "text": "какой ты ИИ?"},
+                {"id": "self", "time": 1200, "playerName": "Surge Ylloy", "text": "reply"},
+            ],
+        }
+        recovered = controller.recover_pending_chat(memory)
+        self.assertEqual([x["id"] for x in recovered], ["new"])
+        self.assertEqual(memory["pendingChat"], recovered)
+
+    def test_chat_fastpath_matches_greetings_and_identity_questions(self):
+        for value in ["привет", "Привет!", "hello", "ку", "добрый день"]:
+            self.assertIn("Привет!", controller.fast_chat_reply([{"text": value}]))
+        self.assertIn("игровой ИИ-агент", controller.fast_chat_reply([{"text": "какой ты ИИ?"}]))
+        self.assertIsNone(controller.fast_chat_reply([{"text": "построй турели"}]))
+        self.assertIsNone(controller.fast_chat_reply([{"text": "привет"}, {"text": "ку"}]))
+
+    def test_chat_fastpath_executes_chat_send_without_model(self):
+        calls = []
+        with patch.object(controller, "tty", side_effect=lambda lines, **kwargs: calls.append(lines) or [{"status": "ok", "payload": {}}]):
+            reply = controller.fast_chat_reply([{"text": "привет"}])
+            result = controller.execute_actions([{"op": "chat.send", "payload": {"message": reply}}], "test-fast-chat", allow_chat=True)
+        self.assertEqual(result[0]["status"], "ok")
+        self.assertTrue(calls[0][0].startswith("raw chat.send "))
+        payload = json.loads(calls[0][0][len("raw chat.send "):])
+        self.assertIn("Привет!", payload["message"])
+
+    def test_chat_inference_uses_short_generation_budget(self):
+        import inspect
+        self.assertIn("num_predict=256", inspect.signature(controller.infer).parameters["num_predict"].name + "=" + str(inspect.signature(controller.infer).parameters["num_predict"].default))
+
+    def test_chat_messages_from_local_agent_are_not_queued_as_incoming(self):
+        memory = {"recentChat": [], "pendingChat": []}
+        added = controller.append_chat_messages(memory, [
+            {"playerName": "Surge Ylloy", "text": "reply"},
+            {"playerName": "OtherPlayer", "text": "привет"},
+        ])
+        self.assertEqual(len(added), 1)
+        self.assertEqual(added[0]["playerName"], "OtherPlayer")
+        self.assertEqual(memory["pendingChat"], added)
+
+    def test_chat_send_is_allowed_only_when_processing_incoming_chat(self):
+        calls = []
+        with patch.object(controller, "tty", side_effect=lambda rows, health_probe=False: calls.append(rows) or [{"status": "ok", "payload": {"ok": True}}]):
+            denied = controller.execute_actions([{"op": "chat.send", "payload": {"message": "hello"}}], "main", allow_chat=False)
+            self.assertEqual(denied, [])
+            self.assertEqual(calls, [])
+            allowed = controller.execute_actions([{"op": "chat.send", "payload": {"message": "hello"}}], "chat-interrupt", allow_chat=True)
+            self.assertEqual(allowed[0]["status"], "ok")
+            self.assertIn("chat.send", calls[0][0])
+
+    def test_agent_player_detection_uses_configured_local_player_name(self):
+        with patch.object(controller, "AGENT_PLAYER_NAME", "Surge Ylloy"):
+            self.assertTrue(controller.is_agent_player({"name": "[gray][1111][] [gold]Surge Ylloy", "team": 1}))
+            self.assertFalse(controller.is_agent_player({"name": "OtherPlayer", "team": 1}))
+
+    def test_compact_context_preserves_structured_allied_core_coordinates(self):
+        cores = [{"x": i * 10, "y": i * 20, "teamId": 1, "items": {"copper": 100000}} for i in range(20)]
+        compact = controller.compact_inference_context({"goal": "scan", "coreLocations": cores})
+        self.assertEqual(len(compact["coreLocations"]), 20)
+        self.assertEqual(compact["coreLocations"][7], {"x": 70, "y": 140, "teamId": 1})
+        self.assertNotIn("items", compact["coreLocations"][0])
+
+    def test_compact_context_preserves_exact_ore_sample_coordinates(self):
+        samples = {"titanium": [{"x": 321, "y": 654, "block": "air", "teamId": 1, "oreItem": "titanium"}]}
+        compact = controller.compact_inference_context({
+            "goal": "production", "recentScans": [{"x": 300, "y": 640, "radius": 20,
+            "oreCounts": {"titanium": 46}, "oreSamples": samples}]
+        })
+        self.assertEqual(compact["recentScans"][0]["oreSamples"]["titanium"][0]["x"], 321)
+        self.assertEqual(compact["recentScans"][0]["oreSamples"]["titanium"][0]["teamId"], 1)
+
+    def test_compact_context_preserves_plans_building_errors_and_scan_history(self):
+        context = {
+            "goal": "work",
+            "plans": {"plans": [{"id": "p1"}]},
+            "building": {"total": 2},
+            "actionErrors": [{"op": "build.queue.add", "error": {"code": "INVALID_PAYLOAD"}}],
+            "recentScans": [{"x": 100, "y": 200, "radius": 20}],
+        }
+        compact = controller.compact_inference_context(context)
+        self.assertEqual(compact["plans"]["plans"][0]["id"], 'p1')
+        self.assertEqual(compact["building"]["total"], 2)
+        self.assertEqual(compact["actionErrors"][0]["error"]["code"], 'INVALID_PAYLOAD')
+        self.assertEqual(compact["recentScans"][0]["x"], 100)
+
+    def test_action_error_attaches_exact_operation_help_for_next_inference(self):
+        with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
+            root = pathlib.Path(td)
+            self.isolated(stack, root)
+            controller.OPERATION_HELP_CACHE = {}
+            schema = {"operation": "build.queue.add", "payloadSchema": {"required": ["plans"]}}
+            def fake_tty(lines, health_probe=False):
+                if "core.getCapabilities" in lines[0]:
+                    return [{"status": "ok", "payload": {"operationSchemas": {"build.queue.add": schema}}}]
+                return [{"status": "error", "error": {"code": "INVALID_PAYLOAD", "message": "plans missing"}}]
+            stack.enter_context(patch.object(controller, "tty", side_effect=fake_tty))
+            result = controller.execute_actions([
+                {"op": "build.queue.add", "payload": {"plans": [{"x": 1, "y": 2, "type": "conveyor"}]}}
+            ], "test", allow_build=True)
+            self.assertEqual(result[0]["status"], "error")
+            memory = json.loads((root / "feedback.json").read_text())
+            error = memory["actionErrors"][-1]
+            self.assertEqual(error["error"]["code"], "INVALID_PAYLOAD")
+            self.assertEqual(error["help"], schema)
+            self.assertEqual(error["payload"], {"plans": [{"x": 1, "y": 2, "type": "conveyor"}]})
+
+    def test_successful_operation_clears_previous_error_feedback(self):
+        with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
+            root = pathlib.Path(td)
+            self.isolated(stack, root)
+            (root / "feedback.json").write_text(json.dumps({
+                "actionErrors": [{"op": "plan.get", "error": {"code": "INVALID_PAYLOAD"}}],
+                "recentScans": [],
+            }))
+            controller.clear_action_error("plan.get")
+            feedback = json.loads((root / "feedback.json").read_text())
+            self.assertEqual(feedback["actionErrors"], [])
+
+    def test_recent_scan_center_is_redirected_to_a_fresh_allied_core_sector(self):
+        with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
+            root = pathlib.Path(td)
+            self.isolated(stack, root)
+            controller.OPERATION_HELP_CACHE = {}
+            controller.remember_scan({"x": 230, "y": 482, "radius": 20}, "test",
+                                     {"read": 1257, "oreCounts": {"sand": 1257}})
+            seen = []
+            def fake_tty(lines, health_probe=False):
+                seen.append(json.loads(lines[0].split(" ", 2)[2]))
+                return [{"status": "ok", "payload": {"blocks": [], "total": 0, "hasMore": False}}]
+            stack.enter_context(patch.object(controller, "tty", side_effect=fake_tty))
+            result = controller.execute_actions([
+                {"op": "world.query.blocksInRadius", "payload": {"x": 230, "y": 482, "radius": 20}}
+            ], "test", core_locations=[{"x": 256, "y": 451, "teamId": 1}, {"x": 500, "y": 500, "teamId": 1}])
+            self.assertEqual(result[0]["status"], "ok")
+            self.assertNotEqual((seen[0]["x"], seen[0]["y"]), (230, 482))
+            self.assertGreaterEqual((seen[0]["x"]-230)**2+(seen[0]["y"]-482)**2, 40**2)
+            feedback = json.loads((root / "feedback.json").read_text())
+            self.assertEqual(feedback["recentScans"][-1]["x"], seen[0]["x"])
+
+    def test_successful_scan_centers_are_persisted_to_prevent_repeats(self):
+        with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
+            root = pathlib.Path(td)
+            self.isolated(stack, root)
+            controller.remember_scan({"x": 376, "y": 174, "radius": 20}, "worker:explore",
+                                     {"read": 1257, "oreCounts": {"sand": 1113}})
+            memory = json.loads((root / "feedback.json").read_text())
+            self.assertEqual(memory["recentScans"][-1]["x"], 376)
+            self.assertEqual(memory["recentScans"][-1]["y"], 174)
 
 
 if __name__ == "__main__":
