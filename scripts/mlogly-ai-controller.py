@@ -302,7 +302,8 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
    raw=json.dumps(compact,ensure_ascii=False,separators=(",",":"))
   if len(raw)>budget:
    compact["goal"]=str(compact.get("goal", ""))[:80]
-   compact["activeWorker"]["task"]=str(compact["activeWorker"].get("task", ""))[:120]
+   active_compact=compact.setdefault("activeWorker",{})
+   active_compact["task"]=str(active_compact.get("task", ""))[:120]
    compact["events"]=[]; compact["chat"]=[]
   return compact
  def request_chat(request_context, request_system, schema):

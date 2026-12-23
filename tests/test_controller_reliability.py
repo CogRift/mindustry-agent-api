@@ -939,6 +939,18 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(calls[1]["status"], "error")
         self.assertIn("readback=not-run", calls[1]["detail"])
 
+    def test_main_inference_truncation_handles_missing_active_worker(self):
+        class FakeResponse:
+            def __enter__(self): return self
+            def __exit__(self, *_args): return False
+            def read(self):
+                return json.dumps({"message": {"content": json.dumps({"memory": "ok", "actions": []})}}).encode()
+        context = {"goal": "inspect", "resources": "R" * 3000, "buildQueue": {}, "events": [], "chat": [], "players": {"players": []}}
+        with patch.object(controller.urllib.request, "urlopen", return_value=FakeResponse()), patch.object(controller, "log"), patch.object(controller, "metric_add"):
+            answer = controller.infer(context, system="S" * 4000, num_predict=8, think=False, model="test-model")
+        self.assertEqual(answer["memory"], "ok")
+        self.assertEqual(answer["actions"], [])
+
     def test_server_join_uses_backoff_after_capacity_or_transport_failure(self):
         old_retry = controller.SERVER_JOIN_RETRY_UNTIL
         controller.SERVER_JOIN_RETRY_UNTIL = 200.0
