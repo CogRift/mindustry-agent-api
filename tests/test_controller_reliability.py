@@ -171,7 +171,7 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(answer["actions"][0]["op"], "chat.send")
         second_context = json.loads(captured[1]["messages"][1]["content"])
         self.assertEqual(second_context["chat"][0]["text"], "привет")
-        self.assertIn("always return exactly one chat.send", captured[1]["messages"][0]["content"])
+        self.assertIn("one chat.send", captured[1]["messages"][0]["content"])
 
     def test_invalid_json_chat_retry_does_not_forbid_chat_send(self):
         captured = []
@@ -191,7 +191,7 @@ class ControllerReliabilityTests(unittest.TestCase):
         with patch.object(controller.urllib.request, "urlopen", side_effect=fake_urlopen):
             answer = controller.infer(context, "short chat prompt")
         self.assertEqual(answer["actions"][0]["op"], "chat.send")
-        self.assertIn("always return exactly one chat.send", captured[1]["messages"][0]["content"])
+        self.assertIn("one chat.send", captured[1]["messages"][0]["content"])
 
     def test_worker_cycle_reports_inference_failure(self):
         with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
@@ -224,7 +224,7 @@ class ControllerReliabilityTests(unittest.TestCase):
                 self.assertTrue(controller.actionable_event({"type": kind, "data": {}}))
 
     def test_chat_batch_normalization_and_deduplication(self):
-        memory = {"recentChat": [], "pendingChat": []}
+        memory = {}
         batch = {"type": "chatBatch", "data": {"messages": [
             {"id": "m1", "sequence": 1, "playerName": "Alice", "text": "help"},
             {"id": "m2", "sequence": 2, "playerName": "Bob", "text": "build"},
@@ -233,7 +233,8 @@ class ControllerReliabilityTests(unittest.TestCase):
         added = controller.append_chat_messages(memory, [envelope])
         self.assertEqual(len(added), 2)
         self.assertEqual(len(controller.append_chat_messages(memory, [envelope])), 0)
-        self.assertEqual([x["id"] for x in memory["pendingChat"]], ["m1", "m2"])
+        self.assertNotIn("pendingChat", memory)
+        self.assertNotIn("recentChat", memory)
 
     def test_model_inference_explicitly_disables_thinking(self):
         captured = {}
@@ -271,7 +272,7 @@ class ControllerReliabilityTests(unittest.TestCase):
             self.assertIs(request.get("think"), False)
             self.assertEqual(request["options"], {"num_predict": 256, "temperature": 0.1})
         self.assertEqual(answer["actions"][0]["op"], "world.query.blocksInRadius")
-        self.assertEqual(captured[1]["format"]["properties"]["actions"]["maxItems"], 1)
+        self.assertEqual(captured[1]["format"]["properties"]["actions"]["maxItems"], 2)
 
     def test_action_parser_normalizes_operation_aliases(self):
         parsed = controller.parse_model_output(
@@ -337,8 +338,9 @@ class ControllerReliabilityTests(unittest.TestCase):
             ],
         }
         recovered = controller.recover_pending_chat(memory)
-        self.assertEqual([x["id"] for x in recovered], ["new"])
-        self.assertEqual(memory["pendingChat"], recovered)
+        self.assertEqual(recovered, [])
+        self.assertNotIn("pendingChat", memory)
+        self.assertNotIn("recentChat", memory)
 
     def test_chat_fastpath_matches_greetings_and_identity_questions(self):
         for value in ["привет", "Привет!", "hello", "ку", "добрый день"]:
@@ -348,6 +350,47 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertIn("Бериллий", controller.fast_chat_reply([{"text": "что такое бериллий"}]))
         self.assertIsNone(controller.fast_chat_reply([{"text": "построй турели"}]))
         self.assertIsNone(controller.fast_chat_reply([{"text": "привет"}, {"text": "ку"}]))
+
+    def test_chat_handoff_is_volatile_and_each_message_is_distinct(self):
+        controller.CHAT_SEEN.clear()
+        memory = {}
+        messages = controller.append_chat_messages(memory, [
+            {"id": "one", "sequence": 7, "time": 10, "playerName": "Alice", "text": "построй"},
+            {"id": "two", "playerName": "Bob", "text": "иди ко мне"},
+        ])
+        self.assertEqual([m["id"] for m in messages], ["one", "two"])
+        self.assertNotIn("pendingChat", memory)
+        self.assertNotIn("recentChat", memory)
+        self.assertEqual(controller.append_chat_messages(memory, [{"id": "one", "sequence": 7, "playerName": "Alice", "time": 10, "text": "построй"}]), [])
+        self.assertEqual(controller.append_chat_messages(memory, [{"sequence": 7, "playerName": "Alice", "time": 10, "text": "построй"}]), [])
+
+    def test_gameplay_plugin_operations_are_in_model_allowlist(self):
+        allowed = controller.OUTPUT_SCHEMA["properties"]["actions"]["items"]["properties"]["op"]["enum"]
+        for op in ("unit.list", "unit.command", "unit.control", "unit.controlMultiple", "player.possess", "player.unpossess", "player.moveTo"):
+            self.assertIn(op, allowed)
+
+    def test_mindustry_color_markup_is_parsed_and_reset(self):
+        parsed = controller.parse_mindustry_text("[red]Danger [#00ff00]green[] normal")
+        self.assertEqual(parsed["plain"], "Danger green normal")
+        self.assertEqual(parsed["segments"], [
+            {"text": "Danger ", "color": "red"},
+            {"text": "green", "color": "#00ff00"},
+            {"text": " normal", "color": "default"},
+        ])
+        message = controller.normalize_chat_messages([{"playerName": "[gray]Agent[]", "text": "[scarlet]привет[]"}])[0]
+        self.assertEqual(message["textPlain"], "привет")
+        self.assertEqual(message["playerNamePlain"], "Agent")
+
+    def test_player_move_is_allowed_only_for_configured_local_agent(self):
+        calls = []
+        action = {"op": "player.moveTo", "payload": {"playerId": 123, "mode": "to", "target": {"x": 10, "y": 20}}}
+        with patch.object(controller, "tty", side_effect=lambda rows, **kwargs: calls.append(rows) or [{"status": "ok", "payload": {"ok": True, "moving": True}}]):
+            denied = controller.execute_actions([action], "test", allow_player=False)
+            self.assertEqual(denied, [])
+            self.assertEqual(calls, [])
+            allowed = controller.execute_actions([action], "test", allow_player=True)
+        self.assertEqual(allowed[0]["status"], "ok")
+        self.assertIn("raw player.moveTo", calls[0][0])
 
     def test_chat_fastpath_executes_chat_send_without_model(self):
         calls = []
@@ -362,7 +405,9 @@ class ControllerReliabilityTests(unittest.TestCase):
     def test_fastpath_is_not_blocked_by_an_existing_chat_inference(self):
         import inspect
         source = inspect.getsource(controller.main) if hasattr(controller, "main") else (ROOT / "scripts/mlogly-ai-controller.py").read_text(encoding="utf-8")
-        self.assertIn("if pending_chat:\n     batch=list(pending_chat[:30])\n     direct_reply=fast_chat_reply(batch)", source)
+        self.assertIn("while chat_inbox and len(chat_futures)<8:", source)
+        self.assertIn("immediate=true", source)
+        self.assertNotIn("pendingChat", source)
         self.assertNotIn("CHAT_MAX_BATCH_SECONDS", source)
 
     def test_chat_inference_uses_short_generation_budget(self):
@@ -370,14 +415,14 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertIn("num_predict=256", inspect.signature(controller.infer).parameters["num_predict"].name + "=" + str(inspect.signature(controller.infer).parameters["num_predict"].default))
 
     def test_chat_messages_from_local_agent_are_not_queued_as_incoming(self):
-        memory = {"recentChat": [], "pendingChat": []}
+        memory = {}
         added = controller.append_chat_messages(memory, [
             {"playerName": "Surge Ylloy", "text": "reply"},
             {"playerName": "OtherPlayer", "text": "привет"},
         ])
         self.assertEqual(len(added), 1)
         self.assertEqual(added[0]["playerName"], "OtherPlayer")
-        self.assertEqual(memory["pendingChat"], added)
+        self.assertNotIn("pendingChat", memory)
 
     def test_chat_send_is_allowed_only_when_processing_incoming_chat(self):
         calls = []

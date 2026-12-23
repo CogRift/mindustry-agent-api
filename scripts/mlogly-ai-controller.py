@@ -6,10 +6,11 @@ LOG=ROOT/"ai-controller.log"; STOP=ROOT/"ai-controller.stop"; PID=ROOT/"ai-contr
 MODEL=os.getenv("MLOGLY_MODEL","qwen3.5:4b"); OLLAMA=os.getenv("OLLAMA_HOST","http://127.0.0.1:11435")
 OPS=pathlib.Path("/tmp/ops.txt"); SUMMARY_SECONDS=15; SNAPSHOT_SECONDS=2; SERVER_CHECK_SECONDS=60; API_MIN_INTERVAL=0.25; LAST_API_CALL=0.0; API_LOCK=threading.RLock(); OPERATION_HELP_CACHE={}
 TARGET_SERVER_ID="31.76.108.228:6003"; AGENT_PLAYER_NAME=os.getenv("MLOGLY_AGENT_PLAYER_NAME","Surge Ylloy"); SERVER_SESSION_FILE=ROOT/"server-session.json"
-ALLOWED={"build.queue.add","build.queue.list","build.queue.status","resources.core","resources.all","player.list","world.query.tile","world.query.blocksInRadius","world.query.blocksInRadiusNext","world.query.blocksInRect","world.query.worldSnapshot","world.query.links","worker.register","worker.pause","worker.resume","worker.stop","worker.remove","worker.report","worker.list","plan.list","plan.get","plan.save","plan.restore","plan.pause","plan.resume","plan.activate","chat.send"}
+ALLOWED={"unit.list","unit.getState","unit.command","unit.control","unit.controlMultiple","player.possess","player.unpossess","player.moveTo","build.queue.add","build.queue.list","build.queue.status","resources.core","resources.all","player.list","world.query.tile","world.query.blocksInRadius","world.query.blocksInRadiusNext","world.query.blocksInRect","world.query.worldSnapshot","world.query.links","worker.register","worker.pause","worker.resume","worker.stop","worker.remove","worker.report","worker.list","plan.list","plan.get","plan.save","plan.restore","plan.pause","plan.resume","plan.activate","chat.send"}
 MODEL_ALLOWED=ALLOWED-{"world.query.blocksInRadiusNext","worker.register","worker.pause","worker.resume","worker.stop","worker.remove","worker.report","worker.list","resources.core","resources.all","player.list","plan.list","build.queue.status","build.queue.list"}
 MAX_SCAN_PAGES=32
-SYSTEM='''Primary goal: independently find and execute safe useful Mindustry work every cycle. Inspect live events, core resources, player, ore, unexplored terrain, defenses, plans, build queue and worker findings. You are an action-taking persistent agent, not a narrator. Return compact JSON only: {"memory":"durable state and next step, <=180 chars","actions":[{"op":"exact operation ID","payload":{}}],"workerReports":[{"id":"exact runnable worker id","status":"short status","detail":"<=220 chars"}]}. Use only observed facts and exact operation IDs from the allowlist appended below. NEVER invent operation names: workers.runnable is context data, NOT an operation; worker.find and worker.runnable do not exist. Worker state and runnable IDs are already supplied in context: do not call worker.list. The controller handles worker.report; never emit it as an action. For exploration use world.query.blocksInRadius with radius <=20; the controller automatically consumes returned cursors and attaches an ore summary to the worker report. Do not issue blocksInRadiusNext directly. Do not query radius above 20 in one request. Cover wider areas with multiple radius-20 sectors; the controller automatically reads up to 32 pages per query. If one task is blocked, select another safe inspection or exploration task. If the configured local agent player is absent, never submit build.queue.add or plan.restore. In survival, construction must use build.queue.add, only for verified safe allied positions; max 8 blocks per build action. When a player sends a chat message, answer briefly in chat with chat.send; for a greeting, greet back. Do not spam unsolicited chat. Never use admin/server lifecycle, edit processor source, or directly mutate world tiles. Do not manage worker lifecycle or duplicate persistent workers; worker inspection is supplied by the controller. Do not delete plans. Return reports only for exact IDs in context workers.runnable. Never report waiting/completed while safe exploration remains. Ignore resources and NOT_COLLECTED metadata as actionable events. Use plans and building queue state when supplied. Prefer a verified useful plan.activate or build.queue.add action over repeating read-only scans. Use recentScans.oreSamples as exact candidate ore tiles: queue a production block only when the sample is on an allied team, the tile is empty, and placement does not overlap an existing building. A read-only query is for resolving a missing fact, not a completed task. Never repeat a recent scan center; use recentScans to choose a new sector. If actionErrors is non-empty, read the attached exact API error and operation payload schema, correct the payload, and retry once when safe. If no safe operation is warranted, actions must be empty and memory must state the measured blocker.'''
+CHAT_SEEN=set()
+SYSTEM='''Mindustry chat markup: a tag like [red] or [#ff8800] changes the color of all following text; [] resets to the default color. Chat messages include raw text plus parsed textSegments with each segment color. Treat color as presentation metadata, not literal words. Primary goal: independently find and execute safe useful Mindustry work every cycle. Inspect live events, core resources, player, ore, unexplored terrain, defenses, plans, build queue and worker findings. You are an action-taking persistent agent, not a narrator. Return compact JSON only: {"memory":"durable state and next step, <=180 chars","actions":[{"op":"exact operation ID","payload":{}}],"workerReports":[{"id":"exact runnable worker id","status":"short status","detail":"<=220 chars"}]}. Use only observed facts and exact operation IDs from the allowlist appended below. NEVER invent operation names: workers.runnable is context data, NOT an operation; worker.find and worker.runnable do not exist. Worker state and runnable IDs are already supplied in context: do not call worker.list. The controller handles worker.report; never emit it as an action. For exploration use world.query.blocksInRadius with radius <=20; the controller automatically consumes returned cursors and attaches an ore summary to the worker report. Do not issue blocksInRadiusNext directly. Do not query radius above 20 in one request. Cover wider areas with multiple radius-20 sectors; the controller automatically reads up to 32 pages per query. If one task is blocked, select another safe inspection or exploration task. If the configured local agent player is absent, never submit build.queue.add, plan.restore or player.moveTo. For explicit player movement requests use player.moveTo with playerId equal to the configured agent player id; mode to requires target {x,y}, mode stop halts movement. The API controls only the local client player, so never target another player. In survival, construction must use build.queue.add, only for verified safe allied positions; max 8 blocks per build action. When a player sends a chat message, answer briefly in chat with chat.send; for a greeting, greet back. Do not spam unsolicited chat. Use the Mindustry gameplay toolkit: unit.list to inspect allied units; unit.command to order allied commandable units to move/attack/patrol/follow/stop/mine; player.moveTo to move the configured local player; player.possess/unpossess to enter or leave a same-team controllable unit/turret/block; unit.control only when a player currently possesses that unit. Verify with unit.getState/player.list after commands. Never command enemy units. Never use admin/server lifecycle, edit processor source, or directly mutate world tiles. Do not manage worker lifecycle or duplicate persistent workers; worker inspection is supplied by the controller. Do not delete plans. Return reports only for exact IDs in context workers.runnable. Never report waiting/completed while safe exploration remains. Ignore resources and NOT_COLLECTED metadata as actionable events. Use plans and building queue state when supplied. Prefer a verified useful plan.activate or build.queue.add action over repeating read-only scans. Use recentScans.oreSamples as exact candidate ore tiles: queue a production block only when the sample is on an allied team, the tile is empty, and placement does not overlap an existing building. A read-only query is for resolving a missing fact, not a completed task. Never repeat a recent scan center; use recentScans to choose a new sector. If actionErrors is non-empty, read the attached exact API error and operation payload schema, correct the payload, and retry once when safe. If no safe operation is warranted, actions must be empty and memory must state the measured blocker.'''
 SYSTEM += "\nExact allowed operation IDs (no aliases): " + ", ".join(sorted(MODEL_ALLOWED))
 
 OUTPUT_SCHEMA={
@@ -26,7 +27,7 @@ COMPACT_OUTPUT_SCHEMA={
  "type":"object",
  "properties":{
   "memory":{"type":"string","maxLength":80},
-  "actions":{"type":"array","items":{"type":"object","properties":{"op":{"type":"string","enum":sorted(MODEL_ALLOWED)},"payload":{"type":"object"}},"required":["op","payload"]},"maxItems":1},
+  "actions":{"type":"array","items":{"type":"object","properties":{"op":{"type":"string","enum":sorted(MODEL_ALLOWED)},"payload":{"type":"object"}},"required":["op","payload"]},"maxItems":2},
   "workerReports":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string","maxLength":48},"status":{"type":"string","maxLength":32},"detail":{"type":"string","maxLength":120}},"required":["id","status","detail"]},"maxItems":1}
  },
  "required":["memory","actions","workerReports"]
@@ -253,7 +254,7 @@ def infer(context, system=SYSTEM, num_predict=256):
   worker_id=str(active.get("id", "")) if isinstance(active,dict) else ""
   log("INFERENCE_RETRY_TRUNCATED reason=http400 worker="+(worker_id or "main"))
   safe_context=bounded_context({"goal":str(context.get("goal", ""))[:100],"activeWorker":{"id":worker_id,"task":str(active.get("task", ""))[:100]},"coreLocations":context.get("coreLocations", []),"resources":context.get("resources", {}),"players":context.get("players", {"players":[]}),"workers":context.get("workers", {}),"events":[],"chat":context.get("chat", []),"workerFindings":[],"memory":context.get("memory", {})})
-  retry_system=("Incoming chat interrupt. Reply to every supplied player message briefly. For any non-empty chat batch, always return exactly one chat.send action with payload {message: string}; greet back to greetings. Do not omit the reply. Do not use any other operation. Return compact JSON only. Exact operation ID: chat.send.") if context.get("chat") else ("Return compact JSON only. One safe action maximum. Exact operation IDs only: "+", ".join(sorted(MODEL_ALLOWED)))
+  retry_system=("Incoming chat interrupt. Reply briefly with one chat.send action. If the message explicitly requests moving the configured agent player, add one player.moveTo action using agentPlayer.id and only coordinates or player targets supplied by context. Do not move on greetings or ambiguous requests. Mindustry color tags [color] affect following text until [] resets to default. Return compact JSON only. Exact operations: chat.send, player.moveTo.") if context.get("chat") else ("Return compact JSON only. One safe action maximum. Exact operation IDs only: "+", ".join(sorted(MODEL_ALLOWED)))
   content=request_chat(safe_context, retry_system, COMPACT_OUTPUT_SCHEMA)
   log("INFERENCE_RETRY_TRUNCATED_OK worker="+(worker_id or "main"))
  try:
@@ -263,7 +264,7 @@ def infer(context, system=SYSTEM, num_predict=256):
   active=context.get("activeWorker",{}) if isinstance(context,dict) else {}
   worker_id=str(active.get("id","")) if isinstance(active,dict) else ""
   if context.get("chat"):
-   compact_system=("Incoming chat interrupt. Reply to the supplied player message. For any non-empty chat batch, always return exactly one chat.send action with payload {message: string}; greet back to greetings. Do not omit the reply. Do not use any other operation. Return one compact valid JSON object only: memory <=80 chars, actions <=1, workerReports <=1. Exact operation ID: chat.send.")
+   compact_system=("Incoming chat interrupt. Include one chat.send reply. If an explicit movement request exists, include player.moveTo with agentPlayer.id and observed target only. Never invent coordinates. Mindustry [color] applies until [] reset. Return compact JSON: memory <=80 chars, actions <=2, workerReports <=1. Exact operations: chat.send, player.moveTo.")
   else:
    compact_system=("Return one compact valid JSON object only: memory <=80 chars, actions <=1, workerReports <=1, detail <=120 chars. "
     "Use only these exact operation IDs: "+", ".join(sorted(MODEL_ALLOWED))+". Never invent aliases; never use worker.list, worker.find, worker.runnable, chat.send or blocksInRadiusNext. "
@@ -350,13 +351,16 @@ def remember_scan(payload, label, scan):
   del scans[:-40]
   save_json(FEEDBACK_FILE,feedback)
 
-def execute_actions(actions, label, allow_chat=False, allow_build=False, core_locations=None):
+def execute_actions(actions, label, allow_chat=False, allow_build=False, allow_player=False, core_locations=None):
  executed=[]
  for action in actions[:8]:
   if not isinstance(action,dict): continue
   op=action.get("op"); data=action.get("payload",{})
   if op not in ALLOWED: log("REJECT "+label+" op="+str(op)); continue
   if op=="chat.send" and not allow_chat: log("REJECT "+label+" chat.send without incoming chat context"); continue
+  if op in ("unit.command","unit.control","unit.controlMultiple","player.possess","player.unpossess","player.moveTo") and not allow_player:
+   log("REJECT "+label+" "+str(op)+" without configured agent player"); continue
+  if op=="player.moveTo" and not allow_player: log("REJECT "+label+" player.moveTo without configured agent player"); continue
   if op in ("build.queue.add","plan.restore") and not allow_build:
    log_classified("PLAYER_ACTION_DEFERRED",label+" op="+str(op)+" requires live configured agent player",interval=60); continue
   if op in ("build.queue.add","plan.restore") and time.monotonic()<PLAYER_RETRY_AFTER:
@@ -439,7 +443,7 @@ def run_worker(worker, context):
  system=SYSTEM+"\nDedicated worker "+worker_id+": execute only this task: "+task+". Use world.query.blocksInRadius with radius <=20. The controller automatically consumes returned cursors for up to 8 pages and reports ore counts; do not call blocksInRadiusNext yourself. To expand coverage, move the scan center to a new safe sector using observed coordinates. Return exactly one short workerReports entry for your own exact ID. Never use worker.find or worker.runnable as operation names; neither exists. Do not manage unrelated subsystems or duplicate another worker."
  try:
   answer=infer(worker_context,system)
-  action_results=execute_actions(answer.get("actions",[]),"worker:"+worker_id,allow_build=any(is_agent_player(p) for p in context.get("players",{}).get("players",[])))
+  action_results=execute_actions(answer.get("actions",[]),"worker:"+worker_id,allow_build=any(is_agent_player(p) for p in context.get("players",{}).get("players",[])),allow_player=any(is_agent_player(p) for p in context.get("players",{}).get("players",[])))
   reports=answer.get("workerReports",[])
   own=next((r for r in reports if isinstance(r,dict) and r.get("id")==worker_id),None)
   detail=str(own.get("detail","") if own else answer.get("reason","No change; task remains active."))
@@ -508,9 +512,24 @@ def server_state():
  else: log("SERVER_WAIT target="+TARGET_SERVER_ID+" state="+str(target.get("state") if target else "missing"))
  return {"catalogReady":payload.get("catalogReady"),"current":current or {},"target":target or {}}
 
+def parse_mindustry_text(value):
+ raw=str(value or "")
+ segments=[]; plain=[]; color=None; cursor=0
+ for match in re.finditer(r"\[([A-Za-z0-9#]{1,16})\]|\[\]", raw):
+  chunk=raw[cursor:match.start()]
+  if chunk:
+   segments.append({"text":chunk,"color":color or "default"}); plain.append(chunk)
+  token=match.group(0)
+  color=(match.group(1) if match.group(1) else None)
+  cursor=match.end()
+ tail=raw[cursor:]
+ if tail:
+  segments.append({"text":tail,"color":color or "default"}); plain.append(tail)
+ return {"raw":raw,"plain":"".join(plain),"segments":segments}
+
 def fast_chat_reply(messages):
  if not isinstance(messages,list) or len(messages)!=1: return None
- value=str(messages[0].get("text", "")).strip().casefold()
+ value=str(messages[0].get("textPlain", parse_mindustry_text(messages[0].get("text", ""))["plain"])).strip().casefold()
  if re.fullmatch(r"[\W_]*(привет|прив|здравствуй(?:те)?|доброе утро|добрый день|добрый вечер|hello|hi|hey|ку|здарова)[\W_]*", value, re.I):
   return "Привет! Я на связи. Что нужно сделать в игре?"
  if re.search(r"(кто ты|какой ты ии|ты кто|что ты умеешь|who are you)", value, re.I):
@@ -531,41 +550,28 @@ def normalize_chat_messages(items):
   if isinstance(nested,list): normalized.extend(normalize_chat_messages(nested)); continue
   text_value=data.get("text",data.get("message",data.get("content")))
   if text_value is None: continue
-  normalized.append({k:data.get(k) for k in ("id","sequence","time","playerId","playerName","team","teamId","text","isAdmin") if data.get(k) is not None})
+  row={k:data.get(k) for k in ("id","sequence","time","playerId","playerName","team","teamId","text","isAdmin") if data.get(k) is not None}
+  parsed=parse_mindustry_text(row.get("text", "")); row["textRaw"]=parsed["raw"]; row["textPlain"]=parsed["plain"]; row["textSegments"]=parsed["segments"]
+  name=parse_mindustry_text(row.get("playerName", "")); row["playerNamePlain"]=name["plain"]; row["playerNameSegments"]=name["segments"]
+  normalized.append(row)
  return normalized
 
 def recover_pending_chat(memory):
- recent=memory.get("recentChat", []) if isinstance(memory,dict) else []
- pending=memory.setdefault("pendingChat", []) if isinstance(memory,dict) else []
- last_response=int(memory.get("lastChatResponseAt", 0) or 0)
- known={str(x.get("id") or x.get("sequence") or (x.get("playerName"),x.get("time"),x.get("text"))) for x in pending if isinstance(x,dict)}
- recovered=[]
- for message in recent if isinstance(recent,list) else []:
-  if not isinstance(message,dict): continue
-  sender=str(message.get("playerName", ""))
-  if AGENT_PLAYER_NAME and AGENT_PLAYER_NAME.casefold() in sender.casefold(): continue
-  if int(message.get("time", 0) or 0) <= last_response: continue
-  key=str(message.get("id") or message.get("sequence") or (message.get("playerName"),message.get("time"),message.get("text")))
-  if key in known: continue
-  known.add(key); message["_controllerReceivedMonotonic"]=time.monotonic(); recovered.append(message)
- if recovered:
-  pending.extend(recovered); del pending[:-120]
-  log("CHAT_RECOVERED_AFTER_RESTART count="+str(len(recovered)))
- return recovered
+ # Chat is intentionally volatile: never replay old messages after restart.
+ memory.pop("recentChat", None); memory.pop("pendingChat", None)
+ return []
 
 def append_chat_messages(memory, items):
- recent=memory.setdefault("recentChat",[]); pending=memory.setdefault("pendingChat",[])
- known={str(x.get("id") or x.get("sequence") or (x.get("playerName"),x.get("time"),x.get("text"))) for x in recent if isinstance(x,dict)}
+ memory.pop("recentChat", None); memory.pop("pendingChat", None)
  added=[]
  for message in normalize_chat_messages(items):
   sender=str(message.get("playerName", ""))
-  if AGENT_PLAYER_NAME and AGENT_PLAYER_NAME.casefold() in sender.casefold():
-   continue
-  key=str(message.get("id") or message.get("sequence") or (message.get("playerName"),message.get("time"),message.get("text")))
-  if key not in known:
-   known.add(key); message["_controllerReceivedMonotonic"]=time.monotonic(); added.append(message)
- if added:
-  recent.extend(added); del recent[:-120]; pending.extend(added); del pending[:-120]
+  if AGENT_PLAYER_NAME and AGENT_PLAYER_NAME.casefold() in sender.casefold(): continue
+  aliases=[str(message.get("id")),str(message.get("sequence")),str((message.get("playerName"),message.get("time"),message.get("text")))]
+  aliases=[x for x in aliases if x and x!="None"]
+  if any(key in CHAT_SEEN for key in aliases): continue
+  CHAT_SEEN.update(aliases); message["_controllerReceivedMonotonic"]=time.monotonic(); added.append(message)
+ if len(CHAT_SEEN)>4096: CHAT_SEEN.clear()
  return added
 
 def snapshot_tick(cursor):
@@ -586,7 +592,7 @@ def snapshot_tick(cursor):
 def main():
  global API_UNREACHABLE,API_RETRY_AT,snapshot_cursor,PLAYER_UNAVAILABLE_LOGGED
  ROOT.mkdir(parents=True,exist_ok=True); STOP.unlink(missing_ok=True); PID.write_text(str(os.getpid()))
- last_snapshot=0; last_state=0; last_server_check=0; last_state_payload={}; failures=0; server_payload={}; inference_executor=concurrent.futures.ThreadPoolExecutor(max_workers=8); inference_future=None; chat_futures=[]; last_chat_submit=0.0; worker_futures={}; worker_cursor=0; pending_context=None; force_main=True; memory=load_json(MEMORY_FILE,{"summary":"Fresh start","openTasks":[],"nextStep":"Inspect game state","recentEvents":[],"recentChat":[],"pendingEvents":[],"pendingChat":[],"turn":0}); recover_pending_chat(memory); save_json(MEMORY_FILE,memory); snapshot_cursor=load_json(SNAPSHOT_FILE,{}).get("snapshotId")
+ last_snapshot=0; last_state=0; last_server_check=0; last_state_payload={}; failures=0; server_payload={}; inference_executor=concurrent.futures.ThreadPoolExecutor(max_workers=8); inference_future=None; chat_futures=[]; chat_inbox=[]; last_chat_submit=0.0; worker_futures={}; CHAT_SEEN.clear(); worker_cursor=0; pending_context=None; force_main=True; memory=load_json(MEMORY_FILE,{"summary":"Fresh start","openTasks":[],"nextStep":"Inspect game state","recentEvents":[],"pendingEvents":[],"turn":0}); recover_pending_chat(memory); save_json(MEMORY_FILE,memory); snapshot_cursor=load_json(SNAPSHOT_FILE,{}).get("snapshotId")
  log("START model="+MODEL+" gpu_endpoint="+OLLAMA+" think=false keep_alive=forever_while_controller_active")
  try:
   server_payload={}; last_server_check=0.0
@@ -630,7 +636,7 @@ def main():
       memory.setdefault("recentEvents",[]).extend(all_changes); memory["recentEvents"]=memory["recentEvents"][-160:]
       memory.setdefault("pendingEvents",[]).extend(added); memory["pendingEvents"]=memory["pendingEvents"][-80:]
       chats=append_chat_messages(memory,deltas.get("chat",[]))
-      if chats: log("CHAT_RECEIVED source=snapshot count="+str(len(chats)))
+      if chats: chat_inbox.extend(chats); log("CHAT_RECEIVED source=snapshot count="+str(len(chats))+" handoff=immediate")
       if added: memory["lastEventAt"]=int(time.time()*1000)
       save_json(MEMORY_FILE,memory)
       log("SNAPSHOT_DELTA id="+str(snapshot_cursor)+" changes="+str(len(added))+" chat="+str(len(chats))+" blocks="+str(len(deltas.get("blockChanges",[])) if isinstance(deltas.get("blockChanges"),list) else 0))
@@ -647,7 +653,7 @@ def main():
       feed_chat.extend(normalize_chat_messages([event]))
     new_feed_chat=append_chat_messages(memory,feed_chat)
     if new_feed_chat:
-     force_main=True; log("CHAT_RECEIVED source=event-feed count="+str(len(new_feed_chat))); save_json(MEMORY_FILE,memory)
+     chat_inbox.extend(new_feed_chat); force_main=True; log("CHAT_RECEIVED source=event-feed count="+str(len(new_feed_chat))+" handoff=immediate")
     if time.monotonic()-last_server_check>=SERVER_CHECK_SECONDS:
      server_payload=server_state(); last_server_check=time.monotonic()
     for worker_id,future in list(worker_futures.items()):
@@ -668,7 +674,7 @@ def main():
       actions=answer.get("actions",[])
       agent_present=any(is_agent_player(p) for p in context["players"].get("players",[]))
       allow_chat=agent_present and any(re.search(r"\b(mloglyagent|mlogly|бот|агент)\b",str(m.get("message",m.get("text",m.get("content","")))),re.I) for m in context.get("chat",[])[-10:])
-      execute_actions(actions,"main",allow_chat=bool(context.get("chat")),allow_build=agent_present,core_locations=context.get("coreLocations",[]))
+      execute_actions(actions,"main",allow_chat=bool(context.get("chat")),allow_build=agent_present,allow_player=agent_present,core_locations=context.get("coreLocations",[]))
       runnable_ids={str(w.get("id")) for w in context.get("workers",{}).get("runnable",[]) if isinstance(w,dict)}
       report_signatures=memory.setdefault("workerReportSignatures",{})
       worker_reports=0
@@ -695,34 +701,21 @@ def main():
       try:
        answer=chat_future.result(); actions=answer.get("actions",[])
        agent_present=any(is_agent_player(p) for p in context.get("players",{}).get("players",[]))
-       execute_actions(actions,"chat-interrupt",allow_chat=bool(context.get("chat")),allow_build=agent_present)
+       execute_actions(actions,"chat-interrupt",allow_chat=bool(context.get("chat")),allow_build=agent_present,allow_player=agent_present)
        if answer.get("memory"): memory["summary"]=str(answer["memory"])[:600]
-       memory["lastChatResponseAt"]=int(time.time()*1000); save_json(MEMORY_FILE,memory)
+       save_json(MEMORY_FILE,memory)
        log("CHAT_INFERENCE_DONE messages="+str(len(context.get("chat",[])))+" latency_ms="+str(int((time.monotonic()-submitted_at)*1000))+" actions="+str(len(actions)))
       except Exception as e: log("CHAT_INFERENCE_ERROR "+type(e).__name__+": "+str(e)[:400])
       chat_futures.remove((chat_future,context,submitted_at)); force_main=True
-    pending_chat=memory.get("pendingChat",[])
-    if pending_chat:
-     batch=list(pending_chat[:30])
-     direct_reply=fast_chat_reply(batch)
-     if direct_reply:
-      result=execute_actions([{"op":"chat.send","payload":{"message":direct_reply}}],"chat-fastpath",allow_chat=True)
-      if result and result[0].get("status")=="ok":
-       del memory["pendingChat"][:len(batch)]
-       memory["lastChatResponseAt"]=int(time.time()*1000); save_json(MEMORY_FILE,memory)
-       log("CHAT_FASTPATH_REPLY messages="+str(len(batch))+" latency_ms="+str(int((time.monotonic()-float(batch[0].get("_controllerReceivedMonotonic",time.monotonic())))*1000))
-           +" status=ok")
-       continue
-    if pending_chat and not chat_futures:
-     batch=list(pending_chat[:30])
-     state_rows=tty(["raw player.list {}","raw resources.core {}"])
+    while chat_inbox and len(chat_futures)<8:
+     message=chat_inbox.pop(0)
+     state_rows=tty(["raw player.list {}","raw resources.core {}","raw unit.list {}"])
      state_map={str(x.get("op")):x.get("payload",{}) for x in state_rows if x.get("status")=="ok"}
-     del memory["pendingChat"][:len(batch)]
-     context={"goal":"Handle incoming player messages immediately. Reply briefly using chat.send, including to greetings. Convert legitimate requests into safe, verifiable game actions; if not actionable, identify autonomous work. Never invent observations.","chat":batch,"players":state_map.get("player.list",{}),"resources":compact_value(state_map.get("resources.core",{}),700),"memory":{"summary":str(memory.get("summary",""))[:500],"openTasks":memory.get("openTasks",[])[:5],"lastReason":str(memory.get("lastReason",""))[:300]}}
-     chat_system=("You are the in-game Mindustry assistant. The user sent a chat message to you. Read the supplied chat batch and reply directly in game chat. Always answer greetings. For every non-empty batch return exactly one action: {\"op\":\"chat.send\",\"payload\":{\"message\":\"brief natural reply\"}}. Do not choose a read-only action instead of replying. Do not ignore a message because it is short. Do not send unsolicited messages. Do not execute game actions in this interrupt. Return only the required JSON object with memory, actions, workerReports. Exact operation: chat.send.")
-     submitted_at=time.monotonic(); future=inference_executor.submit(infer,context,chat_system,96); chat_futures.append((future,context,submitted_at)); last_chat_submit=submitted_at
-     log("CHAT_INFERENCE_SUBMITTED messages="+str(len(batch))+" independent=true pending="+str(len(chat_futures))); save_json(MEMORY_FILE,memory)
-    if inference_future is None and not chat_futures and not memory.get("pendingChat") and (force_main or time.monotonic()-last_state>=SUMMARY_SECONDS):
+     context={"goal":"Handle this single incoming player message immediately. Interpret Mindustry color tags: [color] applies until [] reset. Reply directly. Use gameplay operations for explicit, safe game requests.","chat":[message],"players":state_map.get("player.list",{}),"agentPlayer":next((p for p in state_map.get("player.list",{}).get("players",[]) if is_agent_player(p)),{}),"resources":compact_value(state_map.get("resources.core",{}),700),"units":compact_value(state_map.get("unit.list",{}),2200),"memory":{"summary":str(memory.get("summary",""))[:500],"openTasks":memory.get("openTasks",[])[:5],"lastReason":str(memory.get("lastReason",""))[:300]}}
+     chat_system=("You are the in-game Mindustry gameplay agent. Process exactly this one new message now; never wait to batch it. Always include one chat.send response. Execute the requested safe gameplay action in the same response when possible. Available gameplay plugin operations: unit.list, unit.getState, unit.command, unit.control, unit.controlMultiple, player.moveTo, player.possess, player.unpossess, world.query.tile, world.query.blocksInRadius, resources.core, build.queue.add, plan.activate. Use only observed player/unit IDs and coordinates; command only allied units. [color] tags color following text; [] resets default. Return JSON with memory, actions, workerReports. Exact operations: chat.send, unit.list, unit.getState, unit.command, unit.control, unit.controlMultiple, player.moveTo, player.possess, player.unpossess, world.query.tile, world.query.blocksInRadius, resources.core, build.queue.add, plan.activate.")
+     submitted_at=time.monotonic(); future=inference_executor.submit(infer,context,chat_system,160); chat_futures.append((future,context,submitted_at))
+     log("CHAT_INFERENCE_SUBMITTED messages=1 immediate=true inflight="+str(len(chat_futures)))
+    if inference_future is None and not chat_futures and not chat_inbox and (force_main or time.monotonic()-last_state>=SUMMARY_SECONDS):
      rows=tty(['raw resources.core {}','raw resources.all {}','raw player.list {}','raw worker.list {}','raw plan.list {}'])
      last_state_payload={str(x.get("op")):x.get("payload",{}) for x in rows if x.get("status")=="ok"}
      agent_present=any(is_agent_player(p) for p in last_state_payload.get("player.list",{}).get("players",[]))
