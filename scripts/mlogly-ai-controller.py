@@ -7,7 +7,7 @@ MODEL=os.getenv("MLOGLY_MODEL","qwen3.5:4b"); CHAT_MODEL=os.getenv("MLOGLY_CHAT_
 WORKERS_ENABLED=True
 WORKER_CAPABILITIES={"fast-command":"one-shot command selected by Main", "surge-production":"deterministic common-ore production", "explore":"player exploration movement", "defense-perimeter":"player defense patrol"}
 WORKER_LANES={"fast-command":"world-mutation", "surge-production":"world-mutation", "explore":"world-mutation", "defense-perimeter":"world-mutation"}
-OPS=pathlib.Path("/tmp/ops.txt"); SUMMARY_SECONDS=2; SNAPSHOT_SECONDS=3600; SERVER_CHECK_SECONDS=60; API_MIN_INTERVAL=0.25; LAST_API_CALL=0.0; API_LOCK=threading.RLock(); OPERATION_HELP_CACHE={}
+OPS=pathlib.Path("/tmp/ops.txt"); SUMMARY_SECONDS=2; SNAPSHOT_SECONDS=3600; SERVER_CHECK_SECONDS=60; SERVER_JOIN_RETRY_SECONDS=300.0; SERVER_JOIN_RETRY_UNTIL=0.0; API_MIN_INTERVAL=0.25; LAST_API_CALL=0.0; API_LOCK=threading.RLock(); OPERATION_HELP_CACHE={}
 TARGET_SERVER_ID="31.76.108.228:6003"; AGENT_PLAYER_NAME=os.getenv("MLOGLY_AGENT_PLAYER_NAME","Surge Ylloy"); SERVER_SESSION_FILE=ROOT/"server-session.json"
 ALLOWED={"game.fillArea","game.autodrill","game.powerRoute","game.conveyorRoute","game.schematicSearch","game.schematicPlace","game.undo","game.redo","unit.list","unit.getState","unit.command","unit.control","unit.controlMultiple","player.possess","player.unpossess","player.moveTo","build.queue.add","build.queue.list","build.queue.status","build.queue.remove","build.queue.clear","resources.core","resources.all","player.list","world.info","world.query.tile","world.query.blocksInRadius","world.query.blocksInRadiusNext","world.query.blocksInRect","world.query.worldSnapshot","world.query.links","worker.register","worker.pause","worker.resume","worker.stop","worker.remove","worker.report","worker.list","plan.list","plan.get","plan.save","plan.delete","plan.restore","plan.pause","plan.resume","plan.activate","chat.send"}
 MODEL_ALLOWED={"build.queue.add","game.fillArea","game.autodrill","game.powerRoute","game.conveyorRoute","game.schematicSearch","game.schematicPlace","game.undo","game.redo","build.queue.remove","build.queue.clear","plan.save","plan.delete","plan.restore","player.moveTo","chat.send","worker.register","worker.pause","worker.resume","worker.stop","worker.remove","worker.list"}
@@ -302,7 +302,8 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
    raw=json.dumps(compact,ensure_ascii=False,separators=(",",":"))
   if len(raw)>budget:
    compact["goal"]=str(compact.get("goal", ""))[:80]
-   compact["activeWorker"]["task"]=str(compact["activeWorker"].get("task", ""))[:120]
+   active_compact=compact.setdefault("activeWorker",{})
+   active_compact["task"]=str(active_compact.get("task", ""))[:120]
    compact["events"]=[]; compact["chat"]=[]
   return compact
  def request_chat(request_context, request_system, schema):
@@ -1213,6 +1214,7 @@ def keepalive_background():
   log("MODEL_KEEPALIVE_ERROR "+type(e).__name__+": "+str(e)[:240])
 
 def server_state():
+ global SERVER_JOIN_RETRY_UNTIL
  rows=tty(['raw servers.list {}'])
  payload=rows[0].get("payload",{}) if rows else {}
  servers=payload.get("servers",[])
@@ -1222,6 +1224,10 @@ def server_state():
  if current and marker.get("serverId")==TARGET_SERVER_ID:
   log("SERVER_CONNECTED name="+str(current.get("name"))+" players="+str(current.get("players"))+" id="+TARGET_SERVER_ID)
  elif target and target.get("state")=="online":
+  if not current and time.monotonic()<SERVER_JOIN_RETRY_UNTIL:
+   retry_in=max(1,int(SERVER_JOIN_RETRY_UNTIL-time.monotonic()))
+   log("SERVER_JOIN_BACKOFF retry_in="+str(retry_in)+"s id="+TARGET_SERVER_ID)
+   return {"catalogReady":payload.get("catalogReady"),"current":{},"target":target,"joinBackoff":True}
   if current or (marker.get("sessionId") and marker.get("serverId")!=TARGET_SERVER_ID):
    old=marker.get("sessionId")
    if not old:
@@ -1238,7 +1244,10 @@ def server_state():
   session_id=(result.get("payload") or {}).get("sessionId")
   if result.get("status")=="ok" and session_id:
    save_json(SERVER_SESSION_FILE,{"sessionId":session_id,"serverId":TARGET_SERVER_ID})
-  log("SERVER_JOIN id="+TARGET_SERVER_ID+" status="+str(result.get("status"))+" payload="+str(result.get("payload",{}))[:300])
+   SERVER_JOIN_RETRY_UNTIL=0.0
+  else:
+   SERVER_JOIN_RETRY_UNTIL=time.monotonic()+SERVER_JOIN_RETRY_SECONDS
+  log("SERVER_JOIN id="+TARGET_SERVER_ID+" status="+str(result.get("status"))+" payload="+str(result.get("payload",{}))[:220]+" error="+str(result.get("error",{}))[:180])
  else: log("SERVER_WAIT target="+TARGET_SERVER_ID+" state="+str(target.get("state") if target else "missing"))
  return {"catalogReady":payload.get("catalogReady"),"current":current or {},"target":target or {}}
 
