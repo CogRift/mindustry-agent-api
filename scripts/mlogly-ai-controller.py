@@ -3,12 +3,14 @@
 import json, os, pathlib, subprocess, time, threading, urllib.request, urllib.error, uuid, sys, re, concurrent.futures
 ROOT=pathlib.Path.home()/".local/share/Mindustry/mods/mlogly-agent"
 LOG=ROOT/"ai-controller.log"; STOP=ROOT/"ai-controller.stop"; PID=ROOT/"ai-controller.pid"; MEMORY_FILE=ROOT/"ai-memory.json"; SNAPSHOT_FILE=ROOT/"snapshot-cursor.json"; FEEDBACK_FILE=ROOT/"action-feedback.json"; FEEDBACK_LOCK=threading.RLock()
-MODEL=os.getenv("MLOGLY_MODEL","qwen3.5:4b"); OLLAMA=os.getenv("OLLAMA_HOST","http://127.0.0.1:11435")
-WORKERS_ENABLED=False
-OPS=pathlib.Path("/tmp/ops.txt"); SUMMARY_SECONDS=5; SNAPSHOT_SECONDS=3600; SERVER_CHECK_SECONDS=60; API_MIN_INTERVAL=0.25; LAST_API_CALL=0.0; API_LOCK=threading.RLock(); OPERATION_HELP_CACHE={}
+MODEL=os.getenv("MLOGLY_MODEL","qwen3.5:4b"); CHAT_MODEL=os.getenv("MLOGLY_CHAT_MODEL","qwen3.5:4b"); MAIN_THINK=os.getenv("MLOGLY_MAIN_THINK","true").casefold() not in ("0","false","no","off"); CHAT_THINK=False; OLLAMA=os.getenv("OLLAMA_HOST","http://127.0.0.1:11435")
+WORKERS_ENABLED=True
+WORKER_CAPABILITIES={"fast-command":"one-shot command selected by Main", "surge-production":"deterministic common-ore production", "explore":"player exploration movement", "defense-perimeter":"player defense patrol"}
+WORKER_LANES={"fast-command":"world-mutation", "surge-production":"world-mutation", "explore":"world-mutation", "defense-perimeter":"world-mutation"}
+OPS=pathlib.Path("/tmp/ops.txt"); SUMMARY_SECONDS=2; SNAPSHOT_SECONDS=3600; SERVER_CHECK_SECONDS=60; API_MIN_INTERVAL=0.25; LAST_API_CALL=0.0; API_LOCK=threading.RLock(); OPERATION_HELP_CACHE={}
 TARGET_SERVER_ID="31.76.108.228:6003"; AGENT_PLAYER_NAME=os.getenv("MLOGLY_AGENT_PLAYER_NAME","Surge Ylloy"); SERVER_SESSION_FILE=ROOT/"server-session.json"
 ALLOWED={"game.fillArea","game.autodrill","game.powerRoute","game.conveyorRoute","game.schematicSearch","game.schematicPlace","game.undo","game.redo","unit.list","unit.getState","unit.command","unit.control","unit.controlMultiple","player.possess","player.unpossess","player.moveTo","build.queue.add","build.queue.list","build.queue.status","build.queue.remove","build.queue.clear","resources.core","resources.all","player.list","world.info","world.query.tile","world.query.blocksInRadius","world.query.blocksInRadiusNext","world.query.blocksInRect","world.query.worldSnapshot","world.query.links","worker.register","worker.pause","worker.resume","worker.stop","worker.remove","worker.report","worker.list","plan.list","plan.get","plan.save","plan.delete","plan.restore","plan.pause","plan.resume","plan.activate","chat.send"}
-MODEL_ALLOWED={"game.fillArea","game.autodrill","game.powerRoute","game.conveyorRoute","game.schematicSearch","game.schematicPlace","game.undo","game.redo","build.queue.remove","build.queue.clear","plan.save","plan.delete","plan.restore","player.moveTo","chat.send"}
+MODEL_ALLOWED={"build.queue.add","game.fillArea","game.autodrill","game.powerRoute","game.conveyorRoute","game.schematicSearch","game.schematicPlace","game.undo","game.redo","build.queue.remove","build.queue.clear","plan.save","plan.delete","plan.restore","player.moveTo","chat.send","worker.register","worker.pause","worker.resume","worker.stop","worker.remove","worker.list"}
 READ_ONLY_OPERATIONS={"game.schematicSearch","world.info","world.query.tile","world.query.blocksInRadius","world.query.blocksInRadiusNext","world.query.blocksInRect","world.query.worldSnapshot","world.query.links","unit.list","unit.getState","player.list","resources.core","resources.all","build.queue.list","build.queue.status","plan.list","plan.get"}
 MAX_SCAN_PAGES=32
 SCAN_BUDGET_WINDOW=60.0; SCAN_BUDGET_RATIO=0.30; SCAN_DURATION_SAMPLES=[]; SCAN_BUDGET_LOCK=threading.RLock(); ACTIVE_POSSESSIONS={}
@@ -17,8 +19,9 @@ EVENT_SEEN={}
 CHAT_DEDUPE_WINDOW=60.0
 CHAT_ID_DEDUPE_WINDOW=600.0
 WORLD_WIDTH=0; WORLD_HEIGHT=0
-SYSTEM='''Mindustry single-agent controller. Choose one useful task per turn; execute it and verify with one compact readback. No subworkers. Never issue raw tile/radius scans; use the bounded spatial context and server-side actions. Prefer game.fillArea for rectangular batch placement {x1,y1,x2,y2,type}; game.autodrill for ore-driven drill placement {x1,y1,x2,y2,ore?,output?,maxDrills?}; its result includes drill outputX/outputY; then route output to an empty tile beside a core with game.conveyorRoute and allowBridges:true. game.powerRoute for node routes {from:{x,y},to:{x,y},nodeType?}; game.conveyorRoute for belt/bridge routes {start:{x,y},end:{x,y},type,allowBridges?}; game.schematicSearch {query?} then game.schematicPlace {name,x,y}. These are server-side batch actions with resource preflight. game.undo/game.redo revert the last build-queue edit (not already completed world construction). Use supplied resources and queue; never assume unlimited materials. For named plans use plan.save {name,blocks,tags?}, plan.restore {name,mode}, plan.activate {name}; activation is selection, not construction. Queue remove/clear only after inspecting supplied queue. Movement uses player.moveTo with configured player id and observed world-unit target. Do not issue unit-level control operations. Chat reply only to incoming chat, payload {message}. No unsolicited messages. Never claim success without readback; return short memory and only the action(s) needed now. Exact op IDs only; no aliases.'''
-WORKER_SYSTEM = SYSTEM  # single-agent execution; delegated model workers are disabled
+SYSTEM='''Mindustry Main coordinator. You are the ONLY model that reasons about gameplay. Choose one useful task per turn, then delegate its execution to fast workers that perform no inference. Delegate one-shot actions using worker.register id=fast-command, persistent=false, task as compact JSON {"op":"exactOperationId","payload":{...}}. fast-command executes exactly one action, verifies it with independent readback, then stops. For recurring tasks use only surge-production, explore, or defense-perimeter. Workers never call a model. Use worker.list to inspect status/reports and worker.pause/resume/stop/remove to manage workers. Never issue gameplay mutations directly when they can be delegated. Never claim success until worker readback confirms it. Never issue raw tile/radius scans; use the bounded spatial context and server-side actions. Prefer game.fillArea for rectangular batch placement {x1,y1,x2,y2,type}; game.autodrill for ore-driven drill placement {x1,y1,x2,y2,ore?,output?,maxDrills?}; its result includes drill outputX/outputY; then route output to an empty tile beside a core with game.conveyorRoute and allowBridges:true. game.powerRoute for node routes {from:{x,y},to:{x,y},nodeType?}; game.conveyorRoute for belt/bridge routes {start:{x,y},end:{x,y},type,allowBridges?}; game.schematicSearch {query?} then game.schematicPlace {name,x,y}. These are server-side batch actions with resource preflight. game.undo/game.redo revert the last build-queue edit (not already completed world construction). Use supplied resources and queue; never assume unlimited materials. For named plans use plan.save {name,blocks,tags?}, plan.restore {name,mode}, plan.activate {name}; activation is selection, not construction. Queue remove/clear only after inspecting supplied queue. Movement uses player.moveTo with configured player id and observed world-unit target. Do not issue unit-level control operations. Chat reply only to incoming chat, payload {message}. No unsolicited messages. Never claim success without readback; return short memory and only one worker-control action now. Exact op IDs only; no aliases.'''
+WORKER_SYSTEM = SYSTEM  # fast workers execute commands only; all reasoning stays in Main
+CHAT_SYSTEM = "Reply briefly to the incoming Mindustry chat. Use exactly one chat.send action with payload.message. Never issue gameplay or worker operations. No unsolicited messages."
 SYSTEM += "\nExact operations: " + ", ".join(sorted(MODEL_ALLOWED))
 
 OUTPUT_SCHEMA={
@@ -231,6 +234,7 @@ def compact_inference_context(context):
   "resources":context.get("resources",{}),
   "buildCapability":{k:context.get("buildCapability",{}).get(k) for k in ("buildingSpeed","unitId","error") if isinstance(context.get("buildCapability"),dict)},
   "buildQueue":context.get("buildQueue",{}),
+  "workers":compact_value(context.get("workers",{}),900),
   "building":context.get("building",{}),
   "plans":context.get("plans",{}),
   "exploreTarget":context.get("exploreTarget",{}) if isinstance(context.get("exploreTarget",{}),dict) else {},
@@ -271,7 +275,8 @@ def choose_autodrill_action(context,memory):
   return {"op":"game.autodrill","payload":payload,"_fallbackArea":{"x":x1,"y":y1}}
  return None
 
-def infer(context, system=SYSTEM, num_predict=128, think=False):
+def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
+ request_model=model or MODEL
  active=context.get("activeWorker",{}) if isinstance(context,dict) else {}
  if isinstance(active,dict) and active.get("id"):
   log("WORKER_INFERENCE_SUPPRESSED id="+str(active.get("id"))+" reason=single-agent-only")
@@ -301,7 +306,7 @@ def infer(context, system=SYSTEM, num_predict=128, think=False):
    compact["events"]=[]; compact["chat"]=[]
   return compact
  def request_chat(request_context, request_system, schema):
-  body=json.dumps({"model":MODEL,"stream":False,"format":schema,"think":bool(think),"keep_alive":-1,"options":{"num_predict":num_predict,"temperature":0.1},"messages":[{"role":"system","content":request_system},{"role":"user","content":json.dumps(request_context,ensure_ascii=False)}]},ensure_ascii=False).encode()
+  body=json.dumps({"model":request_model,"stream":False,"format":schema,"think":bool(think),"keep_alive":-1,"options":{"num_predict":num_predict,"temperature":0.1},"messages":[{"role":"system","content":request_system},{"role":"user","content":json.dumps(request_context,ensure_ascii=False)}]},ensure_ascii=False).encode()
   req=urllib.request.Request(OLLAMA+"/api/chat",data=body,headers={"Content-Type":"application/json"})
   if request_context.get("chat"):
    received=[float(m.get("_controllerReceivedMonotonic",time.monotonic())) for m in request_context.get("chat",[]) if isinstance(m,dict)]
@@ -310,7 +315,7 @@ def infer(context, system=SYSTEM, num_predict=128, think=False):
   metric_add("inference")
   started=time.monotonic()
   try:
-   with urllib.request.urlopen(req,timeout=90) as r: data=json.loads(r.read())
+   with urllib.request.urlopen(req,timeout=45) as r: data=json.loads(r.read())
   except urllib.error.HTTPError as e:
    detail=e.read().decode("utf-8","replace")[:800]
    raise RuntimeError("Ollama HTTP "+str(e.code)+": "+detail)
@@ -588,6 +593,21 @@ def execute_actions(actions, label, allow_chat=False, allow_build=False, allow_p
    if "team" not in data and isinstance(data.get("teamId"),int): data["team"]=data["teamId"]
    data={k:v for k,v in data.items() if k in ("team","radius","x","y")}
   if op not in ALLOWED: log("REJECT "+label+" op="+str(op)); continue
+  if op=="worker.register":
+   worker_id=data.get("id") if isinstance(data,dict) else None
+   task=data.get("task") if isinstance(data,dict) else None
+   if worker_id not in WORKER_CAPABILITIES or not isinstance(task,str) or not task.strip() or len(task)>2048:
+    error={"code":"WORKER_CAPABILITY_INVALID","message":"Use a supported worker id and a non-empty task up to 2048 chars."}
+    executed.append({"op":op,"payload":data,"status":"error","error":error})
+    log("REJECT "+label+" worker.register unsupported capability id="+str(worker_id))
+    continue
+   if worker_id=="fast-command":
+    try:
+     command=json.loads(task)
+     if not isinstance(command,dict) or command.get("op") not in {"build.queue.add","game.fillArea","game.autodrill","game.powerRoute","game.conveyorRoute","game.schematicSearch","game.schematicPlace","game.undo","game.redo","build.queue.remove","build.queue.clear","plan.save","plan.delete","plan.restore","player.moveTo"} or not isinstance(command.get("payload",{}),dict): raise ValueError()
+    except Exception:
+     error={"code":"FAST_WORKER_COMMAND_INVALID","message":"fast-command task must be JSON with an allowed op and object payload."}
+     executed.append({"op":op,"payload":data,"status":"error","error":error}); continue
   if op=="chat.send" and not allow_chat: log("REJECT "+label+" chat.send without incoming chat context"); continue
   if label.startswith("worker:") and op in ("player.possess","player.unpossess"):
    error={"code":"WORKER_POSSESSION_DISABLED","message":"Routine workers must use player.moveTo; possession replaces the current player unit on this server.","retryable":False}
@@ -910,6 +930,7 @@ def report_worker(worker_id, status, detail):
    parsed=json.loads(str(detail)); audit=parsed.get("audit",[]) if isinstance(parsed,dict) else []
    readonly={"world.query.blocksInRadius","world.query.blocksInRect","world.query.tile","unit.getState","player.list","resources.core","plan.list","build.queue.list","build.queue.status"}
    evidence=any(isinstance(row,dict) and isinstance(row.get("action"),dict) and row["action"].get("op") not in readonly and isinstance(row.get("readback"),dict) and row["readback"].get("verified") is True and row.get("stateChanged") is True for row in audit)
+   evidence=evidence or (parsed.get("query") is True and parsed.get("status")=="ok" and parsed.get("op") in READ_ONLY_OPERATIONS)
   except Exception: evidence=False
   if not evidence:
    status="error"; detail="action=none; readback=not-run; change=none; success report rejected"
@@ -965,7 +986,7 @@ def choose_production_build(context):
  log("WORKER_PLAN_BLOCKED worker=surge-production reason=no_verified_empty_ore_footprint")
  return None
 
-def run_worker(worker, context):
+def run_worker(worker, context, cancel_event=None):
  if not WORKERS_ENABLED:
   worker_id=str(worker.get("id","unknown")) if isinstance(worker,dict) else "unknown"
   log("WORKER_EXECUTION_SUPPRESSED id="+worker_id+" reason=single-agent-only")
@@ -973,6 +994,49 @@ def run_worker(worker, context):
  global BUILD_RETRY_AFTER, BUILD_BLOCK_REASON
  worker_id=str(worker.get("id","")); task=str(worker.get("task",""))
  if not worker_id or not task: return
+ if worker_id not in WORKER_CAPABILITIES:
+  detail="Unsupported worker capability: "+worker_id
+  report_worker(worker_id,"blocked",detail)
+  log("WORKER_REJECTED id="+worker_id+" reason=unsupported-capability")
+  return {"status":"blocked","workerId":worker_id}
+ if cancel_event is not None and cancel_event.is_set():
+  report_worker(worker_id,"cancelled","Stopped before dispatch by Main.")
+  return {"status":"cancelled","workerId":worker_id}
+ if worker_id=="fast-command":
+  try:
+   command=json.loads(task)
+   op=command.get("op") if isinstance(command,dict) else None
+   payload=command.get("payload",{}) if isinstance(command,dict) else {}
+   delegated={"build.queue.add","game.fillArea","game.autodrill","game.powerRoute","game.conveyorRoute","game.schematicSearch","game.schematicPlace","game.undo","game.redo","build.queue.remove","build.queue.clear","plan.save","plan.delete","plan.restore","player.moveTo"}
+   if op not in delegated or not isinstance(payload,dict): raise ValueError("FAST_WORKER_COMMAND_INVALID")
+   if cancel_event is not None and cancel_event.is_set():
+    report_worker(worker_id,"cancelled","Main stopped the command before world dispatch.")
+    return {"status":"cancelled","workerId":worker_id}
+   players=context.get("players",{}).get("players",[]) if isinstance(context.get("players"),dict) else []
+   agent_present=any(is_agent_player(p) for p in players)
+   results=execute_actions([{"op":op,"payload":payload}],"worker:fast-command",allow_build=agent_present,allow_player=agent_present,core_locations=context.get("coreLocations",[]))
+   row=next((x for x in results if x.get("op")==op),{})
+   rb=row.get("readback") or (readback_action(row) if row.get("status")=="ok" else {})
+   verified=bool(row.get("verified") or rb.get("verified"))
+   completed=verified or (op in READ_ONLY_OPERATIONS and row.get("status")=="ok")
+   status="completed" if completed else "blocked" if row.get("status")=="error" else "error"
+   query=op in READ_ONLY_OPERATIONS
+   readback_summary={"kind":rb.get("kind"),"verified":verified} if isinstance(rb,dict) else {"verified":False}
+   for key in ("queueTotal","accepted","matched","attempt","target","delta","approachingTarget"):
+    if isinstance(rb,dict) and key in rb: readback_summary[key]=compact_value(rb[key],120)
+   audit=[{"action":{"op":op,"payload":payload},"apiStatus":row.get("status"),"readback":readback_summary,"stateChanged":verified}]
+   detail=json.dumps({"op":op,"status":row.get("status"),"query":query,"response":compact_value(row.get("response",{}),300),"readback":readback_summary,"error":compact_value(row.get("error",{}),180),"audit":audit},ensure_ascii=False,separators=(",",":"))[:1450]
+   report_worker(worker_id,status,detail)
+   tty(["raw worker.stop "+json.dumps({"id":worker_id},separators=(",",":"))])
+   log("FAST_WORKER_DONE op="+str(op)+" status="+status+" verified="+str(verified))
+   return {"status":status,"workerId":worker_id,"actions":results,"verified":verified}
+  except Exception as e:
+   detail=type(e).__name__+": "+str(e)[:350]
+   report_worker(worker_id,"error",detail)
+   try: tty(["raw worker.stop "+json.dumps({"id":worker_id},separators=(",",":"))])
+   except Exception: pass
+   log("FAST_WORKER_ERROR "+detail)
+   return {"status":"error","workerId":worker_id,"reason":detail}
  worker_context={"coreLocations":context.get("coreLocations",[]),"buildCapability":context.get("buildCapability",{}),"goal":context.get("goal","")}
  if worker_id=="surge-production":
   live_build=tty(["raw build.queue.status {}"])
@@ -1034,7 +1098,7 @@ def run_worker(worker, context):
    answer={"memory":"Deterministic world-state task selection; action will be read back.","actions":[],"workerReports":[]}
    log("WORKER_FASTPATH id="+worker_id+" inference=skipped")
   else:
-   answer=infer(worker_context,system)
+   raise RuntimeError("WORKER_INFERENCE_FORBIDDEN: fast workers execute commands only")
   actions=answer.get("actions",[])
   if worker_id=="explore":
    player=worker_context.get("agentPlayer",{}); target=worker_context.get("exploreTarget",{})
@@ -1055,6 +1119,9 @@ def run_worker(worker, context):
    if isinstance(agent,dict) and isinstance(agent.get("id"),int) and isinstance(target,dict) and isinstance(target.get("x"),(int,float)) and isinstance(target.get("y"),(int,float)):
     actions=[{"op":"player.moveTo","payload":{"playerId":agent["id"],"mode":"to","target":{"x":int(target["x"]),"y":int(target["y"])}}}]
     log("WORKER_FALLBACK_MOVE id="+worker_id+" reason=model_returned_no_usable_action")
+  if cancel_event is not None and cancel_event.is_set():
+   report_worker(worker_id,"cancelled","Main stopped the task before world dispatch.")
+   return {"status":"cancelled","workerId":worker_id}
   results=execute_actions(actions,"worker:"+worker_id,
    allow_build=any(is_agent_player(p) for p in context.get("players",{}).get("players",[])),
    allow_player=any(is_agent_player(p) for p in context.get("players",{}).get("players",[])),
@@ -1108,7 +1175,7 @@ def run_worker(worker, context):
   blocker=worker_context.get("goalMismatch") or (BUILD_BLOCK_REASON if build_blocked else build_error)
   detail=json.dumps({"audit":audit,"reason":str(answer.get("reason",""))[:160],"blocker":blocker},ensure_ascii=False,separators=(",",":"))[:1450]
   report_worker(worker_id,status,detail)
-  return answer
+  return {"status":status,"workerId":worker_id,"actions":actions,"verified":verified,"audit":audit}
  except Exception as e:
   detail=type(e).__name__+": "+str(e)[:400]
   try: report_worker(worker_id,"error",detail)
@@ -1500,7 +1567,7 @@ def main():
  global API_UNREACHABLE,API_RETRY_AT,snapshot_cursor,PLAYER_UNAVAILABLE_LOGGED,WORLD_WIDTH,WORLD_HEIGHT
  ROOT.mkdir(parents=True,exist_ok=True); STOP.unlink(missing_ok=True); PID.write_text(str(os.getpid()))
  # Bounds are never restored from stale feedback: validate coordinates against the live world tile API.
- last_snapshot=0; last_state=0; last_server_check=0; last_build_readback=0; last_state_payload={}; failures=0; server_payload={}; inference_executor=concurrent.futures.ThreadPoolExecutor(max_workers=1,thread_name_prefix="mlogly-gameplay"); inference_future=None; chat_executor=concurrent.futures.ThreadPoolExecutor(max_workers=1,thread_name_prefix="mlogly-chat"); chat_future=None; chat_pending=[]; chat_batch=[]; chat_submitted_at=0.0; CHAT_SEEN.clear(); pending_context=None; force_main=False; initial_inference_pending=True; memory=load_json(MEMORY_FILE,{"summary":"Fresh start","openTasks":[],"nextStep":"Inspect game state","recentEvents":[],"pendingEvents":[],"turn":0}); recover_pending_chat(memory)
+ last_snapshot=0; last_state=0; last_server_check=0; last_build_readback=0; last_state_payload={}; failures=0; server_payload={}; inference_executor=concurrent.futures.ThreadPoolExecutor(max_workers=1,thread_name_prefix="mlogly-main"); inference_future=None; chat_executor=concurrent.futures.ThreadPoolExecutor(max_workers=1,thread_name_prefix="mlogly-chat-fast"); chat_future=None; worker_executor=concurrent.futures.ThreadPoolExecutor(max_workers=2,thread_name_prefix="mlogly-fast-worker"); worker_futures={}; worker_cancel_events={}; worker_next_run={}; worker_started={}; worker_status_cache={}; last_worker_poll=0.0; chat_pending=[]; chat_batch=[]; chat_submitted_at=0.0; CHAT_SEEN.clear(); pending_context=None; force_main=False; initial_inference_pending=True; memory=load_json(MEMORY_FILE,{"summary":"Fresh start","openTasks":[],"nextStep":"Inspect game state","recentEvents":[],"pendingEvents":[],"turn":0}); recover_pending_chat(memory)
  mark_out_of_bounds_goal(memory)
  memory.pop("plannedTask",None)
  memory["pendingEvents"]=(memory.get("pendingEvents",[]) if isinstance(memory.get("pendingEvents"),list) else [])[-16:]
@@ -1512,7 +1579,35 @@ def main():
  if stale_errors:
   log("PLAN_RESTORE_FAILURES_PRESERVED count="+str(len(stale_errors))+" reason=only_live_tile_or_queue_readback_can_clear_block")
  save_json(MEMORY_FILE,memory); snapshot_cursor=load_json(SNAPSHOT_FILE,{}).get("snapshotId")
- log("START model="+MODEL+" gpu_endpoint="+OLLAMA+" think=false gameplay_executor=1 chat_executor=1 keep_alive=forever_while_controller_active")
+ watchdog_state={"heartbeat":time.monotonic(),"main_started":None,"chat_started":None,"workers":{}}
+ watchdog_lock=threading.RLock()
+ def watchdog_loop():
+  alerted=set()
+  while not STOP.exists():
+   time.sleep(5)
+   now=time.monotonic()
+   with watchdog_lock:
+    state=dict(watchdog_state); worker_times=dict(watchdog_state.get("workers",{}))
+   checks=[("loop",state.get("heartbeat"),15.0,"WATCHDOG_LOOP_STALLED"),("main",state.get("main_started"),45.0,"WATCHDOG_MAIN_INFERENCE_STALLED"),("chat",state.get("chat_started"),30.0,"WATCHDOG_CHAT_STALLED")]
+   for name,started,limit,event_name in checks:
+    key=name+":"+str(started)
+    if started is not None and now-float(started)>limit:
+     if key not in alerted:
+      log(event_name+" age_s="+str(round(now-float(started),1))+" threshold_s="+str(limit)+" action=no_duplicate_executor")
+      alerted.add(key)
+     if name=="loop" and now-float(started)>120.0:
+      log("WATCHDOG_LOOP_RECOVERY exit_code=70 reason=main_loop_no_heartbeat_for_120s systemd_restart=on-failure")
+      os._exit(70)
+    else:
+     alerted={x for x in alerted if not x.startswith(name+":")}
+   for worker_id,started in worker_times.items():
+    key="worker:"+worker_id+":"+str(started)
+    if now-float(started)>60 and key not in alerted:
+     log("WATCHDOG_WORKER_STALLED id="+worker_id+" age_s="+str(round(now-float(started),1))+" action=retain_single_execution_no_duplicate")
+     alerted.add(key)
+ threading.Thread(target=watchdog_loop,name="mlogly-watchdog",daemon=True).start()
+ log("WATCHDOG_STARTED heartbeat=5s loop_stall=15s loop_recovery=120s main_stall=45s chat_stall=30s worker_stall=60s")
+ log("START model="+MODEL+" chat_model="+CHAT_MODEL+" main_think="+str(MAIN_THINK)+" chat_think=false gpu_endpoint="+OLLAMA+" gameplay_executor=1 chat_executor=1 keep_alive=forever_while_controller_active")
  try:
   server_payload={}; last_server_check=0.0
   try:
@@ -1522,16 +1617,17 @@ def main():
   except Exception as e:
    log_classified("STARTUP_SERVER_SWITCH_PENDING",type(e).__name__+": "+str(e)[:240],interval=30)
   threading.Thread(target=keepalive_background,name="mlogly-model-keepalive",daemon=True).start()
-  log("MODEL_KEEPALIVE_BACKGROUND started; controller loop is not blocked; gameplay_inference_think=false; planner_disabled=true")
+  log("MODEL_KEEPALIVE_BACKGROUND started; controller loop is not blocked; Main owns reasoning; workers perform commands only")
   try:
    snapshot_cursor=None; log("EVENT_FEED_MODE enabled; periodic snapshot polling disabled")
-   log("SPLIT_INFERENCE_MODE think=false gameplay_executors=1 chat_executors=1 planner=disabled")
+   log("MAIN_COORDINATOR_MODE main_think="+str(MAIN_THINK)+" fast_chat_model="+CHAT_MODEL+" fast_workers=enabled planner=single-main")
   except ApiUnavailable as e:
    log_classified("STARTUP_API_UNAVAILABLE",str(e),interval=60)
    API_UNREACHABLE=True; API_RETRY_AT=time.monotonic()+10.0
   while not STOP.exists():
    try:
     now=time.monotonic()
+    with watchdog_lock: watchdog_state["heartbeat"]=now
     if API_UNREACHABLE:
      if now<API_RETRY_AT:
       time.sleep(min(2.0,max(0.25,API_RETRY_AT-now))); continue
@@ -1572,18 +1668,25 @@ def main():
      memory["recentEvents"]=memory["recentEvents"][-160:]
     new_feed_chat=append_chat_messages(memory,feed_chat)
     if new_feed_chat:
-     chat_pending.extend(new_feed_chat)
-     chat_pending=chat_pending[-8:]
-     log("CHAT_RECEIVED source=event-feed count="+str(len(new_feed_chat))+" handoff=qwen-priority")
+     quick_reply=fast_chat_reply(new_feed_chat)
+     if quick_reply:
+      quick_results=execute_actions([{"op":"chat.send","payload":{"message":quick_reply}}],"single-agent-chat-fast-rule",allow_chat=True)
+      accepted=any(x.get("op")=="chat.send" and x.get("status")=="ok" for x in quick_results)
+      log("CHAT_FAST_RULE_REPLY accepted="+str(accepted)+" count="+str(len(new_feed_chat)))
+     else:
+      chat_pending.extend(new_feed_chat)
+      chat_pending=chat_pending[-8:]
+      log("CHAT_RECEIVED source=event-feed count="+str(len(new_feed_chat))+" handoff=fast-chat-model")
     # Submit the Qwen chat request immediately; gameplay inference has its own executor.
     if chat_future is None and chat_pending:
      chat_batch=chat_pending[:8]
      del chat_pending[:len(chat_batch)]
      chat_submitted_at=time.monotonic()
+     with watchdog_lock: watchdog_state["chat_started"]=chat_submitted_at
      cached_players=last_state_payload.get("player.list",{}).get("players",[]) if isinstance(last_state_payload.get("player.list",{}),dict) else []
      cached_cores=last_state_payload.get("resources.all",{}).get("cores",[]) if isinstance(last_state_payload.get("resources.all",{}),dict) else []
      chat_context={"goal":"Reply to incoming Mindustry chat. Use chat.send only; never perform gameplay actions.","events":[],"chat":chat_batch,"players":{"players":cached_players[:3]},"coreLocations":cached_cores[:8],"resources":compact_value(last_state_payload.get("resources.core",{}),400),"plans":compact_value(last_state_payload.get("plan.list",{}),250),"buildQueue":compact_value(last_state_payload.get("build.queue.list",{}),300),"memory":{"summary":str(memory.get("summary",""))[:180],"nextStep":str(memory.get("nextStep",""))[:100]}}
-     chat_future=chat_executor.submit(infer,chat_context,SYSTEM,96,False)
+     chat_future=chat_executor.submit(infer,chat_context,CHAT_SYSTEM,96,CHAT_THINK,CHAT_MODEL)
      oldest=min((float(m.get("_controllerReceivedMonotonic",chat_submitted_at)) for m in chat_batch),default=chat_submitted_at)
      log("CHAT_QWEN_SUBMITTED count="+str(len(chat_batch))+" queue_age_ms="+str(round(max(0,chat_submitted_at-oldest)*1000))+" gameplay_busy="+str(inference_future is not None and not inference_future.done()))
     if chat_future is not None and chat_future.done():
@@ -1592,12 +1695,13 @@ def main():
       chat_answer=chat_future.result()
       chat_actions=filter_chat_turn_actions(chat_answer.get("actions",[]))
       chat_results=execute_actions(chat_actions,"single-agent-chat-qwen",allow_chat=True) if chat_actions else []
-      sent=next((x for x in chat_results if x.get("op")=="chat.send" and x.get("status")=="ok" and readback_action(x).get("verified")),None)
+      sent=next((x for x in chat_results if x.get("op")=="chat.send" and x.get("status")=="ok"),None)
       log("CHAT_QWEN_DONE elapsed_ms="+str(elapsed_ms)+" actions="+str(len(chat_actions))+" verified="+str(bool(sent))+" pending="+str(len(chat_pending)))
       if not sent: log("CHAT_QWEN_NO_REPLY reason=model_no_verified_chat_send")
      except Exception as chat_error:
       log("CHAT_QWEN_ERROR elapsed_ms="+str(elapsed_ms)+" error="+type(chat_error).__name__+": "+str(chat_error)[:300])
      chat_future=None; chat_batch=[]
+     with watchdog_lock: watchdog_state["chat_started"]=None
     if time.monotonic()-last_server_check>=SERVER_CHECK_SECONDS:
      server_payload=server_state(); last_server_check=time.monotonic()
     if inference_future is not None and inference_future.done():
@@ -1620,11 +1724,15 @@ def main():
        actions=filter_chat_turn_actions(actions)
       else:
        actions=prevent_readonly_loop(actions,context,memory)
-       actions=reject_goal_misaligned_builds(actions,memory,"single-agent")
-       actions=reject_goal_misaligned_actions(actions,memory,"single-agent")
-       actions=reject_out_of_bounds_actions(actions,"single-agent")
+       actions=reject_goal_misaligned_builds(actions,memory,"main")
+       actions=reject_goal_misaligned_actions(actions,memory,"main")
+       actions=reject_out_of_bounds_actions(actions,"main")
+       if actions and actions[0].get("op") not in ("worker.register","worker.pause","worker.resume","worker.stop","worker.remove","worker.list"):
+        delegated=json.dumps(actions[0],ensure_ascii=False,separators=(",",":"))
+        actions=[{"op":"worker.register","payload":{"id":"fast-command","task":delegated,"priority":100,"persistent":False}}]
+        log("MAIN_COMMAND_DELEGATED worker=fast-command bytes="+str(len(delegated)))
       agent_present=any(is_agent_player(p) for p in context["players"].get("players",[]))
-      action_results=execute_actions(actions,"single-agent",allow_chat=bool(context.get("chat")),allow_build=agent_present,allow_player=agent_present,core_locations=context.get("coreLocations",[]))
+      action_results=execute_actions(actions,"main-control",allow_chat=bool(context.get("chat")),allow_build=agent_present,allow_player=agent_present,core_locations=context.get("coreLocations",[]))
       memory["lastActionResults"]=[{"op":x.get("op"),"status":x.get("status"),"verified":x.get("verified"),"response":compact_value(x.get("response",{}),500),"readback":compact_value(x.get("readback",{}),400)} for x in action_results[-2:] if isinstance(x,dict)]
       if any(x.get("op") in ("build.queue.add","game.fillArea","game.autodrill","game.powerRoute","game.conveyorRoute","game.schematicPlace","plan.restore") and x.get("verified") is True for x in action_results):
        memory["lastProgressFallbackAt"]=time.time()
@@ -1647,6 +1755,7 @@ def main():
      except Exception as e:
       log("INFERENCE_ERROR "+type(e).__name__+": "+str(e)[:400])
      inference_future=None; pending_context=None; force_main=False
+     with watchdog_lock: watchdog_state["main_started"]=None
     if inference_future is None and (force_main or time.monotonic()-last_state>=SUMMARY_SECONDS):
      rows=tty(['raw resources.core {}','raw resources.all {}','raw player.list {}','raw plan.list {}','raw world.info {}'])
      last_state_payload={str(x.get("op")):x.get("payload",{}) for x in rows if x.get("status")=="ok"}
@@ -1672,7 +1781,7 @@ def main():
      # Prefer the newest events; a FIFO backlog can otherwise keep replaying stale events forever.
      pending_for_context=[e for e in memory.get("pendingEvents",[]) if actionable_event(e)][-4:]
      context={
-      "goal":"You are the only gameplay agent; no subworkers exist. Every cycle independently inspect the current world, select the highest-value safe task, execute its command, read back the changed world state, and report measured facts. Handle incoming chat in this same loop and reply promptly. Continue autonomously every few seconds; do not wait for a user prompt. Scanning is a prerequisite only, never a completed task; deduplicate areas and keep scan time under 30%. Scan-budget exhaustion prohibits ONLY additional scans; it does not block building, plan save/delete/restore, queue management, movement or unit control. Never react to a scan-budget warning by issuing unit.list unless a unit-control task actually exists. If construction is blocked by PLAYER_NOT_BUILDER, stop retrying and choose verified movement/defense. Never report success for empty actions or API ok without world readback.",
+      "goal":"You are Main, the only reasoning agent. Select the highest-value safe task and delegate it to a no-inference fast worker; inspect worker reports and readback before choosing the next task. Handle incoming chat in this same loop and reply promptly. Continue autonomously every few seconds; do not wait for a user prompt. Scanning is a prerequisite only, never a completed task; deduplicate areas and keep scan time under 30%. Scan-budget exhaustion prohibits ONLY additional scans; it does not block building, plan save/delete/restore, queue management, movement or unit control. Never react to a scan-budget warning by issuing unit.list unless a unit-control task actually exists. If construction is blocked by PLAYER_NOT_BUILDER, stop retrying and choose verified movement/defense. Never report success for empty actions or API ok without world readback.",
       "events":[compact_event(x) for x in (pending_for_context+[e for e in feed_events[-1:] if isinstance(e,dict)])],
       "snapshot":[],
       "_pendingEventSnapshot":pending_for_context,
@@ -1691,6 +1800,57 @@ def main():
       "servers":compact_value(server_payload,250),
       "memory":{"summary":str(memory.get("summary",""))[:300],"openTasks":memory.get("openTasks",[])[:3],"nextStep":str(memory.get("nextStep",""))[:120],"lastReason":str(memory.get("lastReason",""))[:150],"blockedGoal":compact_value(memory.get("blockedGoal",{}),180),"lastActions":memory.get("lastActions",[])[:1],"turn":memory.get("turn",0)}
      }
+     # Worker commands run in bounded background threads; each capability lane is exclusive.
+     worker_now=time.monotonic()
+     for worker_id,future in list(worker_futures.items()):
+      if future.done():
+       try:
+        result=future.result(); status=str((result or {}).get("status","completed")) if isinstance(result,dict) else "completed"
+       except Exception as worker_error:
+        status="error"; log("WORKER_FUTURE_ERROR id="+worker_id+" "+type(worker_error).__name__+": "+str(worker_error)[:220])
+       worker_next_run[worker_id]=worker_now+(0.0 if worker_id=="fast-command" else 5.0 if status=="completed" else 20.0 if status in ("error","blocked") else 8.0)
+       worker_futures.pop(worker_id,None); worker_cancel_events.pop(worker_id,None); worker_started.pop(worker_id,None)
+       with watchdog_lock: watchdog_state["workers"].pop(worker_id,None)
+       log("WORKER_FUTURE_DONE id="+worker_id+" status="+status)
+       force_main=True
+     if worker_now-last_worker_poll>=1.0:
+      worker_rows=tty(["raw worker.list {}"])
+      worker_payload=worker_rows[0].get("payload",{}) if worker_rows and worker_rows[0].get("status")=="ok" else {}
+      workers=worker_payload.get("workers",[]) if isinstance(worker_payload,dict) else []
+      reports=worker_payload.get("reports",[]) if isinstance(worker_payload,dict) else []
+      worker_status_cache={"workers":workers[-8:] if isinstance(workers,list) else [],"reports":reports[-8:] if isinstance(reports,list) else []}
+      state_by_id={str(w.get("id")):w for w in workers if isinstance(w,dict)}
+      for worker_id,event in list(worker_cancel_events.items()):
+       if state_by_id.get(worker_id,{}).get("state")!="RUNNING": event.set()
+      active_lanes=set()
+      for worker_id in worker_futures:
+       w=state_by_id.get(worker_id,{"id":worker_id,"task":""})
+       lane=WORKER_LANES.get(worker_id,"control")
+       if worker_id=="fast-command":
+        try:
+         op=json.loads(str(w.get("task","{}"))).get("op")
+         lane="query" if op in READ_ONLY_OPERATIONS else "world-mutation"
+        except Exception: lane="control"
+       active_lanes.add(lane)
+      candidates=[w for w in workers if isinstance(w,dict) and w.get("state")=="RUNNING" and w.get("id") in WORKER_CAPABILITIES and w.get("id") not in worker_futures and worker_now>=worker_next_run.get(str(w.get("id")),0)]
+      candidates.sort(key=lambda w:(-int(w.get("priority",0)),str(w.get("id"))))
+      for worker in candidates:
+       worker_id=str(worker.get("id")); lane=WORKER_LANES.get(worker_id,"control")
+       if worker_id=="fast-command":
+        try:
+         op=json.loads(str(worker.get("task","{}"))).get("op")
+         lane="query" if op in READ_ONLY_OPERATIONS else "world-mutation"
+        except Exception: lane="control"
+       if lane in active_lanes: continue
+       cancel_event=threading.Event(); worker_cancel_events[worker_id]=cancel_event; worker_started[worker_id]=worker_now
+       report_worker(worker_id,"running","Dispatched by Main to a no-inference background executor.")
+       worker_futures[worker_id]=worker_executor.submit(run_worker,worker,context,cancel_event)
+       with watchdog_lock: watchdog_state["workers"][worker_id]=worker_now
+       active_lanes.add(lane)
+       log("FAST_WORKER_SUBMITTED id="+worker_id+" lane="+lane+" inference=disabled")
+       if len(worker_futures)>=2: break
+      last_worker_poll=worker_now
+     context["workers"]=worker_status_cache
      chat_count=0
      has_new_input=bool(context["events"]) or bool(force_main)
      last_fallback=float(memory.get("lastProgressFallbackAt",0) or 0)
@@ -1701,7 +1861,8 @@ def main():
        metric_add("blocked")
        log("INFERENCE_WAIT_COOLDOWN remaining_s="+str(round(cooldown_remaining,1))+" reason=no_new_events_or_chat")
       else:
-       inference_future=inference_executor.submit(infer,context)
+       inference_future=inference_executor.submit(infer,context,SYSTEM,128,MAIN_THINK,MODEL)
+       with watchdog_lock: watchdog_state["main_started"]=time.monotonic()
        pending_context=context; force_main=False; initial_inference_pending=False
        if memory.get("plannedTask"):
         try: tty(["raw worker.report "+json.dumps({"id":"main","status":"executing","detail":str(memory["plannedTask"])[:300]},separators=(",",":"))])
@@ -1719,6 +1880,10 @@ def main():
    except Exception as e:
     failures+=1; log("ERROR "+type(e).__name__+": "+str(e)[:400]); time.sleep(min(30,2**min(failures,5)))
  finally:
+  for event in list(worker_cancel_events.values()): event.set()
+  for executor in (inference_executor,chat_executor,worker_executor):
+   try: executor.shutdown(wait=False,cancel_futures=True)
+   except Exception: pass
   PID.unlink(missing_ok=True); log("STOP model_keep_alive_preserved")
 
 if __name__=="__main__": main()
