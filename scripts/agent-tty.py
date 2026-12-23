@@ -153,12 +153,12 @@ class Client:
    required=schema.get("idempotencyKeyRequired",False)
    if required and (condition=="always" or (condition=="payload.commit == true" and payload.get("commit") is True)):
     if not meta.get("idempotencyKey"):
-     with SESSION_LOCK:
-      data=self._session(); keys=data.setdefault("idempotency",{})
-      digest=hashlib.sha256(json.dumps(payload,sort_keys=True,separators=(",",":")).encode()).hexdigest()
-      key=op+":"+digest
-      value=args.idempotency_key if args and getattr(args,"idempotency_key",None) else keys.setdefault(key,str(uuid.uuid4()))
-      meta["idempotencyKey"]=value; self._save_session(data)
+     # A payload hash is not an idempotency identity: it made every future
+     # identical build/move/config action replay the first response forever.
+     # Generate one key per invocation; _request keeps that key across its
+     # internal HTTP retries, so transport retries remain idempotent.
+     value=args.idempotency_key if args and getattr(args,"idempotency_key",None) else str(uuid.uuid4())
+     meta["idempotencyKey"]=value
   if op not in ("core.getCapabilities", "core.getTaskStatus", "core.getOperationStatus", "core.cancelTask"):
    meta["async"] = True
    meta.setdefault("asyncThresholdMs", int(getattr(args,"running_after",1.0)*1000) if args else 1000)

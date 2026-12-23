@@ -6,6 +6,8 @@ PYTHON_SCRIPT="$SCRIPT_DIR/mlogly-ai-controller.py"
 UNIT=mlogly-ai-controller.service
 OLLAMA_HOST="${OLLAMA_HOST:-http://127.0.0.1:11435}"
 MLOGLY_MODEL="${MLOGLY_MODEL:-qwen3.5:4b}"
+MLOGLY_CHAT_MODEL="${MLOGLY_CHAT_MODEL:-qwen3.5:4b}"
+MLOGLY_MAIN_THINK="${MLOGLY_MAIN_THINK:-true}"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
 mkdir -p "$ROOT"
@@ -21,6 +23,8 @@ case "${1:-status}" in
    --property=KillSignal=SIGINT --property=TimeoutStopSec=15 \
    --setenv="OLLAMA_HOST=$OLLAMA_HOST" \
    --setenv="MLOGLY_MODEL=$MLOGLY_MODEL" \
+   --setenv="MLOGLY_CHAT_MODEL=$MLOGLY_CHAT_MODEL" \
+   --setenv="MLOGLY_MAIN_THINK=$MLOGLY_MAIN_THINK" \
    --setenv="PATH=$PATH" \
    /usr/bin/python3 "$PYTHON_SCRIPT"
   sleep 1
