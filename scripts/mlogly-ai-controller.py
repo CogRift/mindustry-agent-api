@@ -4,7 +4,7 @@ import json, os, pathlib, subprocess, time, threading, urllib.request, urllib.er
 ROOT=pathlib.Path.home()/".local/share/Mindustry/mods/mlogly-agent"
 LOG=ROOT/"ai-controller.log"; STOP=ROOT/"ai-controller.stop"; PID=ROOT/"ai-controller.pid"; MEMORY_FILE=ROOT/"ai-memory.json"; SNAPSHOT_FILE=ROOT/"snapshot-cursor.json"; FEEDBACK_FILE=ROOT/"action-feedback.json"; FEEDBACK_LOCK=threading.RLock()
 MODEL=os.getenv("MLOGLY_MODEL","qwen3.5:4b"); OLLAMA=os.getenv("OLLAMA_HOST","http://127.0.0.1:11435")
-OPS=pathlib.Path("/tmp/ops.txt"); SUMMARY_SECONDS=15; SNAPSHOT_SECONDS=2; CHAT_MAX_BATCH_SECONDS=1; SERVER_CHECK_SECONDS=60; API_MIN_INTERVAL=0.25; LAST_API_CALL=0.0; API_LOCK=threading.RLock(); OPERATION_HELP_CACHE={}
+OPS=pathlib.Path("/tmp/ops.txt"); SUMMARY_SECONDS=15; SNAPSHOT_SECONDS=2; SERVER_CHECK_SECONDS=60; API_MIN_INTERVAL=0.25; LAST_API_CALL=0.0; API_LOCK=threading.RLock(); OPERATION_HELP_CACHE={}
 TARGET_SERVER_ID="31.76.108.228:6003"; AGENT_PLAYER_NAME=os.getenv("MLOGLY_AGENT_PLAYER_NAME","Surge Ylloy"); SERVER_SESSION_FILE=ROOT/"server-session.json"
 ALLOWED={"build.queue.add","build.queue.list","build.queue.status","resources.core","resources.all","player.list","world.query.tile","world.query.blocksInRadius","world.query.blocksInRadiusNext","world.query.blocksInRect","world.query.worldSnapshot","world.query.links","worker.register","worker.pause","worker.resume","worker.stop","worker.remove","worker.report","worker.list","plan.list","plan.get","plan.save","plan.restore","plan.pause","plan.resume","plan.activate","chat.send"}
 MODEL_ALLOWED=ALLOWED-{"world.query.blocksInRadiusNext","worker.register","worker.pause","worker.resume","worker.stop","worker.remove","worker.report","worker.list","resources.core","resources.all","player.list","plan.list","build.queue.status","build.queue.list"}
@@ -701,7 +701,7 @@ def main():
       except Exception as e: log("CHAT_INFERENCE_ERROR "+type(e).__name__+": "+str(e)[:400])
       chat_futures.remove((chat_future,context)); force_main=True
     pending_chat=memory.get("pendingChat",[])
-    if pending_chat and not chat_futures:
+    if pending_chat:
      batch=list(pending_chat[:30])
      direct_reply=fast_chat_reply(batch)
      if direct_reply:
@@ -712,7 +712,7 @@ def main():
        log("CHAT_FASTPATH_REPLY messages="+str(len(batch))+" latency_ms="+str(int((time.time()-float(batch[0].get("time",time.time()*1000)/1000))*1000))
            +" status=ok")
        continue
-    if pending_chat and not chat_futures and (last_chat_submit==0 or now-last_chat_submit>=CHAT_MAX_BATCH_SECONDS):
+    if pending_chat and not chat_futures:
      batch=list(pending_chat[:30])
      state_rows=tty(["raw player.list {}","raw resources.core {}"])
      state_map={str(x.get("op")):x.get("payload",{}) for x in state_rows if x.get("status")=="ok"}

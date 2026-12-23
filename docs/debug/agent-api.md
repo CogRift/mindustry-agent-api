@@ -501,6 +501,13 @@ NOT_COLLECTED (Mindustry v160.5 public event/API limitations; no synthetic empty
 
 The provider persists up to 8 named workers in `workers.json` and advertises at most 3 runnable per scheduling query. Workers have priority, persistent/temporary flag, RUNNING/PAUSED/STOPPED state and bounded 200-entry reports. The controller gives each runnable worker its own Qwen inference cycle with its assigned task and shared event/state context, then writes its report back into the common context. Worker cycles are sequential and bounded; they are not separate OS processes or independent model instances.
 
+## Chat latency and scheduling (measured 2026-12-23)
+
+- Incoming chat is appended to the durable in-memory pending queue without a cooldown. Fast-path replies are evaluated even while a previous arbitrary chat inference is still running; the former one-second `CHAT_MAX_BATCH_SECONDS` submission throttle was removed. Non-fast-path inference remains single-flight to avoid concurrent Qwen requests and out-of-order replies; messages arriving during it remain queued and are submitted immediately after it completes.
+- Synthetic greeting fast-path measurement: 0.43 ms for matching plus controller action dispatch with the Agent API transport stubbed (`chat.send` returned `status=ok`). This is not a live network/API end-to-end measurement.
+- Synthetic arbitrary-question Qwen inference: 20,270.66 ms on the configured local model, returned one `chat.send` action. Arbitrary chat taking more than 3 seconds is a known limitation; do not describe it as near-instant. The model/endpoint/timeout settings were not changed.
+- A live incoming player message and live outgoing chat delivery were not used for this benchmark. Live API delivery latency remains OPEN until a player sends a message and the controller log records `CHAT_*` timestamps.
+
 ## Controller
 
 ### Chat latency verification (2026-12-23)

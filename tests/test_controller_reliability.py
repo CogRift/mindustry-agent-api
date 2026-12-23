@@ -359,6 +359,12 @@ class ControllerReliabilityTests(unittest.TestCase):
         payload = json.loads(calls[0][0][len("raw chat.send "):])
         self.assertIn("Привет!", payload["message"])
 
+    def test_fastpath_is_not_blocked_by_an_existing_chat_inference(self):
+        import inspect
+        source = inspect.getsource(controller.main) if hasattr(controller, "main") else (ROOT / "scripts/mlogly-ai-controller.py").read_text(encoding="utf-8")
+        self.assertIn("if pending_chat:\n     batch=list(pending_chat[:30])\n     direct_reply=fast_chat_reply(batch)", source)
+        self.assertNotIn("CHAT_MAX_BATCH_SECONDS", source)
+
     def test_chat_inference_uses_short_generation_budget(self):
         import inspect
         self.assertIn("num_predict=256", inspect.signature(controller.infer).parameters["num_predict"].name + "=" + str(inspect.signature(controller.infer).parameters["num_predict"].default))
