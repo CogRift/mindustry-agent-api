@@ -1218,13 +1218,14 @@ def filter_new_feed_events(events):
   if not isinstance(envelope,dict): continue
   event=envelope.get("event",envelope.get("data",envelope))
   if not isinstance(event,dict): continue
-  event_type=str(event.get("type",envelope.get("type","unknown")))
-  stable=envelope.get("eventId",envelope.get("id",envelope.get("key",event.get("eventId",event.get("id")))))
+  event_type=str(event.get("type") or envelope.get("type") or envelope.get("key") or "unknown")
+  stable=envelope.get("eventId") or envelope.get("id") or event.get("eventId") or event.get("id")
   if stable is not None:
    fingerprint=event_type+":id:"+str(stable)
   else:
    stable_payload={k:v for k,v in event.items() if k not in volatile}
-   fingerprint=event_type+":"+json.dumps(stable_payload,sort_keys=True,ensure_ascii=False,separators=(",",":"),default=str)
+   event_key=str(envelope.get("key",""))
+   fingerprint=event_type+":"+event_key+":"+json.dumps(stable_payload,sort_keys=True,ensure_ascii=False,separators=(",",":"),default=str)
   if EVENT_SEEN.get(fingerprint,0)>now:
    duplicates+=1; continue
   EVENT_SEEN[fingerprint]=now+120.0
@@ -1451,7 +1452,7 @@ def main():
     if duplicate_feed_count:
      log_classified("EVENT_FEED_DUPLICATES_SKIPPED","count="+str(duplicate_feed_count),interval=10)
     if feed_events:
-     event_types=sorted({str(ev.get("type","unknown")) for e in feed_events if isinstance(e,dict) for ev in [e.get("event",e.get("data",e))] if isinstance(ev,dict)})
+     event_types=sorted({str(ev.get("type") or e.get("key") or "unknown") for e in feed_events if isinstance(e,dict) for ev in [e.get("event",e.get("data",e))] if isinstance(ev,dict)})
      log_classified("EVENT_FEED_RECEIVED","count="+str(len(feed_events))+" types="+",".join(event_types[:8]),interval=10)
     urgent=any(e.get("priority")=="high" for e in feed_events if isinstance(e,dict))
     feed_chat=[]; feed_game_events=[]

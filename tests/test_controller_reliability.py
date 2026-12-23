@@ -499,10 +499,13 @@ class ControllerReliabilityTests(unittest.TestCase):
         content_a = {"event": {"type": "resourceChanged", "team": 1, "amount": 20, "timestamp": 12}}
         content_b = {"event": {"type": "resourceChanged", "team": 1, "amount": 20, "timestamp": 13}}
         changed = {"event": {"type": "resourceChanged", "team": 1, "amount": 21, "timestamp": 14}}
+        wall_a = {"key": "copper-wall", "payload": {"x": 1, "y": 2, "team": 1}}
+        wall_a_repeat = {"key": "copper-wall", "payload": {"x": 1, "y": 2, "team": 1}}
+        wall_b = {"key": "copper-wall", "payload": {"x": 2, "y": 2, "team": 1}}
         with patch.object(controller, "EVENT_SEEN", {}):
-            fresh, duplicates = controller.filter_new_feed_events([first, repeated, content_a, content_b, changed])
-        self.assertEqual(len(fresh), 3)
-        self.assertEqual(duplicates, 2)
+            fresh, duplicates = controller.filter_new_feed_events([first, repeated, content_a, content_b, changed, wall_a, wall_a_repeat, wall_b])
+        self.assertEqual(len(fresh), 5)
+        self.assertEqual(duplicates, 3)
 
     def test_thorium_reactor_goal_rejects_titanium_drill_worker(self):
         self.assertTrue(controller.worker_goal_mismatch("Build thorium reactor source", "mine titanium with mechanical drill"))
