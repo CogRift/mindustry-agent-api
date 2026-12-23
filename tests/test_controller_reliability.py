@@ -344,6 +344,8 @@ class ControllerReliabilityTests(unittest.TestCase):
         for value in ["привет", "Привет!", "hello", "ку", "добрый день"]:
             self.assertIn("Привет!", controller.fast_chat_reply([{"text": value}]))
         self.assertIn("игровой ИИ-агент", controller.fast_chat_reply([{"text": "какой ты ИИ?"}]))
+        self.assertIn("Surge Alloy", controller.fast_chat_reply([{"text": "привет, что такое сердж аллой"}]))
+        self.assertIn("Бериллий", controller.fast_chat_reply([{"text": "что такое бериллий"}]))
         self.assertIsNone(controller.fast_chat_reply([{"text": "построй турели"}]))
         self.assertIsNone(controller.fast_chat_reply([{"text": "привет"}, {"text": "ку"}]))
 
