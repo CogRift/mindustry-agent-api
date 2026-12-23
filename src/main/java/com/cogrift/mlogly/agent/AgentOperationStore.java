@@ -14,19 +14,23 @@ import java.util.*;
  * never as executable mutations.
  */
 public final class AgentOperationStore {
-    private static final int FORMAT_VERSION = 1, MAX_ENTRIES = 1024, MAX_FILE_BYTES = 8 * 1024 * 1024;
+    private static final int FORMAT_VERSION = 1, MAX_ENTRIES = 8192, MAX_FILE_BYTES = 32 * 1024 * 1024;
     private static final long RETENTION_MILLIS = 24 * 60 * 60 * 1000L;
-    private static final long ROTATION_AGE_MILLIS = 24 * 60 * 60 * 1000L;
     private final LinkedHashMap<String, Operation> byKey = new LinkedHashMap<>();
     private final LinkedHashMap<String, Operation> byId = new LinkedHashMap<>();
     private final Path journalFile;
+    private final int maxEntries;
     private String lastPersistenceError = "";
 
     /** Ephemeral store, used by isolated tests. */
     public AgentOperationStore() { this(null); }
 
     /** Corrupt journals fail closed rather than silently discarding mutation identities. */
-    public AgentOperationStore(Path journalFile) {
+    public AgentOperationStore(Path journalFile) { this(journalFile, MAX_ENTRIES); }
+
+    AgentOperationStore(Path journalFile, int maxEntries) {
+        if (maxEntries < 1 || maxEntries > MAX_ENTRIES) throw new IllegalArgumentException("Invalid operation journal capacity");
+        this.maxEntries = maxEntries;
         this.journalFile = journalFile == null ? null : journalFile.toAbsolutePath().normalize();
         if (this.journalFile != null) load();
     }
@@ -47,7 +51,7 @@ public final class AgentOperationStore {
             return new Begin(false, null, true);
         }
 
-        if (byKey.size() >= MAX_ENTRIES) {
+        if (byKey.size() >= maxEntries) {
             rotateCompleted();
             if (purged) persistQuietly();
             throw new IllegalStateException("Idempotency journal capacity reached; refusing an untracked mutation");
@@ -83,9 +87,9 @@ public final class AgentOperationStore {
         return AgentJson.object(
             "activeOperations", byKey.size(), "runningOperations", running,
             "pending", pending, "completed", completed,
-            "maxOperations", MAX_ENTRIES, "retentionMs", RETENTION_MILLIS,
+            "maxOperations", maxEntries, "retentionMs", RETENTION_MILLIS,
             "sizeBytes", size, "maxBytes", MAX_FILE_BYTES,
-            "rotationPolicy", "drop completed entries older than 24h; never drop RUNNING/FAILED/ABORTED",
+            "rotationPolicy", "drop expired terminal entries; never drop RUNNING",
             "durable", journalFile != null, "healthy", lastPersistenceError.isEmpty(),
             "lastPersistenceError", lastPersistenceError.isEmpty() ? null : lastPersistenceError
         );
@@ -93,7 +97,9 @@ public final class AgentOperationStore {
 
     private boolean purgeExpired() {
         long now = System.currentTimeMillis();
-        List<Operation> expired = byKey.values().stream().filter(op -> "COMPLETED".equals(op.state()) && op.updatedAt() < now - ROTATION_AGE_MILLIS).toList();
+        List<Operation> expired = byKey.values().stream()
+            .filter(op -> !"RUNNING".equals(op.state()) && op.expiresAt() <= now)
+            .toList();
         expired.forEach(this::remove);
         return !expired.isEmpty();
     }
@@ -111,7 +117,7 @@ public final class AgentOperationStore {
             Map<String, Object> root = AgentJson.parseObject(Files.readString(journalFile, StandardCharsets.UTF_8));
             if (number(root.get("version")) != FORMAT_VERSION) throw new IOException("Unsupported journal format");
             if (!(root.get("operations") instanceof List<?> entries)) throw new IOException("Journal operations are missing");
-            if (entries.size() > MAX_ENTRIES) throw new IOException("Journal entry count exceeds capacity");
+            if (entries.size() > maxEntries) throw new IOException("Journal entry count exceeds capacity");
             for (Object value : entries) {
                 if (!(value instanceof Map<?, ?> entry)) throw new IOException("Invalid operation journal entry");
                 String key = string(entry.get("idempotencyKey")), id = string(entry.get("operationId"));
@@ -120,7 +126,6 @@ public final class AgentOperationStore {
                 String state = string(entry.get("state"));
                 if (!AgentOperationSchemaCatalog.isMutation(op, Map.of())) continue; // Legacy read-only entries are safe to discard.
                 if (key.isBlank() || id.isBlank() || op.isBlank() || fingerprint.isBlank()) continue;
-                if ("COMPLETED".equals(state) && updatedAt < System.currentTimeMillis() - ROTATION_AGE_MILLIS) continue;
                 if (byKey.containsKey(key) || byId.containsKey(id)) throw new IOException("Duplicate journal identity");
                 Map<String, Object> payload = mapOrNull(entry.get("payload"));
                 String responseHash = string(entry.get("responseHash"));
@@ -198,9 +203,9 @@ public final class AgentOperationStore {
     }
 
     private void rotateCompleted() {
-        long cutoff = System.currentTimeMillis() - ROTATION_AGE_MILLIS;
+        long now = System.currentTimeMillis();
         List<Operation> removable = byKey.values().stream()
-            .filter(op -> "COMPLETED".equals(op.state()) && op.updatedAt() < cutoff).toList();
+            .filter(op -> !"RUNNING".equals(op.state()) && op.expiresAt() <= now).toList();
         removable.forEach(this::remove);
     }
 

@@ -117,13 +117,14 @@ class AgentOperationStoreTest {
 
     @Test
     void refusesNewMutationWhenTheBoundedJournalIsFull(@TempDir Path directory) {
-        AgentOperationStore store = new AgentOperationStore(directory.resolve("operation-journal.json"));
-        for (int i = 0; i < 1024; i++) {
+        AgentOperationStore store = new AgentOperationStore(directory.resolve("operation-journal.json"), 4);
+        for (int i = 0; i < 4; i++) {
             store.begin("key-" + i, "request-" + i, "processors.pause", "fingerprint-" + i);
         }
         assertThrows(IllegalStateException.class,
             () -> store.begin("overflow", "request-overflow", "processors.pause", "fingerprint-overflow"));
-        assertEquals(1024, store.status().get("activeOperations"));
+        assertEquals(4, store.status().get("activeOperations"));
+        assertEquals(4, store.status().get("maxOperations"));
     }
 
     @Test
@@ -152,34 +153,40 @@ class AgentOperationStoreTest {
         assertFalse(persisted.contains("x".repeat(1000)));
         assertTrue(persisted.contains("responseHash"));
         assertEquals(Files.size(journal), ((Number) store.status().get("sizeBytes")).longValue());
-        assertEquals(8 * 1024 * 1024, ((Number) store.status().get("maxBytes")).longValue());
+        assertEquals(32 * 1024 * 1024, ((Number) store.status().get("maxBytes")).longValue());
     }
 
     @Test
-    void migrationPreservesExpiredFailedAndPendingMutationsAndHashesLegacyResponses(@TempDir Path directory) throws IOException {
+    void migrationPreservesLegacyTerminalAndPendingMutationsAndHashesLegacyResponses(@TempDir Path directory) throws IOException {
         Path journal = directory.resolve("operation-journal.json");
         long old = System.currentTimeMillis() - 60 * 60 * 1000L;
+        long expires = System.currentTimeMillis() + 60 * 60 * 1000L;
         Map<String, Object> legacyCompleted = AgentJson.object(
             "idempotencyKey", "legacy-completed-key", "operationId", "legacy-completed-id",
             "operationName", "processors.pause", "fingerprint", "a".repeat(64),
-            "expiresAt", old, "updatedAt", old, "state", "COMPLETED",
+            "expiresAt", expires, "updatedAt", old, "state", "COMPLETED",
             "payload", AgentJson.object("paused", true, "large", "z".repeat(100_000)), "error", null);
         Map<String, Object> legacyFailed = AgentJson.object(
             "idempotencyKey", "legacy-failed-key", "operationId", "legacy-failed-id",
             "operationName", "processors.resume", "fingerprint", "b".repeat(64),
-            "expiresAt", old, "updatedAt", old, "state", "FAILED",
+            "expiresAt", expires, "updatedAt", old, "state", "FAILED",
             "payload", null, "error", AgentJson.object("code", "FAILED"));
         Map<String, Object> legacyRunning = AgentJson.object(
             "idempotencyKey", "legacy-running-key", "operationId", "legacy-running-id",
             "operationName", "processors.stop", "fingerprint", "c".repeat(64),
-            "expiresAt", old, "updatedAt", old, "state", "RUNNING", "payload", null, "error", null);
+            "expiresAt", expires, "updatedAt", old, "state", "RUNNING", "payload", null, "error", null);
         Map<String, Object> legacyRead = AgentJson.object(
             "idempotencyKey", "legacy-read-key", "operationId", "legacy-read-id",
             "operationName", "snapshot.create", "fingerprint", "d".repeat(64),
-            "expiresAt", old, "updatedAt", old, "state", "COMPLETED",
+            "expiresAt", expires, "updatedAt", old, "state", "COMPLETED",
             "payload", AgentJson.object("snapshotId", "legacy-snapshot"), "error", null);
+        Map<String, Object> legacyExpired = AgentJson.object(
+            "idempotencyKey", "legacy-expired-key", "operationId", "legacy-expired-id",
+            "operationName", "processors.pause", "fingerprint", "e".repeat(64),
+            "expiresAt", old, "updatedAt", old, "state", "FAILED", "payload", null,
+            "error", AgentJson.object("code", "EXPIRED"));
         Files.writeString(journal, AgentJson.stringify(AgentJson.object("version", 1,
-            "operations", List.of(legacyCompleted, legacyFailed, legacyRunning, legacyRead))));
+            "operations", List.of(legacyCompleted, legacyFailed, legacyRunning, legacyRead, legacyExpired))));
 
         AgentOperationStore migrated = new AgentOperationStore(journal);
         assertEquals("COMPLETED", migrated.find("legacy-completed-id").state());
@@ -188,6 +195,7 @@ class AgentOperationStoreTest {
         assertEquals("FAILED", migrated.find("legacy-failed-id").state());
         assertEquals("ABORTED", migrated.find("legacy-running-id").state());
         assertNull(migrated.find("legacy-read-id"));
+        assertNull(migrated.find("legacy-expired-id"));
         String rewritten = Files.readString(journal);
         assertFalse(rewritten.contains("z".repeat(1000)));
         assertFalse(rewritten.contains("snapshot.create"));

@@ -21,6 +21,18 @@ class AgentApiV1Test {
     }
 
     @Test
+    void eventFeedPollRunsWithoutTheMindustryGameThread() {
+        long started = System.nanoTime();
+        AgentApiV1.Response response = call("event.feed.poll", Map.of("limit", 8, "waitMs", 1000), Map.of());
+        long elapsedMs = (System.nanoTime() - started) / 1_000_000L;
+        assertEquals(200, response.httpStatus());
+        assertEquals("ok", response.body().get("status"));
+        Map<?, ?> payload = (Map<?, ?>) response.body().get("payload");
+        assertEquals(0, ((java.util.List<?>) payload.get("events")).size());
+        assertTrue(elapsedMs < 250, "non-blocking event poll must not wait for or require the game thread");
+    }
+
+    @Test
     void pingAndCapabilitiesUseVersionedEnvelope() {
         AgentApiV1.Response ping = call("core.ping", Map.of(), Map.of());
         assertEquals(200, ping.httpStatus());
@@ -43,6 +55,14 @@ class AgentApiV1Test {
         assertTrue(((java.util.List<?>) namespaces.get("build")).contains("build.patchProgram"));
         assertTrue(((java.util.List<?>) namespaces.get("build")).contains("build.getProgramAst"));
         assertTrue(((java.util.List<?>) namespaces.get("build")).contains("build.patchProgramAst"));
+        assertTrue(((java.util.List<?>) namespaces.get("game")).contains("game.fillArea"));
+        assertTrue(((java.util.List<?>) namespaces.get("game")).contains("game.undo"));
+        assertTrue(((java.util.List<?>) namespaces.get("game")).contains("game.redo"));
+        assertTrue(((java.util.List<?>) namespaces.get("game")).contains("game.autodrill"));
+        assertTrue(((java.util.List<?>) namespaces.get("game")).contains("game.powerRoute"));
+        assertTrue(((java.util.List<?>) namespaces.get("game")).contains("game.conveyorRoute"));
+        assertTrue(((java.util.List<?>) namespaces.get("game")).contains("game.schematicSearch"));
+        assertTrue(((java.util.List<?>) namespaces.get("game")).contains("game.schematicPlace"));
         assertTrue(((java.util.List<?>) namespaces.get("objects")).contains("objects.getSchema"));
         Map<?, ?> patchLimits = (Map<?, ?>) payload.get("limits");
         assertEquals(256, patchLimits.get("maxProgramPatchEdits"));
@@ -69,7 +89,7 @@ class AgentApiV1Test {
         assertEquals(AgentOperationSchemaCatalog.VERSION, payload.get("operationSchemaVersion"));
         assertEquals(AgentOperationSchemaCatalog.revision(), payload.get("operationSchemaRevision"));
         Map<?, ?> schemas = (Map<?, ?>) payload.get("operationSchemas");
-        assertEquals(162, schemas.size());
+        assertEquals(171, schemas.size());
         assertTrue(schemas.containsKey("core.cancelTask"));
         assertTrue(schemas.containsKey("core.getTaskStatus"));
         assertTrue(schemas.containsKey("ui.activityPanel.enable"));
@@ -81,6 +101,11 @@ class AgentApiV1Test {
         assertTrue(schemas.containsKey("snapshot.create"));
         assertTrue(schemas.containsKey("snapshot.ack"));
         assertTrue(schemas.containsKey("player.possess"));
+        Map<?, ?> unpossessSchema = (Map<?, ?>) schemas.get("player.unpossess");
+        Map<?, ?> unpossessPayload = (Map<?, ?>) unpossessSchema.get("payloadSchema");
+        Map<?, ?> unpossessProperties = (Map<?, ?>) unpossessPayload.get("properties");
+        assertTrue(unpossessProperties.containsKey("restoreUnitId"));
+        assertEquals(java.util.List.of("playerId"), unpossessPayload.get("required"));
         assertTrue(schemas.containsKey("unit.controlMultiple"));
         assertTrue(schemas.containsKey("player.list"));
         assertTrue(schemas.containsKey("resources.core"));
@@ -265,6 +290,24 @@ class AgentApiV1Test {
     }
 
     @Test
+    void snapshotRetentionAlwaysPreservesTheNewestCursorWhenCapacityIsExceeded() {
+        Map<String,Object> full = api.createSnapshot(
+            Map.of("includeFull", true, "categories", java.util.List.of("messages")), false);
+        String cursor = String.valueOf(full.get("snapshotId"));
+        for (int i = 0; i < 250; i++) {
+            Map<String,Object> next = api.createSnapshot(
+                Map.of("since", cursor, "categories", java.util.List.of("messages")), false);
+            cursor = String.valueOf(next.get("snapshotId"));
+        }
+        assertFalse(cursor.isBlank());
+        String latestCursor = cursor;
+        Map<String,Object> finalDelta = assertDoesNotThrow(() -> api.createSnapshot(
+            Map.of("since", latestCursor, "categories", java.util.List.of("messages")), false));
+        assertFalse(String.valueOf(finalDelta.get("snapshotId")).isBlank());
+        assertEquals(latestCursor, finalDelta.get("since"));
+    }
+
+    @Test
     void outgoingChatIsImmediatelyAvailableInTheNextSnapshotDeltaAndTag() {
         Map<String,Object> registered = api.registerSnapshotTag(
             AgentJson.object("tag", "chat-test", "events", java.util.List.of("chat")));
@@ -377,4 +420,19 @@ class AgentApiV1Test {
             "meta", meta
         );
     }
+    @Test
+    void compactGameOperationsExposeStrictSchemas() {
+        Map<String,Object> fill=(Map<String,Object>)AgentOperationSchemaCatalog.describe("game.fillArea");
+        assertNotNull(fill);
+        assertEquals("game.fillArea",fill.get("operation"));
+        assertNotNull(AgentOperationSchemaCatalog.describe("game.undo"));
+        assertNotNull(AgentOperationSchemaCatalog.describe("game.redo"));
+        assertNotNull(AgentOperationSchemaCatalog.describe("game.autodrill"));
+        assertNotNull(AgentOperationSchemaCatalog.describe("game.powerRoute"));
+        assertNotNull(AgentOperationSchemaCatalog.describe("game.conveyorRoute"));
+        assertNotNull(AgentOperationSchemaCatalog.describe("game.schematicSearch"));
+        assertNotNull(AgentOperationSchemaCatalog.describe("game.schematicPlace"));
+        assertNotNull(AgentOperationSchemaCatalog.describe("world.info"));
+    }
+
 }

@@ -38,4 +38,11 @@ class AgentEventFeedTest {
   Map<String,Object> first=f.summary(1000,1000);assertEquals(1L,first.get("accepted"));assertEquals(1,first.get("queued"));
   assertNull(f.summary(1500,1000));assertNotNull(f.summary(2000,1000));
  }
+ @Test void awaitDrainWakesOnPublishedEvent(){
+  AgentEventFeed f=new AgentEventFeed(4);Thread publisher=new Thread(()->{try{Thread.sleep(40);}catch(InterruptedException ignored){}f.publish("chat",AgentEventFeed.Priority.HIGH,Map.of("type","chat"),1000);});
+  publisher.start();long started=System.nanoTime();var events=f.awaitDrain(4,1000);long elapsed=(System.nanoTime()-started)/1_000_000L;
+  try{publisher.join(500);}catch(InterruptedException e){Thread.currentThread().interrupt();fail(e);}
+  assertEquals(1,events.size());assertEquals("chat",events.get(0).key());assertTrue(elapsed<900,"event feed should wake the waiting poll instead of waiting for the timeout");
+ }
+
 }
