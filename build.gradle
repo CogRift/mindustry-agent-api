@@ -147,6 +147,16 @@ tasks.named('jar', Jar) {
 
         File source = archiveFile.get().asFile
         File destination = new File(modsDir, source.name)
+        File controllerSource = file('scripts/mlogly-ai-controller')
+        File controllerPython = file('scripts/mlogly-ai-controller.py')
+        File controllerTarget = new File(System.getProperty('user.home'), '.local/bin/mlogly-ai-controller')
+        File pythonTarget = new File(System.getProperty('user.home'), '.local/bin/mlogly-ai-controller.py')
+        controllerTarget.parentFile.mkdirs()
+        java.nio.file.Files.copy(controllerSource.toPath(), controllerTarget.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        java.nio.file.Files.copy(controllerPython.toPath(), pythonTarget.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        controllerTarget.setExecutable(true, true)
+        pythonTarget.setExecutable(true, true)
+        logger.lifecycle("Installed local AI controller: " + controllerTarget)
         if (destination.isFile() && sha256(destination) == sha256(source)) {
             logger.lifecycle("Mindustry mod already current: " + destination)
             return
@@ -165,16 +175,6 @@ tasks.named('jar', Jar) {
         }
         logger.lifecycle("Installed Mindustry mod: " + destination)
         logger.lifecycle("SHA-256: " + sha256(destination))
-        File controllerSource = file('scripts/mlogly-ai-controller')
-        File controllerPython = file('scripts/mlogly-ai-controller.py')
-        File controllerTarget = new File(System.getProperty('user.home'), '.local/bin/mlogly-ai-controller')
-        File pythonTarget = new File(System.getProperty('user.home'), '.local/bin/mlogly-ai-controller.py')
-        controllerTarget.parentFile.mkdirs()
-        java.nio.file.Files.copy(controllerSource.toPath(), controllerTarget.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-        java.nio.file.Files.copy(controllerPython.toPath(), pythonTarget.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-        controllerTarget.setExecutable(true, true)
-        pythonTarget.setExecutable(true, true)
-        logger.lifecycle("Installed local AI controller: " + controllerTarget)
     }
 }
 
