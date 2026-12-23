@@ -19,6 +19,26 @@ TTY_SPEC.loader.exec_module(agent_tty)
 
 
 class ControllerReliabilityTests(unittest.TestCase):
+    def setUp(self):
+        # Tests must never append synthetic worker/chat actions to the live controller log
+        # or increment the production metrics dictionary.
+        self._test_root = pathlib.Path(tempfile.mkdtemp(prefix="mlogly-controller-test-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(self._test_root, ignore_errors=True))
+        self._test_patches = []
+        for name, value in (
+            ("ROOT", self._test_root),
+            ("LOG", self._test_root / "controller.log"),
+            ("SNAPSHOT_FILE", self._test_root / "snapshot.json"),
+            ("MEMORY_FILE", self._test_root / "memory.json"),
+            ("FEEDBACK_FILE", self._test_root / "feedback.json"),
+            ("OPS", self._test_root / "ops.txt"),
+            ("METRICS", {"inference": 0, "empty_inference": 0, "blocked": 0, "actions": 0, "verified_actions": 0}),
+        ):
+            patcher = patch.object(controller, name, value)
+            patcher.start()
+            self._test_patches.append(patcher)
+            self.addCleanup(patcher.stop)
+
     def isolated(self, stack, root):
         stack.enter_context(patch.object(controller, "ROOT", root))
         stack.enter_context(patch.object(controller, "LOG", root / "controller.log"))
@@ -87,13 +107,16 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertNotIn("worker.list", allowed)
 
     def test_single_agent_loop_has_no_parallel_workers_and_handles_chat(self):
-        import inspect
-        source = inspect.getsource(controller.main)
-        self.assertIn("ThreadPoolExecutor(max_workers=1)", source)
+        from pathlib import Path
+        source = Path(controller.__file__).read_text(encoding="utf-8")
+        main_source = source[source.index("def main():"):source.index('if __name__==')]
+        self.assertIn("ThreadPoolExecutor(max_workers=1)", main_source)
         self.assertNotIn("worker_futures", source)
         self.assertNotIn("chat_futures", source)
-        self.assertNotIn("worker.list", source)
-        self.assertIn("chat_inbox[-8:]", source)
+        self.assertNotIn("worker.list", main_source)
+        self.assertNotIn("planner_future", main_source)
+        self.assertNotIn("planner_executor", main_source)
+        self.assertIn("chat_inbox[-8:]", main_source)
         self.assertNotIn("payload exactly {x,y,radius}", controller.SYSTEM)
         self.assertIn("Never issue raw tile/radius scans", controller.SYSTEM)
         self.assertIn("game.autodrill", controller.SYSTEM)
@@ -288,9 +311,14 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertTrue(controller.actionable_event({"type": "processorNotifications", "data": {"status": "collected"}}))
 
     def test_gameplay_events_are_actionable(self):
-        for kind in ("messages", "blockChanges", "attention", "playerChanges", "chat"):
+        for kind in ("messages", "blockChanges", "attention", "chat"):
             with self.subTest(kind=kind):
                 self.assertTrue(controller.actionable_event({"type": kind, "data": {}}))
+
+    def test_chat_send_normalizes_nested_message_text(self):
+        self.assertEqual(controller.normalize_action_payload("chat.send", {"message": {"text": "build it"}}), {"message": "build it"})
+        self.assertEqual(controller.normalize_action_payload("chat.send", {"text": "status"}), {"message": "status"})
+        self.assertEqual(controller.normalize_action_payload("chat.send", {"message": {"text": " "}}), {})
 
     def test_chat_batch_normalization_and_deduplication(self):
         memory = {}
@@ -345,7 +373,7 @@ class ControllerReliabilityTests(unittest.TestCase):
             self.assertEqual(request.get("think"), False)
             self.assertEqual(request["options"], {"num_predict": 128, "temperature": 0.1})
         self.assertEqual(answer["actions"][0]["op"], "world.query.blocksInRadius")
-        self.assertEqual(captured[1]["format"]["properties"]["actions"]["maxItems"], 2)
+        self.assertEqual(captured[1]["format"]["properties"]["actions"]["maxItems"], 1)
 
     def test_action_parser_normalizes_operation_aliases(self):
         parsed = controller.parse_model_output(
@@ -439,8 +467,9 @@ class ControllerReliabilityTests(unittest.TestCase):
 
     def test_gameplay_plugin_operations_are_in_model_allowlist(self):
         allowed = controller.OUTPUT_SCHEMA["properties"]["actions"]["items"]["properties"]["op"]["enum"]
-        for op in ("unit.list", "unit.command", "unit.control", "unit.controlMultiple", "player.possess", "player.unpossess", "player.moveTo"):
-            self.assertIn(op, allowed)
+        self.assertIn("player.moveTo", allowed)
+        for op in ("unit.list", "unit.command", "unit.control", "unit.controlMultiple", "player.possess", "player.unpossess"):
+            self.assertNotIn(op, allowed)
 
     def test_mindustry_color_markup_is_parsed_and_reset(self):
         parsed = controller.parse_mindustry_text("[red]Danger [#00ff00]green[] normal")
@@ -479,16 +508,21 @@ class ControllerReliabilityTests(unittest.TestCase):
         with patch.object(controller, "tty", return_value=[queue]), patch.object(controller, "log"):
             self.assertIsNone(controller.choose_production_build(context))
 
-    def test_repeated_readonly_actions_fall_back_to_server_side_autodrill(self):
+    def test_plan_activate_with_empty_queue_is_promoted_to_restore(self):
+        actions = [{"op": "plan.activate", "payload": {"name": "mlogly-thorium-reactor-source"}}]
+        context = {"buildQueue": {"plans": [], "total": 0}}
+        result = controller.prevent_readonly_loop(actions, context, {})
+        self.assertEqual(result, [{"op": "plan.restore", "payload": {"name": "mlogly-thorium-reactor-source"}}])
+
+    def test_repeated_readonly_actions_are_blocked_without_autodrill_fallback(self):
         context = {"players": {"players": [{"id": 4578, "name": "Surge Ylloy", "team": 1, "x": 3045.0, "y": 3779.0}]}, "coreLocations": [{"x": 380, "y": 472, "teamId": 1}], "buildCapability": {"buildingSpeed": 1.5}, "buildQueue": {"plans": [], "total": 0}, "recentScans": []}
         memory = {"lastModelActions": [{"op": "world.query.tile", "payload": {"x": 380, "y": 472}}]}
         actions = [{"op": "world.query.tile", "payload": {"x": 380, "y": 472}}]
-        with patch.object(controller, "choose_production_build") as choose, patch.object(controller, "log"):
+        with patch.object(controller, "choose_autodrill_action") as autodrill, patch.object(controller, "log"):
             result = controller.prevent_readonly_loop(actions, context, memory)
-        self.assertEqual(result[0]["op"], "game.autodrill")
-        self.assertEqual(result[0]["payload"]["output"], {"x": 380, "y": 472})
-        self.assertEqual(result[0]["payload"]["maxDrills"], 1)
-        choose.assert_not_called()
+        self.assertEqual(result, [])
+        self.assertNotIn("lastProgressFallbackAt", memory)
+        autodrill.assert_not_called()
 
     def test_inference_waits_for_events_during_cooldown(self):
         self.assertFalse(controller.inference_due(True, False, [], [], 12.0))
@@ -528,30 +562,38 @@ class ControllerReliabilityTests(unittest.TestCase):
         action = {"op": "build.queue.add", "payload": {"plans": [{"x": 365, "y": 483, "type": "thorium-reactor"}]}}
         self.assertEqual(controller.reject_goal_misaligned_builds([action], memory), [action])
 
-    def test_active_goal_outside_world_bounds_is_marked_blocked(self):
+    def test_autodrill_requires_explicit_thorium_target_for_reactor_goal(self):
+        memory = {"summary": "Active plan mlogly-thorium-reactor-source"}
+        titanium = {"op": "game.autodrill", "payload": {"ore": "titanium", "x": 365, "y": 483}}
+        thorium = {"op": "game.autodrill", "payload": {"ore": "thorium", "x": 365, "y": 483}}
+        with patch.object(controller, "remember_action_error"), patch.object(controller, "log"):
+            self.assertEqual(controller.reject_goal_misaligned_builds([titanium], memory), [])
+        self.assertEqual(controller.reject_goal_misaligned_builds([thorium], memory), [thorium])
+
+    def test_active_goal_outside_world_bounds_is_marked_blocked_by_live_tile_error(self):
         memory = {"summary": "Verify plan mlogly-thorium-reactor-source at (365,483)", "nextStep": "build"}
-        with patch.object(controller, "WORLD_WIDTH", 432), patch.object(controller, "WORLD_HEIGHT", 432), patch.object(controller, "log"):
+        live_error = {"status": "error", "error": {"code": "WORLD_COORDINATE_OUT_OF_BOUNDS", "details": {"worldWidth": 432, "worldHeight": 432}}}
+        with patch.object(controller, "tty", return_value=[live_error]), patch.object(controller, "log"):
             self.assertTrue(controller.mark_out_of_bounds_goal(memory))
         self.assertEqual(memory["blockedGoal"]["coordinate"], {"x": 365, "y": 483})
-        self.assertIn("0..431", memory["nextStep"])
+        self.assertIn("rejected by live world readback", memory["blockedGoal"]["reason"])
 
     def test_out_of_bounds_query_is_blocked_before_agent_api(self):
         action = {"op": "world.query.blocksInRadius", "payload": {"x": 365, "y": 483, "radius": 20}}
         with patch.object(controller, "WORLD_WIDTH", 432), patch.object(controller, "WORLD_HEIGHT", 432), patch.object(controller, "remember_action_error"), patch.object(controller, "log"):
             self.assertEqual(controller.reject_out_of_bounds_actions([action]), [])
 
-    def test_live_bounds_error_blocks_old_plan_even_if_memory_has_new_core_coords(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            feedback_path = pathlib.Path(tmp) / "feedback.json"
-            feedback_path.write_text(json.dumps({"actionErrors": [{
-                "op": "world.query.blocksInRect",
-                "payload": {"start": {"x": 345, "y": 463}, "end": {"x": 365, "y": 483}},
-                "error": {"code": "WORLD_COORDINATE_OUT_OF_BOUNDS", "details": {"worldWidth": 432, "worldHeight": 432}}
-            }]}), encoding="utf-8")
-            memory = {"summary": "Core at (151,325)", "nextStep": "Find thorium"}
-            with patch.object(controller, "FEEDBACK_FILE", feedback_path), patch.object(controller, "WORLD_WIDTH", 0), patch.object(controller, "WORLD_HEIGHT", 0), patch.object(controller, "log"):
-                self.assertTrue(controller.mark_out_of_bounds_goal(memory))
-            self.assertEqual(memory["blockedGoal"]["coordinate"], {"x": 365, "y": 483})
+    def test_live_tile_readback_clears_stale_bounds_and_blocks_wrong_ore(self):
+        memory = {
+            "summary": "Core at (151,325); active thorium-reactor-source",
+            "nextStep": "Find thorium",
+            "blockedGoal": {"status": "BLOCKED", "reason": "outside world bounds 432x432", "coordinate": {"x": 365, "y": 483}},
+        }
+        live_tile = {"status": "ok", "payload": {"x": 365, "y": 483, "type": "air", "oreItem": "titanium", "team": -1}}
+        with patch.object(controller, "tty", return_value=[live_tile]), patch.object(controller, "log"):
+            self.assertTrue(controller.mark_out_of_bounds_goal(memory))
+        self.assertEqual(memory["blockedGoal"]["coordinate"], {"x": 365, "y": 483})
+        self.assertIn("titanium ore, not thorium", memory["blockedGoal"]["reason"])
 
     def test_pending_build_is_verified_only_after_world_tile_changes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -566,6 +608,124 @@ class ControllerReliabilityTests(unittest.TestCase):
                 self.assertEqual(controller.verify_pending_builds(), 1)
             saved = json.loads(feedback_path.read_text(encoding="utf-8"))
             self.assertEqual(saved["pendingBuilds"], [])
+
+    def test_bounds_refresh_preserves_non_bounds_blocked_goal(self):
+        plan_failure = {"status": "BLOCKED", "reason": "PLAN_RESTORE_READBACK_MISMATCH: no world change", "coordinate": {"x": 379, "y": 472}}
+        memory = {"blockedGoal": plan_failure.copy()}
+        with patch.object(controller, "log"):
+            self.assertFalse(controller.clear_recovered_bounds_block(memory, 506, 706))
+        self.assertEqual(memory["blockedGoal"], plan_failure)
+
+        bounds_failure = {"status": "BLOCKED", "reason": "coordinate rejected as out of bounds", "coordinate": {"x": 379, "y": 472}}
+        memory = {"blockedGoal": bounds_failure}
+        with patch.object(controller, "log"):
+            self.assertTrue(controller.clear_recovered_bounds_block(memory, 506, 706))
+        self.assertNotIn("blockedGoal", memory)
+
+    def test_thorium_goal_suppresses_unrelated_unit_control(self):
+        memory = {"summary": "Active plan mlogly-thorium-reactor-source"}
+        unit_action = {"op": "unit.controlMultiple", "payload": {"units": [9224992], "command": "move_to", "target": {"x": 376, "y": 174}}}
+        drill_action = {"op": "game.autodrill", "payload": {"ore": "thorium", "x1": 379, "y1": 472, "x2": 379, "y2": 472}}
+        with patch.object(controller, "remember_action_error"), patch.object(controller, "log"):
+            result = controller.reject_goal_misaligned_actions([unit_action, drill_action], memory)
+        self.assertEqual(result, [drill_action])
+
+    def test_plan_restore_readback_requires_live_world_change(self):
+        entry = {
+            "op": "plan.restore",
+            "payload": {"name": "mlogly-thorium-reactor-source"},
+            "status": "ok",
+            "response": {"result": {"placed": [{"x": 379, "y": 472, "type": "thorium-reactor", "submitted": True}], "syncState": "pending"}},
+            "beforeQueue": [],
+        }
+        rows = [
+            [{"status": "ok", "payload": {"plans": [{"name": "mlogly-thorium-reactor-source", "blockCount": 2}]}}],
+            [{"status": "ok", "payload": {"players": [{"id": 31, "name": "agent", "team": 1}]}}],
+            [{"status": "ok", "payload": {"x": 379, "y": 472, "type": "air", "team": -1}}],
+            [{"status": "ok", "payload": {"plans": [], "total": 0}}],
+        ]
+        with patch.object(controller, "is_agent_player", return_value=True), patch.object(controller, "tty", side_effect=rows):
+            readback = controller.readback_action(entry)
+        self.assertFalse(readback["verified"])
+        self.assertEqual(readback["expectedCount"], 2)
+        self.assertEqual(readback["tiles"][0]["type"], "air")
+
+    def test_failed_plan_restore_readback_blocks_reactivation(self):
+        context = {
+            "buildQueue": {"plans": []},
+            "actionErrors": [{
+                "op": "plan.restore",
+                "code": "PLAN_RESTORE_READBACK_MISMATCH",
+                "payload": {"name": "mlogly-thorium-reactor-source"},
+            }],
+        }
+        memory = {"summary": "Active thorium reactor source plan"}
+        actions = [{"op": "plan.activate", "payload": {"name": "mlogly-thorium-reactor-source"}}]
+        with patch.object(controller, "log"):
+            result = controller.prevent_readonly_loop(actions, context, memory)
+        self.assertEqual(result, [])
+        self.assertEqual(memory["blockedGoal"]["status"], "BLOCKED")
+        self.assertIn("do not retry", memory["blockedGoal"]["reason"])
+
+    def test_schematic_search_is_query_not_world_action(self):
+        action = {"op": "game.schematicSearch", "payload": {"query": "thorium-reactor-source"}}
+        with patch.object(controller, "tty", return_value=[{"status": "ok", "payload": {"schematics": []}}]), patch.object(controller, "log"):
+            result = controller.execute_actions([action], "single-agent")
+        self.assertEqual(result[0]["status"], "ok")
+        self.assertNotIn("verified", result[0])
+        self.assertEqual(controller.METRICS["actions"], 0)
+        self.assertEqual(controller.METRICS["verified_actions"], 0)
+        self.assertEqual(controller.METRICS["blocked"], 0)
+
+    def test_unverified_world_mutation_counts_as_blocked_not_verified(self):
+        action = {"op": "game.fillArea", "payload": {"x1": 1, "y1": 1, "x2": 1, "y2": 1, "type": "conveyor"}}
+        with patch.object(controller, "tty", return_value=[{"status": "ok", "payload": {"placed": 1}}]), patch.object(controller, "log"):
+            result = controller.execute_actions([action], "single-agent")
+        self.assertFalse(result[0]["verified"])
+        self.assertEqual(controller.METRICS["actions"], 1)
+        self.assertEqual(controller.METRICS["verified_actions"], 0)
+        self.assertEqual(controller.METRICS["blocked"], 1)
+
+    def test_chat_turn_filter_drops_gameplay_mutations(self):
+        actions = [
+            {"op": "plan.activate", "payload": {"name": "mlogly-thorium-reactor-source"}},
+            {"op": "chat.send", "payload": {"message": "Привет"}},
+            {"op": "player.moveTo", "payload": {"playerId": 1, "target": {"x": 10, "y": 20}}},
+        ]
+        self.assertEqual(controller.filter_chat_turn_actions(actions), [actions[1]])
+
+    def test_chat_dedupe_survives_repeated_batch_after_five_seconds(self):
+        message = {"id": "chat-42", "playerName": "visitor", "text": "Привет"}
+        with patch.object(controller, "CHAT_SEEN", {}), patch.object(controller.time, "monotonic", side_effect=[100.0, 106.0]):
+            first = controller.append_chat_messages({}, [message.copy()])
+            repeated = controller.append_chat_messages({}, [message.copy()])
+        self.assertEqual(len(first), 1)
+        self.assertEqual(repeated, [])
+
+    def test_already_active_plan_is_not_counted_as_dispatched_or_progress(self):
+        plan_list = {"status": "ok", "payload": {"plans": [{"name": "mlogly-thorium-reactor-source", "active": True}]}}
+        action = {"op": "plan.activate", "payload": {"name": "mlogly-thorium-reactor-source"}}
+        with patch.object(controller, "tty", return_value=[plan_list]), patch.object(controller, "log"):
+            result = controller.execute_actions([action], "single-agent")
+        self.assertTrue(result[0]["noOp"])
+        self.assertFalse(result[0]["dispatched"])
+        self.assertFalse(result[0]["stateChanged"])
+        self.assertEqual(controller.METRICS["actions"], 0)
+        self.assertEqual(controller.METRICS["verified_actions"], 0)
+
+    def test_test_label_mutations_do_not_pollute_runtime_metrics(self):
+        action = {"op": "chat.send", "payload": {"message": "test"}}
+        with patch.object(controller, "tty") as tty, patch.object(controller, "log"):
+            result = controller.execute_actions([action], "test-fast-chat", allow_chat=True)
+        self.assertEqual(result[0]["error"]["code"], "TEST_MUTATION_DISABLED")
+        tty.assert_not_called()
+        self.assertEqual(controller.METRICS["actions"], 0)
+        self.assertEqual(controller.METRICS["verified_actions"], 0)
+        self.assertEqual(controller.METRICS["blocked"], 0)
+
+    def test_tests_use_temporary_controller_log(self):
+        self.assertEqual(controller.LOG.parent, self._test_root)
+        self.assertNotEqual(controller.LOG, pathlib.Path.home() / ".local/share/Mindustry/mods/mlogly-agent/ai-controller.log")
 
     def test_chat_fastpath_executes_chat_send_without_model(self):
         calls = []
@@ -597,11 +757,14 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertIn("SINGLE_AGENT_CYCLE_SUBMITTED", source)
         self.assertNotIn("chat_futures", source)
         self.assertNotIn("worker_futures", source)
-        self.assertNotIn("worker.list", source)
+        self.assertNotIn("planner_future", source)
+        self.assertNotIn("planner_executor", source)
+        self.assertNotIn("PLANNER_INFERENCE_SUBMITTED", source)
+        self.assertNotIn("raw worker.list {}", source)
         allowed = controller.OUTPUT_SCHEMA["properties"]["actions"]["items"]["properties"]["op"]["enum"]
         self.assertIn("chat.send", allowed)
         self.assertNotIn("plan.list", allowed)
-        for op in ("plan.save", "plan.delete", "plan.activate", "plan.restore", "build.queue.remove", "build.queue.clear"):
+        for op in ("plan.save", "plan.delete", "plan.restore", "build.queue.remove", "build.queue.clear"):
             self.assertIn(op, allowed)
         self.assertNotIn("Принял сообщение", controller.SYSTEM + source)
 
@@ -662,11 +825,11 @@ class ControllerReliabilityTests(unittest.TestCase):
         compact = controller.compact_inference_context(context)
         self.assertNotIn("activeWorker", compact)
         self.assertNotIn("workerFindings", compact)
-        self.assertEqual(len(compact["coreLocations"]), 20)
+        self.assertEqual(len(compact["coreLocations"]), 8)
         self.assertEqual(compact["coreLocations"][0], {"x": 7, "y": 9, "teamId": 1})
         self.assertEqual(compact["buildQueue"]["plans"][0], {"x": 1, "y": 2})
         self.assertEqual(compact["recentScans"][0]["oreCounts"], {"copper": 500})
-        self.assertEqual(compact["players"][0]["id"], 5)
+        self.assertNotIn("players", compact)
 
     def test_action_error_attaches_exact_operation_help_for_next_inference(self):
         with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
