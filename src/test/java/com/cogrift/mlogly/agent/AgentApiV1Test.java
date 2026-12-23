@@ -69,7 +69,9 @@ class AgentApiV1Test {
         assertEquals(AgentOperationSchemaCatalog.VERSION, payload.get("operationSchemaVersion"));
         assertEquals(AgentOperationSchemaCatalog.revision(), payload.get("operationSchemaRevision"));
         Map<?, ?> schemas = (Map<?, ?>) payload.get("operationSchemas");
-        assertEquals(160, schemas.size());
+        assertEquals(162, schemas.size());
+        assertTrue(schemas.containsKey("core.cancelTask"));
+        assertTrue(schemas.containsKey("core.getTaskStatus"));
         assertTrue(schemas.containsKey("ui.activityPanel.enable"));
         assertTrue(schemas.containsKey("ui.activityPanel.getLog"));
         assertTrue(schemas.containsKey("editor.map.new"));
@@ -321,6 +323,17 @@ class AgentApiV1Test {
         RuntimeException legacy = assertThrows(RuntimeException.class, () -> api.registerSnapshotTag(
             AgentJson.object("tag", "legacy", "events", java.util.List.of("chatMessage", "blockDestroyed"))));
         assertTrue(legacy.getMessage().contains("Unsupported tag event type"));
+    }
+
+    @Test
+    void taskStatusAndCancellationRejectUnknownTaskIds() {
+        AgentApiV1.Response status = call("core.getTaskStatus", Map.of("taskId", "missing-task"), Map.of());
+        assertEquals(404, status.httpStatus());
+        assertEquals("TASK_NOT_FOUND", ((Map<?, ?>) status.body().get("error")).get("code"));
+
+        AgentApiV1.Response cancel = call("core.cancelTask", Map.of("taskId", "missing-task"), Map.of());
+        assertEquals(404, cancel.httpStatus());
+        assertEquals("TASK_NOT_FOUND", ((Map<?, ?>) cancel.body().get("error")).get("code"));
     }
 
     @Test

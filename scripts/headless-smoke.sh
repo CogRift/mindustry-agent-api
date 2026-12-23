@@ -505,6 +505,51 @@ assert memory_operation_status["payload"]["operation"]["payload"]["newValue"] ==
 print("Mindustry restart: durable schematic and memory mutation replay plus trace-history bootstrap OK")
 PY
 
+# Exercise the new agent-tty help, nested schema lookup and 10-way request fan-out.
+export AGENT_API_URL="$AGENT_URL" AGENT_TOKEN="$TOKEN" AGENT_API_SESSION_FILE="$WORK/agent-api-session.json"
+python3 "$ROOT/scripts/agent-tty.py" --running-after 0.05 --task-timeout 5 snapfull > "$WORK/agent-snapfull.jsonl" 2> "$WORK/agent-snapfull.stderr"
+python3 - "$WORK/agent-snapfull.jsonl" <<'PYHELP'
+import json, sys
+items=[json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+assert any(item.get("snapshotId") for item in items), items
+running=[item for item in items if item.get("status")=="RUNNING"]
+assert all((item.get("payload") or {}).get("taskId") for item in running), running
+PYHELP
+python3 "$ROOT/scripts/agent-tty.py" help > "$WORK/agent-help.jsonl" 2> "$WORK/agent-help.stderr"
+python3 - "$WORK/agent-help.jsonl" <<'PYHELP'
+import json, sys
+items=[json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+index=next(item for item in reversed(items) if "operations" in item and "commands" in item)
+assert "core.getTaskStatus" in index["operations"]
+assert "core.cancelTask" in index["operations"]
+assert index["commands"], "command registry help returned no commands"
+PYHELP
+python3 "$ROOT/scripts/agent-tty.py" help commands.validateCommand payload.code > "$WORK/agent-nested-help.jsonl" 2> "$WORK/agent-nested-help.stderr"
+python3 - "$WORK/agent-nested-help.jsonl" <<'PYHELP'
+import json, sys
+items=[json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+result=next(item for item in reversed(items) if item.get("operation")=="commands.validateCommand")
+assert result["schema"].get("type")=="string", result
+PYHELP
+for _ in {1..10}; do
+  printf '%s\n' 'raw commands.listCommands {}'
+done > "$WORK/parallel.commands"
+python3 "$ROOT/scripts/agent-tty.py" --parallel --jobs 10 --running-after 0.05 --task-timeout 5 \
+  --batch-file "$WORK/parallel.commands" > "$WORK/parallel-results.jsonl" 2> "$WORK/parallel.stderr"
+python3 - "$WORK/parallel-results.jsonl" <<'PYHELP'
+import json, sys
+items=[json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+final=[item for item in items if item.get("status") in ("ok", "TIMEOUT", "error")]
+assert len(final)==10, f"expected ten terminal results, got {len(final)}: {items}"
+assert all(item.get("status")=="ok" for item in final), final
+running=[item for item in items if item.get("status")=="RUNNING"]
+assert all((item.get("payload") or {}).get("taskId") for item in running), running
+print(f"agent-tty help/nested-help and parallel fan-out OK: {len(final)} results, {len(running)} RUNNING notices")
+PYHELP
+for output in agent-snapfull agent-help agent-nested-help parallel; do
+  if [[ -s "$WORK/$output.stderr" ]]; then cat "$WORK/$output.stderr" >&2; exit 1; fi
+done
+
 printf 'mlogly-agent-status\nexit\n' >&3
 exec 3>&-
 CONSOLE_FD_OPEN=0

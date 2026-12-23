@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import json
 import pathlib
 import subprocess
@@ -47,6 +48,109 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(wrapped["id"], "surge-production")
         self.assertIsNone(controller.select_runnable_worker([], 0)[0])
 
+    def test_model_operation_enum_excludes_hallucinated_and_chat_operations(self):
+        allowed = controller.OUTPUT_SCHEMA["properties"]["actions"]["items"]["properties"]["op"]["enum"]
+        self.assertIn("world.query.blocksInRadius", allowed)
+        self.assertNotIn("resources.all", allowed)
+        self.assertNotIn("worker.find", allowed)
+        self.assertNotIn("worker.runnable", allowed)
+        self.assertNotIn("world.query.blocksInRadiusNext", allowed)
+        self.assertNotIn("chat.send", allowed)
+        self.assertNotIn("worker.register", allowed)
+        self.assertNotIn("worker.pause", allowed)
+        self.assertNotIn("worker.list", allowed)
+
+    def test_radius_scan_automatically_consumes_pages_and_counts_ore(self):
+        with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
+            self.isolated(stack, pathlib.Path(td))
+            responses = [
+                [{"status": "ok", "payload": {"blocks": [
+                    {"x": 1, "y": 2, "oreItem": "copper"},
+                    {"x": 2, "y": 3, "oreItem": "sand"},
+                ], "total": 3, "cursor": "cursor-1", "hasMore": True}}],
+                [{"status": "ok", "payload": {"blocks": [
+                    {"x": 4, "y": 5, "oreItem": "copper"},
+                ], "total": 3, "cursor": "cursor-1", "hasMore": False}}],
+            ]
+            calls = []
+            def fake_tty(lines, health_probe=False):
+                calls.append(lines[0])
+                return responses.pop(0)
+            stack.enter_context(patch.object(controller, "tty", side_effect=fake_tty))
+            result = controller.execute_actions([
+                {"op": "world.query.blocksInRadius", "payload": {"x": 1, "y": 2, "radius": 20}}
+            ], "test")
+            self.assertEqual(len(calls), 2)
+            self.assertIn("world.query.blocksInRadiusNext", calls[1])
+            self.assertEqual(result[0]["scan"]["pages"], 2)
+            self.assertEqual(result[0]["scan"]["read"], 3)
+            self.assertFalse(result[0]["scan"]["hasMore"])
+            self.assertEqual(result[0]["scan"]["oreCounts"], {"copper": 2, "sand": 1})
+
+    def test_radius_scan_consumes_all_thirteen_pages_for_1257_blocks(self):
+        with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
+            self.isolated(stack, pathlib.Path(td))
+            pages = []
+            for page_index in range(13):
+                count = 57 if page_index == 12 else 100
+                rows = [{"x": page_index * 100 + i, "y": 1, "oreItem": "copper"} for i in range(count)]
+                pages.append({"status": "ok", "payload": {
+                    "blocks": rows, "total": 1257,
+                    "cursor": f"cursor-{page_index + 1}" if page_index < 12 else None,
+                    "hasMore": page_index < 12,
+                }})
+            calls = []
+            def fake_tty(lines, health_probe=False):
+                calls.append(lines[0])
+                if len(calls) == 1:
+                    return [pages.pop(0)]
+                return [pages.pop(0)]
+            stack.enter_context(patch.object(controller, "tty", side_effect=fake_tty))
+            result = controller.execute_actions([
+                {"op": "world.query.blocksInRadius", "payload": {"x": 1, "y": 2, "radius": 20}}
+            ], "test")
+            scan = result[0]["scan"]
+            self.assertEqual(len(calls), 13)
+            self.assertEqual(scan["pages"], 13)
+            self.assertEqual(scan["read"], 1257)
+            self.assertEqual(scan["total"], 1257)
+            self.assertFalse(scan["hasMore"])
+            self.assertEqual(scan["oreCounts"], {"copper": 1257})
+            self.assertIn("WORLD_SCAN_COMPLETE", (pathlib.Path(td) / "controller.log").read_text())
+
+    def test_http_400_retries_with_smaller_context_without_changing_model_settings(self):
+        captured = []
+        response = {"message": {"content": json.dumps({"memory": "retry ok", "actions": [], "workerReports": []})}}
+        class FakeResponse:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self): return json.dumps(response).encode()
+        def fake_urlopen(request, timeout):
+            captured.append(json.loads(request.data.decode()))
+            if len(captured) == 1:
+                raise controller.urllib.error.HTTPError("http://ollama/api/chat", 400, "context too long", {}, io.BytesIO(b'{"error":"context length exceeded"}'))
+            return FakeResponse()
+        context = {
+            "goal": "audit " + "g" * 5000,
+            "activeWorker": {"id": "defense-perimeter", "task": "defense turret perimeter " + "t" * 1000},
+            "players": {"players": [{"id": i, "name": "player" + str(i)} for i in range(20)]},
+            "events": [{"priority": "LOW", "type": "noise", "data": {"value": "n" * 500}} for _ in range(30)],
+            "workerFindings": [{"status": "cycle-error", "detail": "d" * 500} for _ in range(30)],
+            "resources": {"items": {"copper": 100}},
+            "coreLocations": [{"x": i, "y": i} for i in range(50)],
+        }
+        with patch.object(controller.urllib.request, "urlopen", side_effect=fake_urlopen):
+            answer = controller.infer(context, "system prompt " + "s" * 1500)
+        self.assertEqual(answer["memory"], "retry ok")
+        self.assertEqual(len(captured), 2)
+        first_user = captured[0]["messages"][1]["content"]
+        second_user = captured[1]["messages"][1]["content"]
+        self.assertLess(len(second_user), len(first_user))
+        for request in captured:
+            self.assertEqual(request["model"], controller.MODEL)
+            self.assertIs(request["think"], False)
+            self.assertEqual(request["options"], {"num_predict": 256, "temperature": 0.1})
+
     def test_worker_cycle_reports_inference_failure(self):
         with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
             root = pathlib.Path(td)
@@ -76,6 +180,56 @@ class ControllerReliabilityTests(unittest.TestCase):
         for kind in ("messages", "blockChanges", "attention", "playerChanges", "chat"):
             with self.subTest(kind=kind):
                 self.assertTrue(controller.actionable_event({"type": kind, "data": {}}))
+
+    def test_chat_batch_normalization_and_deduplication(self):
+        memory = {"recentChat": [], "pendingChat": []}
+        batch = {"type": "chatBatch", "data": {"messages": [
+            {"id": "m1", "sequence": 1, "playerName": "Alice", "text": "help"},
+            {"id": "m2", "sequence": 2, "playerName": "Bob", "text": "build"},
+        ]}}
+        envelope = {"priority": "normal", "sequence": 12, "event": batch["data"] | {"type": "chatBatch"}}
+        added = controller.append_chat_messages(memory, [envelope])
+        self.assertEqual(len(added), 2)
+        self.assertEqual(len(controller.append_chat_messages(memory, [envelope])), 0)
+        self.assertEqual([x["id"] for x in memory["pendingChat"]], ["m1", "m2"])
+
+    def test_model_inference_explicitly_disables_thinking(self):
+        captured = {}
+        response = {"message": {"content": json.dumps({"memory": "ok", "actions": [], "workerReports": []})}}
+        class FakeResponse:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self): return json.dumps(response).encode()
+        def fake_urlopen(request, timeout):
+            captured.update(json.loads(request.data.decode()))
+            return FakeResponse()
+        with patch.object(controller.urllib.request, "urlopen", side_effect=fake_urlopen):
+            controller.infer({"goal": "test"})
+        self.assertIs(captured.get("think"), False)
+
+    def test_invalid_json_uses_one_compact_retry_without_changing_generation_parameters(self):
+        captured = []
+        responses = [
+            {"message": {"content": '{"memory":"truncated","actions":[{'}},
+            {"message": {"content": json.dumps({"memory": "scan sector", "actions": [{"op": "world.query.blocksInRadius", "payload": {"x": 10, "y": 20, "radius": 20}}], "workerReports": [{"id": "explore", "status": "scanning", "detail": "sector"}]})}},
+        ]
+        class FakeResponse:
+            def __init__(self, value): self.value = value
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self): return json.dumps(self.value).encode()
+        def fake_urlopen(request, timeout):
+            captured.append(json.loads(request.data.decode()))
+            return FakeResponse(responses.pop(0))
+        context = {"goal": "scan", "activeWorker": {"id": "explore", "task": "scan a sector"}, "coreLocations": [{"x": 10, "y": 20}]}
+        with patch.object(controller.urllib.request, "urlopen", side_effect=fake_urlopen):
+            answer = controller.infer(context)
+        self.assertEqual(len(captured), 2)
+        for request in captured:
+            self.assertIs(request.get("think"), False)
+            self.assertEqual(request["options"], {"num_predict": 256, "temperature": 0.1})
+        self.assertEqual(answer["actions"][0]["op"], "world.query.blocksInRadius")
+        self.assertEqual(captured[1]["format"]["properties"]["actions"]["maxItems"], 1)
 
     def test_action_parser_normalizes_operation_aliases(self):
         parsed = controller.parse_model_output(

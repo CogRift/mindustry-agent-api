@@ -94,3 +94,38 @@ Live verification | Bootstrap: meta.delta:null, bootstrapRequired:true and boots
 - Resource snapshot records and processorNotifications with status=NOT_COLLECTED are retained as state history but are not passed to Qwen as actionable events.
 - The controller parses and validates the model actions array, records the raw model response when it is empty, persists the returned memory field, and submits valid reports for runnable workers through worker.report. Chat output remains disabled.
 - Live no-player plan-store probe: a temporary one-block named plan was saved, read back with plan.get, deleted, and confirmed absent in plan.list while player.list was empty. This exercised the non-player mutation path without placing anything in the world.
+
+## 2026-12-23 — journal, worker context, and cursor verification
+
+### Durable idempotency journal
+
+- The durable operation journal is an idempotency ledger for mutations, not a request/response log.
+- Operations classified as read-only by the published contract (`permissionLevel=read` or mutation mode `none`) do not reserve or persist journal entries. This includes `snapshot.create`, world queries, resource reads, player reads, and processor state reads.
+- Mutations persist operation name, operation identity, idempotency key, request fingerprint, lifecycle state, timestamps, and a SHA-256 digest of the completed response. Response bodies are not persisted.
+- Replayed completed mutations are not re-executed. The replay response exposes completion metadata and the stored digest rather than a response body that is no longer retained.
+- The journal is bounded to 8 MiB and 1,024 entries. Completed entries older than 24 hours may be rotated. Running, failed, and aborted mutation identities are retained; a recovered running mutation is marked aborted rather than replayed.
+- Startup migration removes legacy read-only entries, converts legacy completed response bodies to digests when available, and retains failed/pending mutations even when their old short TTL has elapsed.
+- `core.getCapabilities.operationJournal` exposes `sizeBytes`, `maxBytes`, `pending`, `completed`, and `rotationPolicy`, plus durability and health state.
+
+### Snapshot and world scanning
+
+- `snapshot.create` is read-only and does not increase durable idempotency journal size.
+- Radius scans follow `world.query.blocksInRadiusNext` cursors and accumulate pages, up to 32 pages per scan.
+- A scan is logged as complete only when the cursor is exhausted and the accumulated count reaches the server-reported total. Otherwise it is logged as partial.
+
+### Worker inference
+
+- Worker inference receives compact context: bounded core/resource summaries, a small relevant worker-finding slice, and a small set of priority events. Full block arrays and full event feeds are not sent to the model.
+- Prompt size is conservatively estimated before dispatch and logged as `INFERENCE_CONTEXT`.
+- Ollama HTTP 400 caused by context length is retried once with a smaller context and compact output schema. Invalid JSON has a separate compact retry.
+- Model name, inference endpoint, generation parameters, and Qwen settings are not changed by this controller fix.
+
+### Verification record
+
+- Build: `cleanTest test jar` completed successfully; Java unit tests passed.
+- Controller tests: all 27 Python tests passed, including a 13-page, 1,257-block cursor scan and an HTTP 400 reduced-context retry.
+- Live client: Mindustry 160.5 / mod 0.3.0 reported `alive`; installed JAR SHA-256 matched the build artifact.
+- Live journal: healthy and durable, below the 8 MiB cap; journal inspection contained no read-only operations.
+- Live read test: ten `snapshot.create` requests produced no `snapshot.create` journal entries and no megabyte-scale growth. A small byte increase came from concurrent mutation/acknowledgement records.
+- Live scan: `WORLD_SCAN_COMPLETE`, 13 pages, 1,257/1,257 blocks.
+- Live workers: `runtime-auditor` returned to `RUNNING` and emitted a successful report. Seven consecutive main inference cycles completed; one context-length HTTP 400 and one invalid-JSON response were recovered by their compact retries, with no terminal inference errors in that run.

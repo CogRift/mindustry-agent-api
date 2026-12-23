@@ -41,6 +41,13 @@ public final class AgentOperationSchemaCatalog {
                 "idempotencyKey", str(128)),
                 anyOf(requiredOnly("operationId"), requiredOnly("idempotencyKey"))),
             response(List.of("operation"), props("operation", objectAny())));
+        add("core.getTaskStatus", "http-json", "none", false, false,
+            schema(List.of("taskId"), props("taskId", str(64))),
+            response(List.of("task"), props("task", objectAny())));
+        add("core.cancelTask", "http-json", "none", false, false,
+            schema(List.of("taskId"), props("taskId", str(64))),
+            response(List.of("taskId", "cancelled", "state"), props(
+                "taskId", str(64), "cancelled", bool(), "state", str(16), "reason", nullableString(256))));
 
         add("processors.list", "http-json", "none", false, false,
             schema(List.of(), props(
@@ -225,7 +232,7 @@ public final class AgentOperationSchemaCatalog {
         add("unit.enemyCommands","http-json","none",false,true,schema(List.of(),props("team",integer(0,255,null))),response(List.of("units"),props("units",array(objectAny(),10000))));
         add("unit.controlMultiple","http-json","always",false,true,"write",schema(List.of("ids","action"),props("ids",array(integer(0,Integer.MAX_VALUE,null),256),"action",objectWith("type","string","enum",List.of("shoot","move","launch","drill","stop","aim")),"params",objectAny())),response(List.of("applied","failed"),props("applied",array(objectAny(),256),"failed",array(objectAny(),256))));
 
-        add("snapshot.create","http-json","always",false,true,schema(List.of(),props("categories",array(objectWith("type","string","enum",List.of("messages","processorNotifications","blockChanges","attention","playerChanges","chat","resources","displays")),8),"since",str(128),"includeFull",bool(false),"maxBlocks",integer(1,Integer.MAX_VALUE,1000),"maxMessages",integer(1,Integer.MAX_VALUE,100))),response(List.of("snapshotId","since","deltas"),props("snapshotId",str(128),"since",nullableString(128),"deltas",objectAny(),"summaryOnly",bool(false),"includeFull",bool(false))));
+        add("snapshot.create","http-json","none",false,true,schema(List.of(),props("categories",array(objectWith("type","string","enum",List.of("messages","processorNotifications","blockChanges","attention","playerChanges","chat","resources","displays")),8),"since",str(128),"includeFull",bool(false),"maxBlocks",integer(1,Integer.MAX_VALUE,1000),"maxMessages",integer(1,Integer.MAX_VALUE,100))),response(List.of("snapshotId","since","deltas"),props("snapshotId",str(128),"since",nullableString(128),"deltas",objectAny(),"summaryOnly",bool(false),"includeFull",bool(false))));
         add("tags.register","http-json","always",false,true,"write",schema(List.of("tag","events"),props("tag",str(64),"events",array(str(64),16))),response(List.of("ok","tag","tagId","events"),props("ok",bool(),"tag",str(64),"tagId",str(128),"events",array(str(64),16))));
         add("tags.list","http-json","none",false,true,empty(),response(List.of("tags"),props("tags",objectAny())));
         add("tags.remove","http-json","always",false,true,"write",schema(List.of("tag"),props("tag",str(64))),response(List.of("ok"),props("ok",bool())));
@@ -603,7 +610,7 @@ public final class AgentOperationSchemaCatalog {
 
     public static boolean isMutation(String operationName, Map<String, Object> payload) {
         Operation operation = OPERATIONS.get(operationName);
-        if (operation == null) return false;
+        if (operation == null || "read".equals(operation.permissionLevel())) return false;
         return switch (operation.mutationMode()) {
             case "always" -> true;
             case "whenCommitTrue" -> Boolean.TRUE.equals(payload.get("commit"));

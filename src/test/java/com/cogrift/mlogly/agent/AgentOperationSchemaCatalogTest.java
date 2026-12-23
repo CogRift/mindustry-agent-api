@@ -13,8 +13,10 @@ class AgentOperationSchemaCatalogTest {
     @Test
     void publishesOneVersionedContractForEveryHttpAndWebSocketOperation() {
         Map<String, Object> all = AgentOperationSchemaCatalog.describeAll();
-        assertEquals(160, all.size());
-        assertEquals(156, AgentOperationSchemaCatalog.httpOperations().size());
+        assertEquals(162, all.size());
+        assertTrue(all.containsKey("core.cancelTask"));
+        assertTrue(all.containsKey("core.getTaskStatus"));
+        assertEquals(158, AgentOperationSchemaCatalog.httpOperations().size());
         assertTrue(all.keySet().containsAll(AgentOperationSchemaCatalog.httpOperations()));
         assertEquals(1, AgentOperationSchemaCatalog.VERSION);
         assertEquals(7, AgentOperationSchemaCatalog.namespaces().get("debug").size());
@@ -303,4 +305,11 @@ class AgentOperationSchemaCatalogTest {
         payload.forEach(copy::put);
         return AgentOperationSchemaCatalog.validatePayload(operation, copy).valid();
     }
+    @Test
+    void snapshotCreateIsReadOnlyAndNeverReservesIdempotency() {
+        assertFalse(AgentOperationSchemaCatalog.isMutation("snapshot.create", Map.of("includeFull", true)));
+        assertFalse(AgentOperationSchemaCatalog.isMutation("world.query.blocksInRadius", Map.of("x", 1, "y", 1, "radius", 20)));
+        assertTrue(AgentOperationSchemaCatalog.isMutation("snapshot.ack", Map.of("snapshotId", "s1")));
+    }
+
 }

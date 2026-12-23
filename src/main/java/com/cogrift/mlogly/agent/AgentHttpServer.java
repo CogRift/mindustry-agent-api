@@ -37,7 +37,7 @@ public final class AgentHttpServer implements AutoCloseable {
     private final AgentSessionStore sessions;
     private final AgentWebSocketServer webSocketServer;
     private final AgentApiV1 agentApi;
-    private final AgentRateLimiter rateLimiter = new AgentRateLimiter(60, 1d);
+    private final AgentRateLimiter rateLimiter = new AgentRateLimiter(256, 60d);
 
     public AgentHttpServer(int port, String token, GameIdentity game) throws IOException {
         this(port, token, game, new AgentTraceBuffer());
@@ -70,7 +70,7 @@ public final class AgentHttpServer implements AutoCloseable {
             thread.setDaemon(true);
             return thread;
         };
-        this.executor = Executors.newFixedThreadPool(4, threads);
+        this.executor = Executors.newFixedThreadPool(16, threads);
         this.server.setExecutor(executor);
         this.server.createContext("/", this::handle);
     }

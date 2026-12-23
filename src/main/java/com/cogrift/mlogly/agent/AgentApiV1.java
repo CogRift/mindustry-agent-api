@@ -85,6 +85,7 @@ public final class AgentApiV1 {
     private final GameIdentity game;
     private final AgentTraceBuffer trace;
     private final AgentOperationStore operations;
+    private final AgentTaskStore tasks = new AgentTaskStore(256, 10 * 60 * 1000L);
     private final AgentSessionStore sessions;
     private final String webSocketUrl;
     private volatile String activeServerSessionId;
@@ -237,6 +238,8 @@ public final class AgentApiV1 {
             if (operation.equals("core.getCapabilities")) {Map<String,Object> result=capabilities();recordActivity(operation,requestId,"ok",payload,result,(System.nanoTime()-activityStarted)/1_000_000L);return okOperation(requestId,operation,result);}
             if (operation.equals("core.getVersion")) {Map<String,Object> result=version();recordActivity(operation,requestId,"ok",payload,result,(System.nanoTime()-activityStarted)/1_000_000L);return okOperation(requestId,operation,result);}
             if (operation.equals("core.getOperationStatus")) {Response result=operationStatus(requestId,payload);recordActivity(operation,requestId,"ok",payload,result.body(),(System.nanoTime()-activityStarted)/1_000_000L);return result;}
+            if (operation.equals("core.getTaskStatus")) {Response result=taskStatus(requestId,payload);recordActivity(operation,requestId,"ok",payload,result.body(),(System.nanoTime()-activityStarted)/1_000_000L);return result;}
+            if (operation.equals("core.cancelTask")) {Response result=cancelTask(requestId,payload);recordActivity(operation,requestId,"ok",payload,result.body(),(System.nanoTime()-activityStarted)/1_000_000L);return result;}
 
             if (!supportedOperation(operation)) {
                 throw new ApiException("UNSUPPORTED_OP", "Unknown operation: " + operation, 404, false);
@@ -272,20 +275,38 @@ public final class AgentApiV1 {
                 }
             }
 
-            CompletableFuture<Object> future = dispatchOnGameThread(operation, payload, timeoutMs, operationRecord);
+            boolean asyncRequested = Boolean.TRUE.equals(meta.get("async"));
+            int waitMs = asyncRequested
+                ? boundedInt(meta.get("asyncThresholdMs"), 1000, 50, 10000, "meta.asyncThresholdMs")
+                : timeoutMs;
+            if (asyncRequested && waitMs >= timeoutMs) {
+                throw new ApiException("INVALID_ARGUMENT", "meta.asyncThresholdMs must be lower than meta.timeoutMs", 400, false);
+            }
+            AgentTaskStore.Task task = null;
+            if (asyncRequested) {
+                try { task = tasks.create(operation, payload, timeoutMs); }
+                catch (IllegalStateException saturated) {
+                    ApiException rejected = new ApiException("TASK_CAPACITY_REACHED", saturated.getMessage(), 429, true);
+                    completeFailure(operationRecord, rejected);
+                    throw rejected;
+                }
+            }
+            CompletableFuture<Object> future = dispatchOnGameThread(operation, payload, timeoutMs, operationRecord, task);
+            if (task != null) tasks.attach(task, future);
             try {
-                Object result = future.get(timeoutMs, TimeUnit.MILLISECONDS);
+                Object result = future.get(waitMs, TimeUnit.MILLISECONDS);
                 recordActivity(operation,requestId,"ok",payload,result,(System.nanoTime()-activityStarted)/1_000_000L);
                 return ok(requestId, mapOrEmpty(result));
             } catch (TimeoutException timeout) {
-                if (operationRecord != null) {
-                    return partial(requestId, AgentJson.object(
-                        "operationId", operationRecord.operationId(),
-                        "idempotencyKey", operationRecord.idempotencyKey(),
-                        "state", operationRecord.state()
-                    ), errorValue("TIMEOUT", "The operation is still running; query core.getOperationStatus before retrying",
-                        true, AgentJson.object("operationId", operationRecord.operationId())));
-                }
+                if (task != null) return partial(requestId, task.status(), errorValue("RUNNING",
+                    "The operation is still running; query core.getTaskStatus with taskId before retrying",
+                    true, AgentJson.object("taskId", task.id(), "operation", operation)));
+                if (operationRecord != null) return partial(requestId, AgentJson.object(
+                    "operationId", operationRecord.operationId(),
+                    "idempotencyKey", operationRecord.idempotencyKey(),
+                    "state", operationRecord.state()), errorValue("TIMEOUT",
+                    "The mutation is still running; query core.getOperationStatus before retrying",
+                    true, AgentJson.object("operationId", operationRecord.operationId())));
                 throw new ApiException("TIMEOUT", "The game-thread operation exceeded timeoutMs", 408, true);
             } catch (ExecutionException failed) {
                 Throwable cause = failed.getCause();
@@ -326,7 +347,8 @@ public final class AgentApiV1 {
 
     private CompletableFuture<Object> dispatchOnGameThread(String operation, Map<String, Object> payload,
                                                             int timeoutMs,
-                                                            AgentOperationStore.Operation operationRecord) {
+                                                            AgentOperationStore.Operation operationRecord,
+                                                            AgentTaskStore.Task task) {
         CompletableFuture<Object> future = new CompletableFuture<>();
         if (Core.app == null) {
             ApiException unavailable = new ApiException("GAME_THREAD_UNAVAILABLE",
@@ -338,6 +360,7 @@ public final class AgentApiV1 {
 
         try {
             Core.app.post(() -> {
+                if (task != null && !task.markStarted()) { future.cancel(false); return; }
                 try {
                     Map<String, Object> result = dispatchGameOperation(operation, payload);
                     AgentOperationSchemaCatalog.Validation responseValidation =
@@ -700,7 +723,9 @@ public final class AgentApiV1 {
         long sinceBlockSequence=previous==null?0:previous.blockSequence;
         Map<String,Object> deltas=new LinkedHashMap<>();
         Map<Integer,Map<String,Object>> players=captureWorldState?currentPlayerStates():Map.of();
-        List<Map<String,Object>> displayState=captureWorldState?snapshotDisplays():List.of();
+        // Full-map display discovery is expensive; only do it when explicitly requested.
+        List<Map<String,Object>> displayState=captureWorldState && categories.contains("displays")
+            ? snapshotDisplays() : List.of();
         for(String category:categories){ switch(category){
             case "messages", "chat" -> {List<Map<String,Object>> values; synchronized(chatHistory){values=chatHistory.stream().filter(e->((Number)e.get("sequence")).longValue()>sinceChatSequence&&((Number)e.get("sequence")).longValue()<=throughChatSequence).toList();} deltas.put(category,values);}
             case "blockChanges" -> {List<Map<String,Object>> values; synchronized(blockChangeHistory){values=blockChangeHistory.stream().filter(e->((Number)e.get("sequence")).longValue()>sinceBlockSequence&&((Number)e.get("sequence")).longValue()<=throughBlockSequence).toList();} deltas.put(category,values);}
@@ -751,8 +776,9 @@ public final class AgentApiV1 {
             }
             List<Map<String,Object>> chat;
             synchronized(chatHistory){chat=chatHistory.stream().filter(e->((Number)e.get("sequence")).longValue()>sinceChatSequence&&((Number)e.get("sequence")).longValue()<=throughChatSequence).toList();}
-            List<Map<String,Object>> displayState=captureWorldState?snapshotDisplays():castMapList(previous.deltas.get("displays"));
-            List<Map<String,Object>> displayChanges=changedDisplayMetadata(previous.deltas.get("displays"),displayState);
+            // Reuse cached display metadata for event deltas; never rescan the entire map here.
+            List<Map<String,Object>> displayState=castMapList(previous.deltas.get("displays"));
+            List<Map<String,Object>> displayChanges=List.of();
             Map<Integer,Map<String,Object>> players=captureWorldState?currentPlayerStates():previous.playerStates;
             Map<String,Object> storedState=AgentJson.object("displays",displayState,"playerChanges",computePlayerChanges(previous,players));
             String id=UUID.randomUUID().toString();
@@ -1827,6 +1853,25 @@ public final class AgentApiV1 {
         return ok(requestId, payload);
     }
 
+    private Response cancelTask(String requestId, Map<String, Object> payload) {
+        String id = optionalText(payload.get("taskId"));
+        if (id.isBlank()) throw new ApiException("INVALID_ARGUMENT", "taskId is required", 400, false);
+        AgentTaskStore.Task task = tasks.find(id);
+        if (task == null) throw new ApiException("TASK_NOT_FOUND", "No retained task matches that taskId", 404, false);
+        boolean cancelled = task.cancel();
+        return okOperation(requestId, "core.cancelTask", AgentJson.object(
+            "taskId", id, "cancelled", cancelled, "state", task.status().get("state"),
+            "reason", cancelled ? null : "Task has already started or finished; it cannot be cancelled safely"));
+    }
+
+    private Response taskStatus(String requestId, Map<String, Object> payload) {
+        String id = optionalText(payload.get("taskId"));
+        if (id.isBlank()) throw new ApiException("INVALID_ARGUMENT", "taskId is required", 400, false);
+        AgentTaskStore.Task task = tasks.find(id);
+        if (task == null) throw new ApiException("TASK_NOT_FOUND", "No retained task matches that taskId", 404, false);
+        return okOperation(requestId, "core.getTaskStatus", AgentJson.object("task", task.status()));
+    }
+
     private Response operationStatus(String requestId, Map<String, Object> payload) {
         String id = optionalText(payload.get("operationId"));
         if (id.isBlank()) id = optionalText(payload.get("idempotencyKey"));
@@ -1858,8 +1903,10 @@ public final class AgentApiV1 {
             return new Response(409, envelope(requestId, "error", null, previousError,
                 AgentJson.object("idempotencyReplay", true)));
         }
-        return new Response(200, envelope(requestId, "ok", operation.payload(), null,
-            AgentJson.object("idempotencyReplay", true)));
+        return new Response(200, envelope(requestId, "ok", AgentJson.object(
+            "operationId", operation.operationId(), "idempotencyKey", operation.idempotencyKey(),
+            "state", "COMPLETED", "responseHash", operation.responseHash()), null,
+            AgentJson.object("idempotencyReplay", true, "responseBodyRetained", false)));
     }
 
     private Map<String, Object> listProcessors(Map<String, Object> payload) {

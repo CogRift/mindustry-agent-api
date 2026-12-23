@@ -15,7 +15,8 @@ import java.util.*;
  */
 public final class AgentOperationStore {
     private static final int FORMAT_VERSION = 1, MAX_ENTRIES = 1024, MAX_FILE_BYTES = 8 * 1024 * 1024;
-    private static final long RETENTION_MILLIS = 5 * 60 * 1000L;
+    private static final long RETENTION_MILLIS = 24 * 60 * 60 * 1000L;
+    private static final long ROTATION_AGE_MILLIS = 24 * 60 * 60 * 1000L;
     private final LinkedHashMap<String, Operation> byKey = new LinkedHashMap<>();
     private final LinkedHashMap<String, Operation> byId = new LinkedHashMap<>();
     private final Path journalFile;
@@ -47,6 +48,7 @@ public final class AgentOperationStore {
         }
 
         if (byKey.size() >= MAX_ENTRIES) {
+            rotateCompleted();
             if (purged) persistQuietly();
             throw new IllegalStateException("Idempotency journal capacity reached; refusing an untracked mutation");
         }
@@ -73,9 +75,17 @@ public final class AgentOperationStore {
     public synchronized Map<String, Object> status() {
         if (purgeExpired()) persistQuietly();
         long running = byKey.values().stream().filter(op -> "RUNNING".equals(op.state())).count();
+        long completed = byKey.values().stream().filter(op -> "COMPLETED".equals(op.state())).count();
+        long pending = byKey.values().stream().filter(op -> "RUNNING".equals(op.state())).count();
+        long size = -1;
+        try { if (journalFile != null && Files.exists(journalFile)) size = Files.size(journalFile); }
+        catch (IOException ignored) { }
         return AgentJson.object(
             "activeOperations", byKey.size(), "runningOperations", running,
+            "pending", pending, "completed", completed,
             "maxOperations", MAX_ENTRIES, "retentionMs", RETENTION_MILLIS,
+            "sizeBytes", size, "maxBytes", MAX_FILE_BYTES,
+            "rotationPolicy", "drop completed entries older than 24h; never drop RUNNING/FAILED/ABORTED",
             "durable", journalFile != null, "healthy", lastPersistenceError.isEmpty(),
             "lastPersistenceError", lastPersistenceError.isEmpty() ? null : lastPersistenceError
         );
@@ -83,7 +93,7 @@ public final class AgentOperationStore {
 
     private boolean purgeExpired() {
         long now = System.currentTimeMillis();
-        List<Operation> expired = byKey.values().stream().filter(op -> op.expiresAt < now && !"RUNNING".equals(op.state())).toList();
+        List<Operation> expired = byKey.values().stream().filter(op -> "COMPLETED".equals(op.state()) && op.updatedAt() < now - ROTATION_AGE_MILLIS).toList();
         expired.forEach(this::remove);
         return !expired.isEmpty();
     }
@@ -97,7 +107,7 @@ public final class AgentOperationStore {
         if (!Files.exists(journalFile)) return;
         try {
             long length = Files.size(journalFile);
-            if (length < 2 || length > MAX_FILE_BYTES) throw new IOException("Journal size is outside the permitted range");
+            if (length < 2 || length > 64L * 1024 * 1024) throw new IOException("Journal size is outside the permitted migration range");
             Map<String, Object> root = AgentJson.parseObject(Files.readString(journalFile, StandardCharsets.UTF_8));
             if (number(root.get("version")) != FORMAT_VERSION) throw new IOException("Unsupported journal format");
             if (!(root.get("operations") instanceof List<?> entries)) throw new IOException("Journal operations are missing");
@@ -108,19 +118,23 @@ public final class AgentOperationStore {
                 String op = string(entry.get("operationName")), fingerprint = string(entry.get("fingerprint"));
                 long expiresAt = number(entry.get("expiresAt")), updatedAt = number(entry.get("updatedAt"));
                 String state = string(entry.get("state"));
-                if (key.isBlank() || id.isBlank() || op.isBlank() || fingerprint.isBlank()
-                    || expiresAt <= System.currentTimeMillis()) continue;
+                if (!AgentOperationSchemaCatalog.isMutation(op, Map.of())) continue; // Legacy read-only entries are safe to discard.
+                if (key.isBlank() || id.isBlank() || op.isBlank() || fingerprint.isBlank()) continue;
+                if ("COMPLETED".equals(state) && updatedAt < System.currentTimeMillis() - ROTATION_AGE_MILLIS) continue;
                 if (byKey.containsKey(key) || byId.containsKey(id)) throw new IOException("Duplicate journal identity");
                 Map<String, Object> payload = mapOrNull(entry.get("payload"));
+                String responseHash = string(entry.get("responseHash"));
+                if (responseHash.isBlank() && payload != null)
+                    responseHash = sha256(AgentJson.stringify(payload)); // Migrate legacy stored responses to a digest.
                 Map<String, Object> error = mapOrNull(entry.get("error"));
                 Operation restored = new Operation(key, id, op, fingerprint, expiresAt, this::persistQuietly, updatedAt);
                 switch (state) {
-                    case "COMPLETED" -> restored.restore(state, payload, null);
-                    case "FAILED", "ABORTED" -> restored.restore(state, null, error);
+                    case "COMPLETED" -> restored.restore(state, null, null, responseHash);
+                    case "FAILED", "ABORTED" -> restored.restore(state, null, error, responseHash);
                     case "RUNNING" -> restored.restore("ABORTED", null, AgentJson.object(
                         "code", "PROVIDER_RESTARTED",
                         "message", "The provider restarted before the mutation outcome was durably recorded. The operation will not be re-executed.",
-                        "retryable", false));
+                        "retryable", false), responseHash);
                     default -> throw new IOException("Unknown journal operation state: " + state);
                 }
                 byKey.put(key, restored);
@@ -150,7 +164,12 @@ public final class AgentOperationStore {
         byte[] bytes = encode(entries);
 
         if (bytes.length > MAX_FILE_BYTES) {
-            throw new IOException("Journal size limit reached; existing idempotency entries were retained");
+            rotateCompleted();
+            entries.clear();
+            for (Operation operation : byKey.values()) entries.add(operation.toJson());
+            bytes = encode(entries);
+            if (bytes.length > MAX_FILE_BYTES)
+                throw new IOException("Journal size limit reached; pending and non-expired mutation identities were retained");
         }
 
         Path parent = journalFile.getParent();
@@ -178,6 +197,13 @@ public final class AgentOperationStore {
         }
     }
 
+    private void rotateCompleted() {
+        long cutoff = System.currentTimeMillis() - ROTATION_AGE_MILLIS;
+        List<Operation> removable = byKey.values().stream()
+            .filter(op -> "COMPLETED".equals(op.state()) && op.updatedAt() < cutoff).toList();
+        removable.forEach(this::remove);
+    }
+
     private static byte[] encode(List<Map<String, Object>> entries) {
         return AgentJson.stringify(AgentJson.object("version", FORMAT_VERSION, "operations", entries))
             .getBytes(StandardCharsets.UTF_8);
@@ -199,6 +225,13 @@ public final class AgentOperationStore {
         return result;
     }
 
+    private static String sha256(String value) {
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
+            return java.util.HexFormat.of().formatHex(digest);
+        } catch (java.security.NoSuchAlgorithmException impossible) { throw new IllegalStateException(impossible); }
+    }
+
     private static String string(Object value) { return value instanceof String text ? text : ""; }
     private static long number(Object value) { return value instanceof Number number ? number.longValue() : 0L; }
     private static String safeMessage(Throwable failure) {
@@ -214,6 +247,7 @@ public final class AgentOperationStore {
         private final Runnable onChange;
         private String state = "RUNNING";
         private Map<String, Object> payload, error;
+        private String responseHash = "";
         private long updatedAt;
 
         private Operation(String key, String id, String op, String fingerprint, long expiresAt, Runnable onChange) {
@@ -234,7 +268,8 @@ public final class AgentOperationStore {
         public void complete(Map<String, Object> result) {
             synchronized (this) {
                 if (!"RUNNING".equals(state)) return;
-                payload = immutableCopy(result == null ? Map.of() : result);
+                responseHash = sha256(AgentJson.stringify(result == null ? Map.of() : result));
+                payload = null; // Never persist response bodies in the idempotency journal.
                 state = "COMPLETED";
                 updatedAt = System.currentTimeMillis();
             }
@@ -252,10 +287,11 @@ public final class AgentOperationStore {
         }
 
         private synchronized void restore(String restoredState, Map<String, Object> restoredPayload,
-                                           Map<String, Object> restoredError) {
+                                           Map<String, Object> restoredError, String restoredHash) {
             state = restoredState;
-            payload = immutableCopy(restoredPayload);
+            payload = null;
             error = immutableCopy(restoredError);
+            responseHash = restoredHash == null ? "" : restoredHash;
         }
 
         public synchronized String state() { return state; }
@@ -265,20 +301,22 @@ public final class AgentOperationStore {
         public String operationName() { return operationName; }
         public String idempotencyKey() { return idempotencyKey; }
         public long expiresAt() { return expiresAt; }
+        public synchronized String responseHash() { return responseHash; }
+        public synchronized long updatedAt() { return updatedAt; }
 
         private synchronized Map<String, Object> toJson() {
             return AgentJson.object(
                 "idempotencyKey", idempotencyKey, "operationId", operationId,
                 "operationName", operationName, "fingerprint", fingerprint,
                 "expiresAt", expiresAt, "updatedAt", updatedAt, "state", state,
-                "payload", payload, "error", error);
+                "responseHash", responseHash, "error", error);
         }
 
         public synchronized Map<String, Object> status() {
             Map<String, Object> result = AgentJson.object(
                 "operationId", operationId, "idempotencyKey", idempotencyKey,
-                "op", operationName, "state", state, "updatedAt", updatedAt, "expiresAt", expiresAt);
-            if (payload != null) result.put("payload", immutableCopy(payload));
+                "op", operationName, "state", state, "updatedAt", updatedAt, "expiresAt", expiresAt,
+                "responseHash", responseHash);
             if (error != null) result.put("error", immutableCopy(error));
             return result;
         }

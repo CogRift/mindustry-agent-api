@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Compact standard-library TTY client for Mindustry Agent API."""
-import argparse, hashlib, json, os, shlex, signal, sys, time, urllib.request, urllib.error, uuid
+import argparse, concurrent.futures, difflib, hashlib, json, os, shlex, signal, sys, threading, time, urllib.request, urllib.error, uuid
 from pathlib import Path
 URL=os.environ.get("AGENT_API_URL","http://127.0.0.1:8769/api/v1/agent")
 TOKEN_FILE=Path.home()/".local/share/Mindustry/mods/mlogly-agent/agent.token"
-SESSION_FILE=Path("/tmp/agent-api-session.json")
+SESSION_FILE=Path(os.environ.get("AGENT_API_SESSION_FILE", "/tmp/agent-api-session.json"))
+SESSION_LOCK=threading.RLock()
+OUTPUT_LOCK=threading.Lock()
 def scalar(s):
  try: return json.loads(s)
  except json.JSONDecodeError: return s
@@ -21,6 +23,11 @@ def parse(line):
  if not a: raise ValueError("empty command")
  n,x=a[0].lower(),a[1:]
  if n=="raw": return x[0],json.loads(" ".join(x[1:]))
+ if n=="help": return "__help",{"query":x}
+ if n=="task": return "core.getTaskStatus",{"taskId":x[0]}
+ if n=="operation": return "core.getOperationStatus",{"operationId":x[0]}
+ if n=="cancel": return "core.cancelTask",{"taskId":x[0]}
+ if n=="cancel": return "core.cancelTask",{"taskId":x[0]}
  if n=="validate":
   text=line[len(a[0]):].strip()
   if len(x)==1: text=x[0]
@@ -80,66 +87,133 @@ def parse(line):
 class Client:
  def __init__(self,timeout,args=None):
   self.timeout=timeout; self.url=URL; self.args=args
-  token=(TOKEN_FILE.read_text().strip() if TOKEN_FILE.is_file() else "") or os.getenv("AGENT_TOKEN","").strip()
+  token=os.getenv("AGENT_TOKEN","").strip() or (TOKEN_FILE.read_text().strip() if TOKEN_FILE.is_file() else "")
   if not token: raise RuntimeError(f"Agent API token missing: {TOKEN_FILE} or AGENT_TOKEN")
   self.token=token
+  self.schema_lock=threading.Lock()
  def _request(self,op,payload,meta=None):
   envelope={"apiVersion":"1.0","requestId":str(uuid.uuid4()),"op":op,"payload":payload}
   if meta: envelope["meta"]=meta
   body=json.dumps(envelope,separators=(",",":")).encode()
   req=urllib.request.Request(self.url,data=body,headers={"Authorization":"Bearer "+self.token,"Content-Type":"application/json"},method="POST")
-  try:
-   with urllib.request.urlopen(req,timeout=self.timeout) as r: data=r.read()
-  except urllib.error.HTTPError as e: data=e.read()
-  except urllib.error.URLError as e:
-   if isinstance(e.reason, (TimeoutError,)) or getattr(e.reason, "errno", None)==110: raise TimeoutError(str(e.reason))
-   raise ConnectionError(str(e))
-  except TimeoutError: raise
-  except OSError as e: raise ConnectionError(str(e))
-  return json.loads(data)
+  for attempt in range(6):
+   try:
+    with urllib.request.urlopen(req,timeout=self.timeout) as r: data=r.read()
+   except urllib.error.HTTPError as e: data=e.read()
+   except urllib.error.URLError as e:
+    if isinstance(e.reason, (TimeoutError,)) or getattr(e.reason, "errno", None)==110: raise TimeoutError(str(e.reason))
+    raise ConnectionError(str(e))
+   except TimeoutError: raise
+   except OSError as e: raise ConnectionError(str(e))
+   result=json.loads(data)
+   error=result.get("error") or {}
+   details=error.get("details") or {}
+   if error.get("code")!="RATE_LIMITED" or attempt==5: return result
+   retry_ms=details.get("retryAfterMs",100)
+   time.sleep(max(0.05,min(2.0,float(retry_ms)/1000.0+0.05)))
+  return result
  def _session(self):
-  try:
-   data=json.loads(SESSION_FILE.read_text()) if SESSION_FILE.exists() else {}
-   return data if isinstance(data,dict) else {}
-  except (OSError,json.JSONDecodeError): return {}
+  with SESSION_LOCK:
+   try:
+    data=json.loads(SESSION_FILE.read_text()) if SESSION_FILE.exists() else {}
+    return data if isinstance(data,dict) else {}
+   except (OSError,json.JSONDecodeError): return {}
  def _save_session(self,data):
-  tmp=SESSION_FILE.with_suffix(".json.tmp")
-  tmp.write_text(json.dumps(data,ensure_ascii=False,separators=(",",":")))
-  tmp.replace(SESSION_FILE)
+  with SESSION_LOCK:
+   tmp=SESSION_FILE.with_suffix(".json.tmp")
+   tmp.write_text(json.dumps(data,ensure_ascii=False,separators=(",",":")))
+   tmp.replace(SESSION_FILE)
  def call(self,op,payload,meta=None):
   meta=dict(meta or {})
   args=self.args
   if args and getattr(args,"since",None): meta["since"]=args.since
-  elif args and not getattr(args,"no_auto_since",False) and op!="snapshot.create" and not meta.get("since"):
+  elif args and not getattr(args,"no_auto_since",False) and op not in ("snapshot.create", "core.getTaskStatus", "core.getOperationStatus", "core.cancelTask") and not meta.get("since"):
    sid=self._session().get("snapshotId")
    if sid: meta["since"]=sid
   payload=payload or {}
   if op=="snapshot.create" and not payload.get("includeFull") and not payload.get("since"):
    sid=(args.since if args and getattr(args,"since",None) else self._session().get("snapshotId"))
    if sid: payload["since"]=sid
-  if op!="core.getCapabilities":
+  if op not in ("core.getCapabilities", "core.getTaskStatus", "core.getOperationStatus", "core.cancelTask"):
    if not hasattr(self,"operation_schemas"):
-    try:
-     cap_meta={"since":meta["since"]} if meta.get("since") else {}
-     caps=self._request("core.getCapabilities",{},cap_meta) or {}
-     self.operation_schemas=((caps.get("payload") or {}).get("operationSchemas") or {})
-     if caps.get("status")=="ok":
-      cap_meta=caps.get("meta") or {}; cap_delta=cap_meta.get("delta")
-      if isinstance(cap_delta,dict) and cap_delta.get("snapshotId"):
-       data=self._session(); data["snapshotId"]=cap_delta["snapshotId"]; self._save_session(data)
-    except (ConnectionError,json.JSONDecodeError):
-     self.operation_schemas={}
+    with self.schema_lock:
+     if not hasattr(self,"operation_schemas"):
+      try:
+       cap_meta={"since":meta["since"]} if meta.get("since") else {}
+       caps=self._request("core.getCapabilities",{},cap_meta) or {}
+       self.operation_schemas=((caps.get("payload") or {}).get("operationSchemas") or {})
+       if caps.get("status")=="ok":
+        cap_meta=caps.get("meta") or {}; cap_delta=cap_meta.get("delta")
+        if isinstance(cap_delta,dict) and cap_delta.get("snapshotId"):
+         data=self._session(); data["snapshotId"]=cap_delta["snapshotId"]; self._save_session(data)
+      except (ConnectionError,json.JSONDecodeError):
+       self.operation_schemas={}
    schema=(self.operation_schemas or {}).get(op,{}) or {}
    condition=schema.get("idempotencyCondition")
    required=schema.get("idempotencyKeyRequired",False)
    if required and (condition=="always" or (condition=="payload.commit == true" and payload.get("commit") is True)):
     if not meta.get("idempotencyKey"):
-     data=self._session(); keys=data.setdefault("idempotency",{})
-     digest=hashlib.sha256(json.dumps(payload,sort_keys=True,separators=(",",":")).encode()).hexdigest()
-     key=op+":"+digest
-     value=args.idempotency_key if args and getattr(args,"idempotency_key",None) else keys.setdefault(key,str(uuid.uuid4()))
-     meta["idempotencyKey"]=value; self._save_session(data)
+     with SESSION_LOCK:
+      data=self._session(); keys=data.setdefault("idempotency",{})
+      digest=hashlib.sha256(json.dumps(payload,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+      key=op+":"+digest
+      value=args.idempotency_key if args and getattr(args,"idempotency_key",None) else keys.setdefault(key,str(uuid.uuid4()))
+      meta["idempotencyKey"]=value; self._save_session(data)
+  if op not in ("core.getCapabilities", "core.getTaskStatus", "core.getOperationStatus", "core.cancelTask"):
+   meta["async"] = True
+   meta.setdefault("asyncThresholdMs", int(getattr(args,"running_after",1.0)*1000) if args else 1000)
+   meta.setdefault("timeoutMs", int(getattr(args,"task_timeout",5.0)*1000) if args else 5000)
   result=self._request(op,payload,meta)
+  if (result or {}).get("status")=="partial" and ((result.get("payload") or {}).get("taskId")):
+   task_id=result["payload"]["taskId"]
+   initial_task=result["payload"]
+   if not (args and getattr(args,"quiet",False)):
+    out({"op":op,"status":"RUNNING","payload":initial_task},bool(args and getattr(args,"pretty",False)))
+   deadline=time.monotonic()+(getattr(args,"task_timeout",5.0) if args else 5.0)
+   while time.monotonic()<deadline:
+    time.sleep(0.2)
+    status=self._request("core.getTaskStatus",{"taskId":task_id})
+    task=((status.get("payload") or {}).get("task") or {})
+    if task.get("state")=="SUCCEEDED":
+     result={"status":"ok","payload":task.get("result") or {},"meta":status.get("meta") or result.get("meta") or {}}
+     break
+    if task.get("state")=="FAILED":
+     result={"status":"error","error":task.get("error") or {"code":"TASK_FAILED"},"meta":result.get("meta") or {}}
+     break
+    if task.get("state")=="CANCELLED":
+     result={"status":"error","error":{"code":"CANCELLED","message":"Task was cancelled before execution"},"meta":result.get("meta") or {}}
+     break
+    if status.get("status")!="ok":
+     result={"status":"error","error":status.get("error") or {"code":"TASK_STATUS_FAILED"}}
+     break
+    if task.get("state")=="TIMEOUT":
+     result={"status":"timeout","payload":task,"error":{"code":"TIMEOUT","message":"Task exceeded its time limit; it is still running"}}
+     break
+  elif (result or {}).get("status")=="partial" and ((result.get("payload") or {}).get("operationId")):
+   operation_id=result["payload"]["operationId"]
+   initial_operation=result["payload"]
+   if not (args and getattr(args,"quiet",False)):
+    out({"op":op,"status":"RUNNING","payload":initial_operation},bool(args and getattr(args,"pretty",False)))
+   deadline=time.monotonic()+(getattr(args,"task_timeout",5.0) if args else 5.0)
+   while time.monotonic()<deadline:
+    time.sleep(0.2)
+    status=self._request("core.getOperationStatus",{"operationId":operation_id})
+    operation=((status.get("payload") or {}).get("operation") or {})
+    state=operation.get("state")
+    if state=="COMPLETED":
+     result={"status":"ok","payload":operation.get("payload") or {},"meta":status.get("meta") or result.get("meta") or {}}
+     break
+    if state=="FAILED":
+     result={"status":"error","error":operation.get("error") or {"code":"OPERATION_FAILED"},"meta":status.get("meta") or {}}
+     break
+    if state not in ("RUNNING", "COMPLETED", "FAILED") and status.get("status")=="ok":
+     result={"status":"error","error":{"code":"OPERATION_STATE_UNKNOWN","state":state}}
+     break
+    if status.get("status")!="ok":
+     result={"status":"error","error":status.get("error") or {"code":"OPERATION_STATUS_FAILED"}}
+     break
+   else:
+    result={"status":"timeout","payload":{"operationId":operation_id,"state":"TIMEOUT","stillRunning":True,"call":{"op":op,"payloadPreview":json.dumps(payload,ensure_ascii=False)[:512]}},"error":{"code":"TIMEOUT","message":"Mutation is still running; query operation <operationId> before retrying"}}
   if (result or {}).get("status")=="ok":
    data=self._session(); sid=None
    result_meta=(result or {}).get("meta") or {}
@@ -149,7 +223,40 @@ class Client:
    if op=="snapshot.ack" and not sid: sid=payload.get("snapshotId")
    if sid: data["snapshotId"]=sid; self._save_session(data)
   return result
-def out(v,pretty): print(json.dumps(v,ensure_ascii=False,indent=2 if pretty else None,separators=None if pretty else (",",":")),flush=True)
+def help_result(c,query):
+ caps=c.call("core.getCapabilities",{}) or {}
+ if caps.get("status")!="ok": return {"error":"HELP_UNAVAILABLE","cause":caps.get("error") or {"message":"capabilities request failed"}}
+ schemas=((caps.get("payload") or {}).get("operationSchemas") or {})
+ if query and query[0].lower()=="command": query=query[1:]; is_command=True
+ else: is_command=False
+ if not query:
+  commands=c.call("commands.listCommands",{}) or {}
+  if commands.get("status")!="ok": return {"error":"HELP_UNAVAILABLE","cause":commands.get("error") or {"message":"command registry request failed"}}
+  rows=((commands.get("payload") or {}).get("commands") or [])
+  return {"usage":"help [operation] [payload.field[.nested]] | help command [commandId] [argument] | task <taskId> | operation <operationId> | cancel <taskId>","operations":sorted(schemas),"commands":[{"commandId":x.get("commandId"),"displayName":x.get("displayName"),"category":x.get("category"),"syntax":x.get("syntax"),"schemaComplete":x.get("schemaComplete")} for x in rows]}
+ target=query[0]; tail=query[1:]
+ operation_name=next((name for name in schemas if name.lower()==target.lower()),None)
+ if operation_name:
+  schema=schemas[operation_name]
+  for part in tail:
+   parts=[value for value in part.replace("payload.","").split(".") if value and value not in ("payload","request")]
+   for field in parts:
+    node=schema.get("payloadSchema") or schema
+    schema=node.get("items") if field=="items" else (node.get("properties") or {}).get(field)
+    if not isinstance(schema,dict): return {"error":"SCHEMA_PATH_NOT_FOUND","operation":target,"requested":part}
+  return {"operation":operation_name,"schema":schema}
+ target=target.lower()
+ commands=c.call("commands.listCommands",{}) or {}; rows=((commands.get("payload") or {}).get("commands") or [])
+ by_id={str(x.get("commandId","")):x for x in rows}
+ if target in by_id:
+  detail=c.call("commands.getCommandArgs",{"commandId":target}) or {}; desc=((detail.get("payload") or {}).get("command") or by_id[target])
+  if tail:
+   name=tail[0]; arg=next((x for x in desc.get("arguments",[]) if x.get("name")==name),None)
+   return {"commandId":target,"argument":arg} if arg else {"error":"ARGUMENT_NOT_FOUND","commandId":target,"argument":name,"available":[x.get("name") for x in desc.get("arguments",[])]}
+  return {"command":desc}
+ choices=list(schemas)+list(by_id); return {"error":"HELP_TARGET_NOT_FOUND","target":target,"suggestions":difflib.get_close_matches(target,choices,n=5,cutoff=.35)}
+def out(v,pretty):
+ with OUTPUT_LOCK: print(json.dumps(v,ensure_ascii=False,indent=2 if pretty else None,separators=None if pretty else (",",":")),flush=True)
 def run(c,line,a,batch=False):
  try:
   if line.strip().startswith("session "):
@@ -159,6 +266,9 @@ def run(c,line,a,batch=False):
    if parts[1]=="set": data[parts[2]]=scalar(" ".join(parts[3:])); c._save_session(data); out({"ok":True},a.pretty); return 0
    raise ValueError("usage: session init|get <key>|set <key> <value>")
   op,p=parse(line)
+  if op=="__help":
+   if not a.quiet: out(help_result(c,p.get("query") or []),a.pretty)
+   return 0
   meta=p.pop("_agentMeta",{}) or {}
   if a.idempotency_key: meta["idempotencyKey"]=a.idempotency_key
   if op=="__patch":
@@ -187,7 +297,7 @@ def run(c,line,a,batch=False):
  r=r or {}; response_meta=r.get("meta") or {}; response_payload=r.get("payload") or {}
  ok=r.get("status")=="ok"
  delta=response_meta.get("delta")
- bootstrap=(response_meta.get("bootstrapRequired") is True or (ok and op!="snapshot.create" and delta is None))
+ bootstrap=response_meta.get("bootstrapRequired") is True
  if bootstrap:
   hint=response_meta.get("bootstrapHint") or "bootstrap required: run `agent-tty snapfull` once"
   print(str(hint),file=sys.stderr)
@@ -199,6 +309,7 @@ def run(c,line,a,batch=False):
   if a.full or a.raw: v=r
   elif a.delta: v=delta
   elif ok: v={"op":op,"status":"ok","payload":response_payload} if batch else response_payload
+  elif r.get("status")=="timeout": v={"op":op,"status":"TIMEOUT","payload":r.get("payload") or {},"error":r.get("error") or {"code":"TIMEOUT"}}
   else: v={"op":op,"status":"error","error":r.get("error") or r} if batch else (r.get("error") or r)
   out(v,a.pretty)
  return 0 if (ok or bootstrap) else 1
@@ -210,7 +321,7 @@ def repl(c,a):
   except EOFError: print(); return 0
   except KeyboardInterrupt: print(); continue
   if line.strip() in ("exit","quit"): return 0
-  if line.strip()=="help": print("ping caps ver procs state topo vars pause resume restart stop setvar cmds validate readcell writecell readbank writebank obj trace build patch ast patchast raw chat send tag snap snapfull place queue"); continue
+  if line.strip().lower().startswith("help"): run(c,line,a); continue
   if line.strip()=="reconnect":
    try: c=Client(a.timeout,a); print("connected")
    except RuntimeError as e: print(e,file=sys.stderr)
@@ -228,12 +339,19 @@ def main():
 The first argument is processorId; the second is memoryId or linkName.
 world.* operations use world tile coordinates (x, y), a separate space.""")
  m=ap.add_mutually_exclusive_group(); m.add_argument("--batch",action="store_true"); m.add_argument("--batch-file",metavar="PATH"); m.add_argument("--repl",action="store_true")
- ap.add_argument("--timeout",type=float,default=10,help="legacy one-shot HTTP timeout")
+ ap.add_argument("--timeout",type=float,default=30,help="HTTP connection timeout")
+ ap.add_argument("--running-after",type=float,default=1.0,help="emit RUNNING after this many seconds (default: 1)")
+ ap.add_argument("--task-timeout",type=float,default=5.0,help="task time limit in seconds (default: 5)")
+ ap.add_argument("--parallel",action="store_true",help="run batch input concurrently")
+ ap.add_argument("--jobs",type=int,default=10,help="parallel batch workers, 1-10 (default: 10)")
  ap.add_argument("--timeout-per-op",type=float,default=5,help="maximum HTTP time per batch operation (default: 5s)")
  ap.add_argument("--batch-timeout",type=float,default=60,help="maximum total batch duration (default: 60s)")
  ap.add_argument("--raw",action="store_true"); ap.add_argument("--full",action="store_true"); ap.add_argument("--delta",action="store_true"); ap.add_argument("--pretty",action="store_true"); ap.add_argument("--quiet",action="store_true")
  ap.add_argument("--no-auto-since",action="store_true"); ap.add_argument("--since"); ap.add_argument("--idempotency-key"); ap.add_argument("--auto-ack",action="store_true"); ap.add_argument("command",nargs=argparse.REMAINDER); a=ap.parse_args()
  if a.full and a.delta: ap.error("--full and --delta are mutually exclusive")
+ if not 1 <= a.jobs <= 10: ap.error("--jobs must be between 1 and 10")
+ if not 0.05 <= a.running_after <= 10 or not 0.1 <= a.task_timeout <= 30 or a.running_after >= a.task_timeout: ap.error("--running-after must be 0.05-10s, --task-timeout 0.1-30s, and running-after must be lower")
+ if a.parallel and not (a.batch or a.batch_file): ap.error("--parallel requires --batch or --batch-file")
  try: c=Client(a.timeout,a)
  except RuntimeError as e: print(e,file=sys.stderr); return 2
  if a.repl: return repl(c,a)
@@ -242,23 +360,25 @@ world.* operations use world tile coordinates (x, y), a separate space.""")
   try:
    source=open(a.batch_file,encoding="utf-8") if a.batch_file else sys.stdin
    try:
-    for line in source:
-     if not line.strip() or line.lstrip().startswith("#"): continue
-     remaining=deadline-time.monotonic()
-     if remaining<=0:
-      if not a.quiet: out({"op":"?","status":"timeout","error":{"code":"BATCH_TIMEOUT","message":"batch deadline exceeded before operation started"}},a.pretty)
-      failed=True; continue
-     c.timeout=max(0.001,min(a.timeout_per_op,remaining))
-     try:
-      if hasattr(signal, "setitimer"):
-       signal.signal(signal.SIGALRM, lambda _signum, _frame: (_ for _ in ()).throw(TimeoutError("hard per-operation deadline exceeded")))
-       signal.setitimer(signal.ITIMER_REAL, c.timeout)
-      failed |= run(c,line,a,True)!=0
-     except KeyboardInterrupt:
-      failed=True
-      if not a.quiet: out({"op":"?","status":"error","error":{"code":"INTERRUPTED","message":"operation interrupted"}},a.pretty)
-     finally:
-      if hasattr(signal, "setitimer"): signal.setitimer(signal.ITIMER_REAL, 0)
+    lines=[line for line in source if line.strip() and not line.lstrip().startswith("#")]
+    if a.parallel:
+     with concurrent.futures.ThreadPoolExecutor(max_workers=a.jobs,thread_name_prefix="agent-tty") as pool:
+      futures=[pool.submit(run,c,line,a,True) for line in lines]
+      for future in concurrent.futures.as_completed(futures):
+       try: failed |= future.result()!=0
+       except Exception: failed=True
+    else:
+     for line in lines:
+      remaining=deadline-time.monotonic()
+      if remaining<=0:
+       if not a.quiet: out({"op":"?","status":"timeout","error":{"code":"BATCH_TIMEOUT","message":"batch deadline exceeded before operation started"}},a.pretty)
+       failed=True; continue
+      c.timeout=max(0.001,min(a.timeout_per_op,remaining))
+      try:
+       failed |= run(c,line,a,True)!=0
+      except KeyboardInterrupt:
+       failed=True
+       if not a.quiet: out({"op":"?","status":"error","error":{"code":"INTERRUPTED","message":"operation interrupted"}},a.pretty)
    finally:
     if a.batch_file: source.close()
   except OSError as e:
