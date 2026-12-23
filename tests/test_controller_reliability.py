@@ -939,6 +939,17 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(calls[1]["status"], "error")
         self.assertIn("readback=not-run", calls[1]["detail"])
 
+    def test_chat_rejects_unverified_disconnect_and_world_restart_claims(self):
+        for message in (
+            "Сессия завершена или игрок отключился. Перезагрузите мир.",
+            "The player disconnected; restart the world.",
+        ):
+            with self.subTest(message=message), patch.object(controller, "tty") as tty, patch.object(controller, "log"):
+                result = controller.execute_actions([{"op": "chat.send", "payload": {"message": message}}], "single-agent-chat-qwen", allow_chat=True)
+            tty.assert_not_called()
+            self.assertEqual(result[0]["status"], "blocked")
+            self.assertEqual(result[0]["error"]["code"], "UNVERIFIED_SESSION_CLAIM")
+
     def test_worker_scan_without_mutation_is_reported_as_error(self):
         with patch.object(controller, "infer") as infer, patch.object(controller, "report_worker") as report:
             result = controller.run_worker({"id": "explore", "task": "scan"}, {"players": {"players": []}, "coreLocations": []})

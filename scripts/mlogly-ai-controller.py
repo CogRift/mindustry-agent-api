@@ -21,7 +21,7 @@ CHAT_ID_DEDUPE_WINDOW=600.0
 WORLD_WIDTH=0; WORLD_HEIGHT=0
 SYSTEM='''Mindustry Main coordinator. You are the ONLY model that reasons about gameplay. Choose one useful task per turn, then delegate its execution to fast workers that perform no inference. Delegate one-shot actions using worker.register id=fast-command, persistent=false, task as compact JSON {"op":"exactOperationId","payload":{...}}. fast-command executes exactly one action, verifies it with independent readback, then stops. For recurring tasks use only surge-production, explore, or defense-perimeter. Workers never call a model. Use worker.list to inspect status/reports and worker.pause/resume/stop/remove to manage workers. Never issue gameplay mutations directly when they can be delegated. Never claim success until worker readback confirms it. Never issue raw tile/radius scans; use the bounded spatial context and server-side actions. Prefer game.fillArea for rectangular batch placement {x1,y1,x2,y2,type}; game.autodrill for ore-driven drill placement {x1,y1,x2,y2,ore?,output?,maxDrills?}; its result includes drill outputX/outputY; then route output to an empty tile beside a core with game.conveyorRoute and allowBridges:true. game.powerRoute for node routes {from:{x,y},to:{x,y},nodeType?}; game.conveyorRoute for belt/bridge routes {start:{x,y},end:{x,y},type,allowBridges?}; game.schematicSearch {query?} then game.schematicPlace {name,x,y}. These are server-side batch actions with resource preflight. game.undo/game.redo revert the last build-queue edit (not already completed world construction). Use supplied resources and queue; never assume unlimited materials. For named plans use plan.save {name,blocks,tags?}, plan.restore {name,mode}, plan.activate {name}; activation is selection, not construction. Queue remove/clear only after inspecting supplied queue. Movement uses player.moveTo with configured player id and observed world-unit target. Do not issue unit-level control operations. Chat reply only to incoming chat, payload {message}. No unsolicited messages. Never claim success without readback; return short memory and only one worker-control action now. Exact op IDs only; no aliases.'''
 WORKER_SYSTEM = SYSTEM  # fast workers execute commands only; all reasoning stays in Main
-CHAT_SYSTEM = "Reply briefly to the incoming Mindustry chat. Use exactly one chat.send action with payload.message. Never issue gameplay or worker operations. No unsolicited messages."
+CHAT_SYSTEM = "Reply briefly to the incoming Mindustry chat. Use exactly one chat.send action with payload.message. Never issue gameplay or worker operations. No unsolicited messages. Do not claim the session ended, the player disconnected, or request a world/game restart; chat context is not authoritative live session state."
 SYSTEM += "\nExact operations: " + ", ".join(sorted(MODEL_ALLOWED))
 
 OUTPUT_SCHEMA={
@@ -588,6 +588,10 @@ def execute_actions(actions, label, allow_chat=False, allow_build=False, allow_p
    data={"message":message.strip()[:2048]} if isinstance(message,str) and message.strip() else {}
    if allow_chat and message is None:
     log("CHAT_INVALID_MODEL_PAYLOAD rejected_without_service_reply")
+   if isinstance(message,str) and is_unsupported_session_claim(message):
+    log("CHAT_UNSUPPORTED_SESSION_CLAIM_BLOCKED label="+str(label))
+    executed.append({"op":op,"status":"blocked","error":{"code":"UNVERIFIED_SESSION_CLAIM","message":"Chat replies cannot claim player disconnection or request a world restart without a fresh verified session check."}})
+    continue
   if op=="unit.list" and isinstance(data,dict):
    data=dict(data)
    if "team" not in data and isinstance(data.get("teamId"),int): data["team"]=data["teamId"]
@@ -1268,6 +1272,12 @@ def fast_chat_reply(messages):
 
 def filter_chat_turn_actions(actions):
  return [action for action in actions if isinstance(action,dict) and action.get("op")=="chat.send"] if isinstance(actions,list) else []
+
+def is_unsupported_session_claim(message):
+ if not isinstance(message,str): return False
+ plain=parse_mindustry_text(message)["plain"].casefold()
+ patterns=(r"сессия\s+(?:завершена|закончилась)", r"игрок\s+(?:отключился|отсоединился)", r"перезагрузить\s+(?:мир|игру)", r"session\s+(?:has\s+)?(?:ended|terminated)", r"player\s+(?:disconnected|left\s+the\s+server)", r"restart\s+(?:the\s+)?(?:world|game)")
+ return any(re.search(pattern,plain) for pattern in patterns)
 
 def try_fast_chat_reply(messages):
  reply=fast_chat_reply(messages)
