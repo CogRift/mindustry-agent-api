@@ -939,6 +939,14 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(calls[1]["status"], "error")
         self.assertIn("readback=not-run", calls[1]["detail"])
 
+    def test_main_inference_truncation_without_active_worker_does_not_crash(self):
+        compact = {"goal": "g" * 9000, "events": [], "chat": [], "workerFindings": [], "memory": {}, "coreAnchor": {}, "resources": "r" * 3000}
+        response = io.BytesIO(json.dumps({"message": {"content": json.dumps({"memory": "ok", "actions": []})}}).encode())
+        with patch.object(controller, "compact_inference_context", return_value=compact), patch.object(controller.urllib.request, "urlopen", return_value=response) as urlopen:
+            answer = controller.infer({"goal": "main cycle", "events": []}, system="short", num_predict=8)
+        urlopen.assert_called_once()
+        self.assertEqual(answer["memory"], "ok")
+
     def test_chat_rejects_unverified_disconnect_and_world_restart_claims(self):
         for message in (
             "Сессия завершена или игрок отключился. Перезагрузите мир.",
