@@ -43,6 +43,8 @@ PLAYER_RETRY_AFTER=0.0
 BUILD_RETRY_AFTER=0.0; BUILD_BLOCK_REASON=""
 PLAYER_UNAVAILABLE_LOGGED=False
 SNAPSHOT_REBOOTSTRAPPING=False
+PRODUCTION_APPROACH_UNTIL=0.0
+PRODUCTION_COOLDOWN_UNTIL=0.0
 ACTIONABLE_EVENT_CATEGORIES={"messages","blockChanges","attention","playerChanges","chat"}
 
 class ApiUnavailable(RuntimeError): pass
@@ -784,16 +786,7 @@ def run_worker(worker, context):
    candidate=choose_production_build(context)
    player=worker_context.get("players",{}).get("players",[{}])[0] if worker_context.get("players",{}).get("players") else {}
    if candidate and isinstance(player,dict):
-    px=float(player.get("x",0)); py=float(player.get("y",0))
-    tx=candidate["x"]*8+4; ty=candidate["y"]*8+4
-    dx=tx-px; dy=ty-py; distance=(dx*dx+dy*dy)**0.5
-    if distance>72:
-     approach=max(0.0,distance-64.0)/max(1.0,distance)
-     target={"x":round(px+dx*approach),"y":round(py+dy*approach)}
-     actions=[{"op":"player.moveTo","payload":{"playerId":player.get("id"),"mode":"to","target":target}}]
-     log("WORKER_PRODUCTION_APPROACH x="+str(candidate["x"])+" y="+str(candidate["y"])+" distance="+str(round(distance)))
-    else:
-     actions=[{"op":"build.queue.add","payload":{"plans":[{"x":candidate["x"],"y":candidate["y"],"type":candidate["type"]}],"mode":"append"}}]
+    actions=[{"op":"build.queue.add","payload":{"plans":[{"x":candidate["x"],"y":candidate["y"],"type":candidate["type"]}],"mode":"append"}}]
   if worker_id in ("explore","defense-perimeter") and isinstance(actions,list):
    actions=[a for a in actions if not (isinstance(a,dict) and a.get("op") in ("player.possess","player.unpossess"))]
   if not actions:
@@ -834,7 +827,15 @@ def run_worker(worker, context):
       audit.append({"action":{"op":"player.possess","payload":entry.get("payload",{})},"apiStatus":entry.get("status"),"readback":rb,"stateChanged":bool(rb.get("verified"))})
       restore_verified=bool(rb.get("verified"))
       if restore_verified: ACTIVE_POSSESSIONS.pop(agent_player.get("id"),None)
-  if worker_id=="surge-production": verified=build_verified
+  if worker_id=="surge-production":
+   verified=build_verified or movement_verified
+   if build_verified:
+    PRODUCTION_APPROACH_UNTIL=0.0
+    PRODUCTION_COOLDOWN_UNTIL=time.monotonic()+45.0
+   elif movement_verified:
+    PRODUCTION_APPROACH_UNTIL=time.monotonic()+20.0
+   elif not actions:
+    PRODUCTION_COOLDOWN_UNTIL=time.monotonic()+30.0
   elif worker_id in ("explore","defense-perimeter"):
    possessed=possession_verified and isinstance(possessed_id,int) and isinstance(restore_id,int) and possessed_id!=restore_id
    verified=unit_command_verified or (possessed and movement_verified and restore_verified) or (not possession_verified and movement_verified)
@@ -856,6 +857,12 @@ def run_worker(worker, context):
 def select_runnable_worker(workers, cursor=0):
  candidates=[w for w in workers if isinstance(w,dict) and w.get("id") and w.get("task") and w.get("state")=="RUNNING"]
  candidates.sort(key=lambda w:(-int(w.get("priority",0)),str(w.get("id",""))))
+ now=time.monotonic()
+ if now<PRODUCTION_COOLDOWN_UNTIL:
+  candidates=[w for w in candidates if w.get("id")!="surge-production"]
+ elif now<PRODUCTION_APPROACH_UNTIL:
+  production=[w for w in candidates if w.get("id")=="surge-production"]
+  if production: candidates=production
  if not candidates: return None,0
  index=cursor % len(candidates)
  return candidates[index],(index+1)%len(candidates)
@@ -982,7 +989,7 @@ def snapshot_tick(cursor):
 def main():
  global API_UNREACHABLE,API_RETRY_AT,snapshot_cursor,PLAYER_UNAVAILABLE_LOGGED
  ROOT.mkdir(parents=True,exist_ok=True); STOP.unlink(missing_ok=True); PID.write_text(str(os.getpid()))
- last_snapshot=0; last_state=0; last_server_check=0; last_state_payload={}; failures=0; server_payload={}; inference_executor=concurrent.futures.ThreadPoolExecutor(max_workers=8); inference_future=None; chat_futures=[]; chat_inbox=[]; last_chat_submit=0.0; worker_futures={}; CHAT_SEEN.clear(); worker_cursor=0; pending_context=None; force_main=True; memory=load_json(MEMORY_FILE,{"summary":"Fresh start","openTasks":[],"nextStep":"Inspect game state","recentEvents":[],"pendingEvents":[],"turn":0}); recover_pending_chat(memory); save_json(MEMORY_FILE,memory); snapshot_cursor=load_json(SNAPSHOT_FILE,{}).get("snapshotId")
+ last_snapshot=0; last_state=0; last_server_check=0; last_state_payload={}; failures=0; server_payload={}; inference_executor=concurrent.futures.ThreadPoolExecutor(max_workers=8); inference_future=None; chat_futures=[]; chat_inbox=[]; last_chat_submit=0.0; worker_futures={}; CHAT_SEEN.clear(); worker_cursor=0; pending_context=None; force_main=False; memory=load_json(MEMORY_FILE,{"summary":"Fresh start","openTasks":[],"nextStep":"Inspect game state","recentEvents":[],"pendingEvents":[],"turn":0}); recover_pending_chat(memory); save_json(MEMORY_FILE,memory); snapshot_cursor=load_json(SNAPSHOT_FILE,{}).get("snapshotId")
  log("START model="+MODEL+" gpu_endpoint="+OLLAMA+" think=false keep_alive=forever_while_controller_active")
  try:
   server_payload={}; last_server_check=0.0
@@ -1027,7 +1034,10 @@ def main():
       memory.setdefault("pendingEvents",[]).extend(added); memory["pendingEvents"]=memory["pendingEvents"][-80:]
       chats=append_chat_messages(memory,deltas.get("chat",[]))
       if chats: chat_inbox.extend(chats); log("CHAT_RECEIVED source=snapshot count="+str(len(chats))+" handoff=immediate")
-      if added: memory["lastEventAt"]=int(time.time()*1000)
+      if added:
+       memory["lastEventAt"]=int(time.time()*1000)
+       if any(x.get("type") in ("messages","attention") for x in added if isinstance(x,dict)):
+        force_main=True
       save_json(MEMORY_FILE,memory)
       log("SNAPSHOT_DELTA id="+str(snapshot_cursor)+" changes="+str(len(added))+" chat="+str(len(chats))+" blocks="+str(len(deltas.get("blockChanges",[])) if isinstance(deltas.get("blockChanges"),list) else 0))
      last_snapshot=time.monotonic()
@@ -1043,7 +1053,7 @@ def main():
       feed_chat.extend(normalize_chat_messages([event]))
     new_feed_chat=append_chat_messages(memory,feed_chat)
     if new_feed_chat:
-     chat_inbox.extend(new_feed_chat); force_main=True; log("CHAT_RECEIVED source=event-feed count="+str(len(new_feed_chat))+" handoff=immediate")
+     chat_inbox.extend(new_feed_chat); log("CHAT_RECEIVED source=event-feed count="+str(len(new_feed_chat))+" handoff=immediate")
     if time.monotonic()-last_server_check>=SERVER_CHECK_SECONDS:
      server_payload=server_state(); last_server_check=time.monotonic()
     for worker_id,future in list(worker_futures.items()):
@@ -1084,8 +1094,7 @@ def main():
       log("INFERENCE_DONE turn="+str(memory["turn"])+" idle="+str(idle)+" events="+str(len(context["events"]))+" chat="+str(len(context["chat"]))+" players="+str(len(context["players"].get("players",[])))+" actions="+str(min(4,len(actions)))+" worker_reports="+str(worker_reports))
      except Exception as e:
       log("INFERENCE_ERROR "+type(e).__name__+": "+str(e)[:400])
-     immediate_followup=bool((context or {}).get("_immediate_followup",False))
-     inference_future=None; pending_context=None; force_main=not immediate_followup
+     inference_future=None; pending_context=None; force_main=False
     for chat_future,context,submitted_at in list(chat_futures):
      if chat_future.done():
       try:
@@ -1106,7 +1115,7 @@ def main():
        save_json(MEMORY_FILE,memory)
        log("CHAT_INFERENCE_DONE messages="+str(len(context.get("chat",[])))+" latency_ms="+str(int((time.monotonic()-submitted_at)*1000))+" actions="+str(len(actions)))
       except Exception as e: log("CHAT_INFERENCE_ERROR "+type(e).__name__+": "+str(e)[:400])
-      chat_futures.remove((chat_future,context,submitted_at)); force_main=True
+      chat_futures.remove((chat_future,context,submitted_at))
     while chat_inbox and len(chat_futures)<8:
      message=chat_inbox.pop(0)
      state_rows=tty(["raw player.list {}","raw resources.core {}","raw unit.list {}"])
@@ -1150,7 +1159,7 @@ def main():
       "memory":{"summary":str(memory.get("summary",""))[:300],"openTasks":memory.get("openTasks",[])[:3],"nextStep":str(memory.get("nextStep",""))[:120],"lastReason":str(memory.get("lastReason",""))[:150],"lastActions":memory.get("lastActions",[])[:1],"turn":memory.get("turn",0)}
      }
      runnable=last_state_payload.get("worker.list",{}).get("runnable",[])
-     if inference_future is None and world_ready:
+     if inference_future is None and world_ready and force_main:
       inference_future=inference_executor.submit(infer,context)
       pending_context=context; force_main=False
       log("INFERENCE_SUBMITTED events="+str(len(context["events"]))+" chat="+str(len(context["chat"]))+" players="+str(len(context["players"].get("players",[])))+" memory_turn="+str(memory.get("turn",0)))
