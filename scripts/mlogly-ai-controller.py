@@ -303,6 +303,10 @@ def infer(context, system=SYSTEM, num_predict=128, think=False):
  def request_chat(request_context, request_system, schema):
   body=json.dumps({"model":MODEL,"stream":False,"format":schema,"think":bool(think),"keep_alive":-1,"options":{"num_predict":num_predict,"temperature":0.1},"messages":[{"role":"system","content":request_system},{"role":"user","content":json.dumps(request_context,ensure_ascii=False)}]},ensure_ascii=False).encode()
   req=urllib.request.Request(OLLAMA+"/api/chat",data=body,headers={"Content-Type":"application/json"})
+  if request_context.get("chat"):
+   received=[float(m.get("_controllerReceivedMonotonic",time.monotonic())) for m in request_context.get("chat",[]) if isinstance(m,dict)]
+   age_ms=round(max(0,time.monotonic()-min(received))*1000) if received else 0
+   log("CHAT_QWEN_HTTP_SUBMITTED count="+str(len(received))+" receive_to_http_ms="+str(age_ms))
   metric_add("inference")
   started=time.monotonic()
   try:
@@ -1496,7 +1500,7 @@ def main():
  global API_UNREACHABLE,API_RETRY_AT,snapshot_cursor,PLAYER_UNAVAILABLE_LOGGED,WORLD_WIDTH,WORLD_HEIGHT
  ROOT.mkdir(parents=True,exist_ok=True); STOP.unlink(missing_ok=True); PID.write_text(str(os.getpid()))
  # Bounds are never restored from stale feedback: validate coordinates against the live world tile API.
- last_snapshot=0; last_state=0; last_server_check=0; last_build_readback=0; last_state_payload={}; failures=0; server_payload={}; inference_executor=concurrent.futures.ThreadPoolExecutor(max_workers=1); inference_future=None; chat_inbox=[]; CHAT_SEEN.clear(); pending_context=None; force_main=False; initial_inference_pending=True; memory=load_json(MEMORY_FILE,{"summary":"Fresh start","openTasks":[],"nextStep":"Inspect game state","recentEvents":[],"pendingEvents":[],"turn":0}); recover_pending_chat(memory)
+ last_snapshot=0; last_state=0; last_server_check=0; last_build_readback=0; last_state_payload={}; failures=0; server_payload={}; inference_executor=concurrent.futures.ThreadPoolExecutor(max_workers=1,thread_name_prefix="mlogly-gameplay"); inference_future=None; chat_executor=concurrent.futures.ThreadPoolExecutor(max_workers=1,thread_name_prefix="mlogly-chat"); chat_future=None; chat_pending=[]; chat_batch=[]; chat_submitted_at=0.0; CHAT_SEEN.clear(); pending_context=None; force_main=False; initial_inference_pending=True; memory=load_json(MEMORY_FILE,{"summary":"Fresh start","openTasks":[],"nextStep":"Inspect game state","recentEvents":[],"pendingEvents":[],"turn":0}); recover_pending_chat(memory)
  mark_out_of_bounds_goal(memory)
  memory.pop("plannedTask",None)
  memory["pendingEvents"]=(memory.get("pendingEvents",[]) if isinstance(memory.get("pendingEvents"),list) else [])[-16:]
@@ -1508,7 +1512,7 @@ def main():
  if stale_errors:
   log("PLAN_RESTORE_FAILURES_PRESERVED count="+str(len(stale_errors))+" reason=only_live_tile_or_queue_readback_can_clear_block")
  save_json(MEMORY_FILE,memory); snapshot_cursor=load_json(SNAPSHOT_FILE,{}).get("snapshotId")
- log("START model="+MODEL+" gpu_endpoint="+OLLAMA+" think=false single_executor=true keep_alive=forever_while_controller_active")
+ log("START model="+MODEL+" gpu_endpoint="+OLLAMA+" think=false gameplay_executor=1 chat_executor=1 keep_alive=forever_while_controller_active")
  try:
   server_payload={}; last_server_check=0.0
   try:
@@ -1521,7 +1525,7 @@ def main():
   log("MODEL_KEEPALIVE_BACKGROUND started; controller loop is not blocked; gameplay_inference_think=false; planner_disabled=true")
   try:
    snapshot_cursor=None; log("EVENT_FEED_MODE enabled; periodic snapshot polling disabled")
-   log("SINGLE_INFERENCE_MODE think=false inference_executors=1 planner=disabled")
+   log("SPLIT_INFERENCE_MODE think=false gameplay_executors=1 chat_executors=1 planner=disabled")
   except ApiUnavailable as e:
    log_classified("STARTUP_API_UNAVAILABLE",str(e),interval=60)
    API_UNREACHABLE=True; API_RETRY_AT=time.monotonic()+10.0
@@ -1568,9 +1572,32 @@ def main():
      memory["recentEvents"]=memory["recentEvents"][-160:]
     new_feed_chat=append_chat_messages(memory,feed_chat)
     if new_feed_chat:
-     if not try_fast_chat_reply(new_feed_chat):
-      chat_inbox.extend(new_feed_chat); force_main=True; log("CHAT_RECEIVED source=event-feed count="+str(len(new_feed_chat))+" handoff=single-agent")
-     else: log("CHAT_HANDLED source=event-feed mode=fastpath")
+     chat_pending.extend(new_feed_chat)
+     chat_pending=chat_pending[-8:]
+     log("CHAT_RECEIVED source=event-feed count="+str(len(new_feed_chat))+" handoff=qwen-priority")
+    # Submit the Qwen chat request immediately; gameplay inference has its own executor.
+    if chat_future is None and chat_pending:
+     chat_batch=chat_pending[:8]
+     del chat_pending[:len(chat_batch)]
+     chat_submitted_at=time.monotonic()
+     cached_players=last_state_payload.get("player.list",{}).get("players",[]) if isinstance(last_state_payload.get("player.list",{}),dict) else []
+     cached_cores=last_state_payload.get("resources.all",{}).get("cores",[]) if isinstance(last_state_payload.get("resources.all",{}),dict) else []
+     chat_context={"goal":"Reply to incoming Mindustry chat. Use chat.send only; never perform gameplay actions.","events":[],"chat":chat_batch,"players":{"players":cached_players[:3]},"coreLocations":cached_cores[:8],"resources":compact_value(last_state_payload.get("resources.core",{}),400),"plans":compact_value(last_state_payload.get("plan.list",{}),250),"buildQueue":compact_value(last_state_payload.get("build.queue.list",{}),300),"memory":{"summary":str(memory.get("summary",""))[:180],"nextStep":str(memory.get("nextStep",""))[:100]}}
+     chat_future=chat_executor.submit(infer,chat_context,SYSTEM,96,False)
+     oldest=min((float(m.get("_controllerReceivedMonotonic",chat_submitted_at)) for m in chat_batch),default=chat_submitted_at)
+     log("CHAT_QWEN_SUBMITTED count="+str(len(chat_batch))+" queue_age_ms="+str(round(max(0,chat_submitted_at-oldest)*1000))+" gameplay_busy="+str(inference_future is not None and not inference_future.done()))
+    if chat_future is not None and chat_future.done():
+     elapsed_ms=round((time.monotonic()-chat_submitted_at)*1000)
+     try:
+      chat_answer=chat_future.result()
+      chat_actions=filter_chat_turn_actions(chat_answer.get("actions",[]))
+      chat_results=execute_actions(chat_actions,"single-agent-chat-qwen",allow_chat=True) if chat_actions else []
+      sent=next((x for x in chat_results if x.get("op")=="chat.send" and x.get("status")=="ok" and readback_action(x).get("verified")),None)
+      log("CHAT_QWEN_DONE elapsed_ms="+str(elapsed_ms)+" actions="+str(len(chat_actions))+" verified="+str(bool(sent))+" pending="+str(len(chat_pending)))
+      if not sent: log("CHAT_QWEN_NO_REPLY reason=model_no_verified_chat_send")
+     except Exception as chat_error:
+      log("CHAT_QWEN_ERROR elapsed_ms="+str(elapsed_ms)+" error="+type(chat_error).__name__+": "+str(chat_error)[:300])
+     chat_future=None; chat_batch=[]
     if time.monotonic()-last_server_check>=SERVER_CHECK_SECONDS:
      server_payload=server_state(); last_server_check=time.monotonic()
     if inference_future is not None and inference_future.done():
@@ -1596,9 +1623,6 @@ def main():
        actions=reject_goal_misaligned_builds(actions,memory,"single-agent")
        actions=reject_goal_misaligned_actions(actions,memory,"single-agent")
        actions=reject_out_of_bounds_actions(actions,"single-agent")
-      if chat_inbox and not context.get("chat"):
-       deferred=len(actions); actions=[]
-       log("GAMEPLAY_ACTIONS_DEFERRED_FOR_INCOMING_CHAT count="+str(deferred))
       agent_present=any(is_agent_player(p) for p in context["players"].get("players",[]))
       action_results=execute_actions(actions,"single-agent",allow_chat=bool(context.get("chat")),allow_build=agent_present,allow_player=agent_present,core_locations=context.get("coreLocations",[]))
       memory["lastActionResults"]=[{"op":x.get("op"),"status":x.get("status"),"verified":x.get("verified"),"response":compact_value(x.get("response",{}),500),"readback":compact_value(x.get("readback",{}),400)} for x in action_results[-2:] if isinstance(x,dict)]
@@ -1606,15 +1630,6 @@ def main():
        memory["lastProgressFallbackAt"]=time.time()
        log("PROGRESS_COOLDOWN_STARTED reason=verified_world_build_readback seconds=30")
       worker_reports=0
-      if context.get("chat"):
-       sent=next((x for x in action_results if x.get("op")=="chat.send" and x.get("status")=="ok" and readback_action(x).get("verified")),None)
-       if not sent:
-        fallback=fast_chat_reply(context.get("chat",[]))
-        if fallback:
-         retry=execute_actions([{"op":"chat.send","payload":{"message":fallback}}],"single-agent-chat-fast-reply",allow_chat=True)
-         log("SINGLE_AGENT_CHAT_FAST_REPLY verified="+str(any(x.get("op")=="chat.send" and x.get("status")=="ok" and readback_action(x).get("verified") for x in retry)))
-        else:
-         log("SINGLE_AGENT_CHAT_NO_REPLY model_produced_no_valid_chat_action")
       event_count=int(context.get("_pendingEventCount",0))
       for processed_event in context.get("_pendingEventSnapshot",[]):
        try: memory["pendingEvents"].remove(processed_event)
@@ -1631,7 +1646,7 @@ def main():
       log("SINGLE_AGENT_CYCLE_DONE turn="+str(memory["turn"])+" idle="+str(idle)+" events="+str(len(context["events"]))+" chat="+str(len(context["chat"]))+" players="+str(len(context["players"].get("players",[])))+" actions="+str(min(4,len(actions)))+" worker_reports="+str(worker_reports))
      except Exception as e:
       log("INFERENCE_ERROR "+type(e).__name__+": "+str(e)[:400])
-     inference_future=None; pending_context=None; force_main=bool(chat_inbox)
+     inference_future=None; pending_context=None; force_main=False
     if inference_future is None and (force_main or time.monotonic()-last_state>=SUMMARY_SECONDS):
      rows=tty(['raw resources.core {}','raw resources.all {}','raw player.list {}','raw plan.list {}','raw world.info {}'])
      last_state_payload={str(x.get("op")):x.get("payload",{}) for x in rows if x.get("status")=="ok"}
@@ -1672,12 +1687,12 @@ def main():
       "buildCapability":{"available":bool(last_state_payload.get("build.queue.status")) and not bool(last_state_payload.get("build.queue.status.error")),"buildingSpeed":(last_state_payload.get("build.queue.status",{}) or {}).get("buildingSpeed",0),"updateBuilding":(last_state_payload.get("build.queue.status",{}) or {}).get("updateBuilding",False),"error":last_state_payload.get("build.queue.status.error",{})},
       "actionErrors":[{"op":e.get("op"),"code":(e.get("error") or {}).get("code"),"message":str((e.get("error") or {}).get("message", ""))[:180],"localReason":str(e.get("localReason") or "")[:240],"payload":e.get("payload",{})} for e in load_json(FEEDBACK_FILE,{"actionErrors":[]}).get("actionErrors",[])[-3:] if isinstance(e,dict)],
       "recentScans":compact_value(load_json(FEEDBACK_FILE,{"recentScans":[]}).get("recentScans",[])[-5:],650),
-      "chat":chat_inbox[-8:],
+      "chat":[],
       "servers":compact_value(server_payload,250),
       "memory":{"summary":str(memory.get("summary",""))[:300],"openTasks":memory.get("openTasks",[])[:3],"nextStep":str(memory.get("nextStep",""))[:120],"lastReason":str(memory.get("lastReason",""))[:150],"blockedGoal":compact_value(memory.get("blockedGoal",{}),180),"lastActions":memory.get("lastActions",[])[:1],"turn":memory.get("turn",0)}
      }
-     chat_count=len(context["chat"])
-     has_new_input=bool(context["events"]) or bool(context["chat"]) or bool(force_main)
+     chat_count=0
+     has_new_input=bool(context["events"]) or bool(force_main)
      last_fallback=float(memory.get("lastProgressFallbackAt",0) or 0)
      cooldown_remaining=max(0.0,30.0-(time.time()-last_fallback)) if last_fallback else 0.0
      should_infer=inference_due(initial_inference_pending,force_main,context["events"],context["chat"],cooldown_remaining)
@@ -1686,7 +1701,6 @@ def main():
        metric_add("blocked")
        log("INFERENCE_WAIT_COOLDOWN remaining_s="+str(round(cooldown_remaining,1))+" reason=no_new_events_or_chat")
       else:
-       chat_inbox.clear()
        inference_future=inference_executor.submit(infer,context)
        pending_context=context; force_main=False; initial_inference_pending=False
        if memory.get("plannedTask"):

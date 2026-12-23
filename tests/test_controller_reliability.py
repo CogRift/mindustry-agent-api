@@ -110,13 +110,18 @@ class ControllerReliabilityTests(unittest.TestCase):
         from pathlib import Path
         source = Path(controller.__file__).read_text(encoding="utf-8")
         main_source = source[source.index("def main():"):source.index('if __name__==')]
-        self.assertIn("ThreadPoolExecutor(max_workers=1)", main_source)
+        self.assertIn("ThreadPoolExecutor(max_workers=1,thread_name_prefix=\"mlogly-gameplay\")", main_source)
         self.assertNotIn("worker_futures", source)
+        self.assertIn("chat_pending[-8:]", source)
+        self.assertIn("CHAT_QWEN_DONE", source)
+        self.assertIn("CHAT_QWEN_HTTP_SUBMITTED", source)
+        self.assertNotIn("try_fast_chat_reply(new_feed_chat)", source)
+        self.assertLess(source.index("chat_future=chat_executor.submit(infer,chat_context"), source.index("if time.monotonic()-last_server_check>=SERVER_CHECK_SECONDS"))
         self.assertNotIn("chat_futures", source)
         self.assertNotIn("worker.list", main_source)
         self.assertNotIn("planner_future", main_source)
         self.assertNotIn("planner_executor", main_source)
-        self.assertIn("chat_inbox[-8:]", main_source)
+        self.assertIn("chat_pending[-8:]", main_source)
         self.assertNotIn("payload exactly {x,y,radius}", controller.SYSTEM)
         self.assertIn("Never issue raw tile/radius scans", controller.SYSTEM)
         self.assertIn("game.autodrill", controller.SYSTEM)
@@ -124,9 +129,9 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertIn("SINGLE_AGENT_CYCLE_SUBMITTED", source)
         self.assertNotIn("CHAT_FAST_ACK", source)
         self.assertNotIn("Принял сообщение", controller.SYSTEM + source)
-        self.assertIn("SINGLE_AGENT_CHAT_NO_REPLY", source)
-        self.assertIn("force_main=bool(chat_inbox)", source)
-        self.assertIn("GAMEPLAY_ACTIONS_DEFERRED_FOR_INCOMING_CHAT", source)
+        self.assertIn("CHAT_QWEN_NO_REPLY", source)
+        self.assertIn("CHAT_QWEN_SUBMITTED", source)
+        self.assertNotIn("GAMEPLAY_ACTIONS_DEFERRED_FOR_INCOMING_CHAT", source)
         allowed = controller.OUTPUT_SCHEMA["properties"]["actions"]["items"]["properties"]["op"]["enum"]
         self.assertIn("chat.send", allowed)
         self.assertNotIn("workerReports", controller.OUTPUT_SCHEMA["properties"])
@@ -749,11 +754,11 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertTrue(all(x["error"]["code"] == "TEST_MUTATION_DISABLED" for x in result))
         self.assertEqual(calls, [])
 
-    def test_chat_and_gameplay_share_one_serial_agent_loop(self):
+    def test_chat_and_gameplay_have_independent_inference_executors(self):
         import inspect
         source = inspect.getsource(controller.main)
-        self.assertIn("ThreadPoolExecutor(max_workers=1)", source)
-        self.assertIn("chat_inbox[-8:]", source)
+        self.assertIn("ThreadPoolExecutor(max_workers=1,thread_name_prefix=\"mlogly-gameplay\")", source)
+        self.assertIn("ThreadPoolExecutor(max_workers=1,thread_name_prefix=\"mlogly-chat\")", source)
         self.assertIn("SINGLE_AGENT_CYCLE_SUBMITTED", source)
         self.assertNotIn("chat_futures", source)
         self.assertNotIn("worker_futures", source)
