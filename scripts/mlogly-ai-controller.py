@@ -11,8 +11,9 @@ MODEL_ALLOWED=ALLOWED-{"world.query.blocksInRadiusNext","worker.register","worke
 MAX_SCAN_PAGES=32
 SCAN_BUDGET_WINDOW=60.0; SCAN_BUDGET_RATIO=0.30; SCAN_DURATION_SAMPLES=[]; SCAN_BUDGET_LOCK=threading.RLock(); ACTIVE_POSSESSIONS={}
 CHAT_SEEN=set()
-SYSTEM='''Mindustry chat markup: a tag like [red] or [#ff8800] changes the color of all following text; [] resets to the default color. Chat messages include raw text plus parsed textSegments with each segment color. Treat color as presentation metadata, not literal words. Primary goal: independently find and execute safe useful Mindustry work every cycle. Inspect live events, core resources, player, ore, unexplored terrain, defenses, plans, build queue and worker findings. You are an action-taking persistent agent, not a narrator. Return compact JSON only: {"memory":"durable state and next step, <=180 chars","actions":[{"op":"exact operation ID","payload":{}}],"workerReports":[{"id":"exact runnable worker id","status":"short status","detail":"<=220 chars"}]}. Use only observed facts and exact operation IDs from the allowlist appended below. NEVER invent operation names: workers.runnable is context data, NOT an operation; worker.find and worker.runnable do not exist. Worker state and runnable IDs are already supplied in context: do not call worker.list. The controller handles worker.report; never emit it as an action. For exploration use world.query.blocksInRadius with radius <=20; the controller automatically consumes returned cursors and attaches an ore summary to the worker report. Do not issue blocksInRadiusNext directly. Do not query radius above 20 in one request. Cover wider areas with multiple radius-20 sectors; the controller automatically reads up to 32 pages per query. If one task is blocked, select another safe inspection or exploration task. If the configured local agent player is absent, never submit build.queue.add, plan.restore or player.moveTo. For explicit player movement requests use player.moveTo with playerId equal to the configured agent player id; mode to requires target {x,y}, mode stop halts movement. The API controls only the local client player, so never target another player. In survival, construction must use build.queue.add, only for verified safe allied positions; max 8 blocks per build action. When a player sends a chat message, answer briefly in chat with chat.send using payload {"message":"..."}; never use payload.text. Do not set playerId: private chat requires unavailable server-side player access. Reply publicly or in team chat only when appropriate; for a greeting, greet back. Do not spam unsolicited chat. Use the Mindustry gameplay toolkit: unit.list to inspect allied units; unit.command to order allied commandable units to move/attack/patrol/follow/stop/mine; player.moveTo to move the configured local player; player.possess/unpossess only for explicit user-directed unit control, never routine worker movement; unit.control only when a player currently possesses that unit. Verify with unit.getState/player.list after commands. Never command enemy units. Never use admin/server lifecycle, edit processor source, or directly mutate world tiles. Do not manage worker lifecycle or duplicate persistent workers; worker inspection is supplied by the controller. Do not delete plans. Return reports only for exact IDs in context workers.runnable. Never report waiting/completed while safe exploration remains. Ignore resources and NOT_COLLECTED metadata as actionable events. Use plans and building queue state when supplied. Prefer a verified useful plan.activate or build.queue.add action over repeating read-only scans. Use recentScans.oreSamples as exact candidate ore tiles. A tile with teamId=-1 and block=air is an unowned empty tile, not an enemy structure; verify it with world.query.tile and check the full footprint before queueing. Never require empty ore tiles to have teamId equal to the player team. A read-only query is for resolving a missing fact, not a completed task. Never repeat a recent scan center; use recentScans to choose a new sector. If actionErrors is non-empty, read the attached exact API error and operation payload schema, correct the payload, and retry once when safe. If no safe operation is warranted, actions must be empty and memory must state the measured blocker.'''
+SYSTEM='''Mindustry chat markup: a tag like [red] or [#ff8800] changes the color of all following text; [] resets to the default color. Chat messages include raw text plus parsed textSegments with each segment color. Treat color as presentation metadata, not literal words. Primary goal: independently find and execute safe useful Mindustry work every cycle. Inspect live events, core resources, player, ore, unexplored terrain, defenses, plans, build queue and worker findings. You are an action-taking persistent agent, not a narrator. Return compact JSON only: {"memory":"durable state and next step, <=180 chars","actions":[{"op":"exact operation ID","payload":{}}],"workerReports":[{"id":"exact runnable worker id","status":"short status","detail":"<=220 chars"}]}. Use only observed facts and exact operation IDs from the allowlist appended below. NEVER invent operation names: workers.runnable is context data, NOT an operation; worker.find and worker.runnable do not exist. Worker state and runnable IDs are already supplied in context: do not call worker.list. The controller handles worker.report; never emit it as an action. For exploration use world.query.blocksInRadius with radius <=20; the controller automatically consumes returned cursors and attaches an ore summary to the worker report. Do not issue blocksInRadiusNext directly. Do not query radius above 20 in one request. Cover wider areas with multiple radius-20 sectors; the controller automatically reads up to 32 pages per query. If one task is blocked, select another safe inspection or exploration task. If the configured local agent player is absent, never submit build.queue.add, plan.restore or player.moveTo. For explicit player movement requests use player.moveTo with playerId equal to the configured agent player id; mode to requires target {x,y}, mode stop halts movement. The API controls only the local client player, so never target another player. In survival, construction must use build.queue.add, only for verified safe allied positions; max 8 blocks per build action. When a player sends a chat message, answer briefly in chat with chat.send using payload {"message":"..."}; never use payload.text. Do not set playerId: private chat requires unavailable server-side player access. Reply publicly or in team chat only when appropriate; for a greeting, greet back. Do not spam unsolicited chat. Use the Mindustry gameplay toolkit: unit.list to inspect allied units; unit.command to order allied commandable units to move/attack/patrol/follow/stop/mine; player.moveTo to move the configured local player; Routine workers must never use player.possess/unpossess; use player.moveTo. Possession is not a routine movement primitive on this multiplayer server. unit.control only when a player currently possesses that unit. Verify with unit.getState/player.list after commands. Never command enemy units. Never use admin/server lifecycle, edit processor source, or directly mutate world tiles. Do not manage worker lifecycle or duplicate persistent workers; worker inspection is supplied by the controller. Do not delete plans. Return reports only for exact IDs in context workers.runnable. Never report waiting/completed while safe exploration remains. Ignore resources and NOT_COLLECTED metadata as actionable events. Use plans and building queue state when supplied. Prefer a verified useful plan.activate or build.queue.add action over repeating read-only scans. Use recentScans.oreSamples as exact candidate ore tiles. A tile with teamId=-1 and block=air is an unowned empty tile, not an enemy structure; verify it with world.query.tile and check the full footprint before queueing. Never require empty ore tiles to have teamId equal to the player team. A read-only query is for resolving a missing fact, not a completed task. Never repeat a recent scan center; use recentScans to choose a new sector. If actionErrors is non-empty, read the attached exact API error and operation payload schema, correct the payload, and retry once when safe. If no safe operation is warranted, actions must be empty and memory must state the measured blocker.'''
 SYSTEM += "\nExact allowed operation IDs (no aliases): " + ", ".join(sorted(MODEL_ALLOWED))
+WORKER_SYSTEM = """You are one Mlogly gameplay execution worker. Return compact JSON only with memory, actions, and workerReports. Choose one concrete mutating gameplay action, not a scan-only task. Use only observed IDs, coordinates, resources and operation IDs. Routine workers must never use player.possess or player.unpossess. Movement: player.moveTo payload {playerId,mode:'to',target:{x,y}}. Construction: build.queue.add payload {plans:[{x,y,type,rotation?}],mode:'append'} only after checking the complete footprint and core resources; never duplicate an existing block. The controller performs independent world readback after every mutation. Never report completed without a mutating action and verified readback. If build.queue.add returns PLAYER_NOT_BUILDER, report blocked with the exact code; do not retry or scan. Never send chat from a worker. Allowed worker operations: player.moveTo, build.queue.add, world.query.tile, world.query.blocksInRect, world.query.blocksInRadius, build.queue.list, build.queue.status, plan.list, resources.core, unit.list, unit.getState."""
 
 OUTPUT_SCHEMA={
  "type":"object",
@@ -199,7 +200,6 @@ def compact_inference_context(context):
   "activeWorker":{"id":str(active.get("id","")),"task":str(active.get("task",""))[:360]} if isinstance(active,dict) else {},
   "coreWorldLocations":context.get("coreWorldLocations",[])[:24] if isinstance(context.get("coreWorldLocations",[]),list) else [],
   "agentPlayer":{k:context.get("agentPlayer",{}).get(k) for k in ("id","team","x","y","unitId")} if isinstance(context.get("agentPlayer"),dict) else {},
-  "exploreUnit":compact_value(context.get("exploreUnit",{}),500),
   "exploreTarget":context.get("exploreTarget",{}) if isinstance(context.get("exploreTarget",{}),dict) else {},
   "coreLocations":[{k:c.get(k) for k in ("x","y","teamId")} for c in context.get("coreLocations",[])[:24] if isinstance(c,dict)] if isinstance(context.get("coreLocations",[]),list) else [],
   "resources":compact_value(context.get("resources",{}),350),
@@ -423,7 +423,18 @@ def execute_actions(actions, label, allow_chat=False, allow_build=False, allow_p
  executed=[]; chat_action_seen=False
  for action in actions[:8]:
   if not isinstance(action,dict): continue
-  op=action.get("op"); data=normalize_action_payload(op,action.get("payload",{}),chat_recipient_id)
+  op=action.get("op")
+  if label.startswith("test") and op in {"chat.send","chat.sendServer","build.queue.add","plan.activate","plan.save","plan.restore","plan.delete","player.moveTo","player.possess","player.unpossess","unit.command","unit.control","unit.controlMultiple","world.edit.commit","world.place.line","world.place.square","world.place.circle"}:
+   error={"code":"TEST_MUTATION_DISABLED","message":"Live mutations from test-labelled actions are disabled."}
+   executed.append({"op":op,"status":"error","error":error}); log("REJECT "+label+" test-labelled mutation disabled op="+str(op)); continue
+  data=normalize_action_payload(op,action.get("payload",{}),chat_recipient_id)
+  if op=="plan.activate" and isinstance(data,dict) and isinstance(data.get("name"),str):
+   plans=tty(['raw plan.list {}']); current=plans[0].get("payload",{}).get("plans",[]) if plans and plans[0].get("status")=="ok" else []
+   active=next((x for x in current if x.get("name")==data["name"] and x.get("active") is True),None)
+   if active:
+    executed.append({"op":op,"payload":data,"status":"ok","response":{"active":True,"noOp":True},"readback":{"kind":"plan-active","verified":True},"verified":True,"stateChanged":False})
+    log("ACTION_SKIPPED plan.activate already_active name="+data["name"])
+    continue
   if op=="chat.send":
    if chat_action_seen:
     log("REJECT "+label+" duplicate chat.send in one incoming-message cycle"); continue
@@ -497,18 +508,36 @@ def execute_actions(actions, label, allow_chat=False, allow_build=False, allow_p
   if status=="ok":
    clear_action_error(op)
    if op=="build.queue.add":
-    qr=tty(["raw build.queue.list {}"]); qp=qr[0].get("payload",{}) if qr and qr[0].get("status")=="ok" else {}; queued=qp.get("plans",[]) if isinstance(qp,dict) else []
-    matched=[any(isinstance(q,dict) and q.get("x")==b.get("x") and q.get("y")==b.get("y") and q.get("type")==b.get("type") for q in queued) for b in data.get("plans",[])]
-    tiles=[]
-    for b in data.get("plans",[])[:8]:
-     tr=tty(["raw world.query.tile "+json.dumps({"x":b["x"],"y":b["y"]},separators=(",",":"))]); tp=tr[0].get("payload",{}) if tr and tr[0].get("status")=="ok" else {}; tiles.append({"x":b["x"],"y":b["y"],"type":tp.get("type"),"team":tp.get("team")})
-    entry["readback"]={"queueTotal":qp.get("total"),"matched":matched,"tiles":tiles}; entry["verified"]=bool(matched) and all(matched[i] or tiles[i].get("type")==data["plans"][i].get("type") for i in range(len(matched)))
+    agent_rows=tty(["raw player.list {}"]); agent_players=agent_rows[0].get("payload",{}).get("players",[]) if agent_rows and agent_rows[0].get("status")=="ok" else []
+    agent_player=next((p for p in agent_players if is_agent_player(p)),None); agent_team=agent_player.get("team") if isinstance(agent_player,dict) else None
+    readback={"queueTotal":0,"matched":[],"tiles":[]}; verified=False
+    for attempt in range(12):
+     qr=tty(["raw build.queue.list {}"]); qp=qr[0].get("payload",{}) if qr and qr[0].get("status")=="ok" else {}; queued=qp.get("plans",[]) if isinstance(qp,dict) else []
+     matched=[any(isinstance(q,dict) and q.get("x")==b.get("x") and q.get("y")==b.get("y") and q.get("type")==b.get("type") for q in queued) for b in data.get("plans",[])]
+     tiles=[]
+     for b in data.get("plans",[])[:8]:
+      tr=tty(["raw world.query.tile "+json.dumps({"x":b["x"],"y":b["y"]},separators=(",",":"))]); tp=tr[0].get("payload",{}) if tr and tr[0].get("status")=="ok" else {}; tiles.append({"x":b["x"],"y":b["y"],"type":tp.get("type"),"team":tp.get("team")})
+     built=[tiles[i].get("type")==data["plans"][i].get("type") and (agent_team is None or tiles[i].get("team")==agent_team) for i in range(min(len(tiles),len(data.get("plans",[]))))]
+     verified=bool(matched) and all(matched[i] or built[i] for i in range(len(matched)))
+     readback={"queueTotal":qp.get("total"),"matched":matched,"tiles":tiles,"attempt":attempt+1,"builtForAgentTeam":built}
+     if verified: break
+     if attempt<11: time.sleep(1)
+    entry["readback"]=readback; entry["verified"]=verified; entry["stateChanged"]=bool(verified)
    elif op=="unit.command":
     time.sleep(1.5); after=[]
     for old in before_states:
      uid=old.get("id"); ar=tty(["raw unit.getState "+json.dumps({"id":uid},separators=(",",":"))]); v=ar[0].get("payload",{}) if ar and ar[0].get("status")=="ok" else {}; delta=round(((v.get("x",0)-old.get("x",0))**2+(v.get("y",0)-old.get("y",0))**2)**0.5,2) if v else 0
-     after.append({"id":uid,"command":v.get("command"),"target":v.get("target"),"delta":delta})
-    entry["readback"]={"before":[{k:v.get(k) for k in ("id","team","x","y")} for v in before_states],"after":after}; entry["verified"]=bool(after) and all(x.get("command")==data.get("command") for x in after) and any(x.get("delta",0)>0.25 for x in after)
+     after.append({"id":uid,"command":v.get("command"),"target":v.get("target"),"targetId":v.get("targetId"),"commandQueueLength":v.get("commandQueueLength"),"delta":delta})
+    requested=data.get("command"); expected={"follow":"assist","attack":"move","stop":"move","patrol":"patrol"}.get(requested,requested)
+    command_ok=bool(after) and all(x.get("command")==expected for x in after)
+    target_ok=True
+    if requested=="follow": target_ok=all(x.get("targetId")==data.get("followId") for x in after)
+    elif isinstance(data.get("target"),dict):
+     tx=data["target"].get("x"); ty=data["target"].get("y")
+     target_ok=all(isinstance(x.get("target"),dict) and isinstance(tx,(int,float)) and isinstance(ty,(int,float)) and abs(float(x["target"].get("x",0))-float(tx))<2 and abs(float(x["target"].get("y",0))-float(ty))<2 for x in after)
+    moved=any(x.get("delta",0)>0.25 for x in after)
+    state_changed=any(x.get("command")!=old.get("command") or x.get("target")!=old.get("target") or x.get("targetId")!=old.get("targetId") for x,old in zip(after,before_states))
+    entry["readback"]={"before":[{k:v.get(k) for k in ("id","team","x","y","command","target","targetId")} for v in before_states],"after":after,"commandVerified":command_ok,"targetVerified":target_ok,"movementVerified":moved}; entry["verified"]=bool(command_ok and target_ok and (moved or state_changed))
    elif op=="player.moveTo":
     time.sleep(2); ar=tty(["raw player.get "+json.dumps({"id":data.get("playerId")},separators=(",",":"))]); v=ar[0].get("payload",{}) if ar and ar[0].get("status")=="ok" else {}; old=before_states[0] if before_states else {}; dx=v.get("x",0)-old.get("x",0) if v and old else 0; dy=v.get("y",0)-old.get("y",0) if v and old else 0
     response=entry.get("response",{}) if isinstance(entry.get("response"),dict) else {}
@@ -522,7 +551,7 @@ def execute_actions(actions, label, allow_chat=False, allow_build=False, allow_p
      approaching=after_distance<before_distance
     entry["readback"]={"before":{"x":old.get("x"),"y":old.get("y")},"after":{"x":v.get("x"),"y":v.get("y")},"delta":{"x":round(dx,2),"y":round(dy,2)},"target":{"x":tx,"y":ty},"distanceBefore":before_distance,"distanceAfter":after_distance,"approachingTarget":approaching}
     entry["verified"]=bool(moved and (approaching is not False))
-  if status=="ok" and op in ("player.possess","player.moveTo","player.unpossess"):
+  if status=="ok" and op in ("player.possess","player.moveTo","player.unpossess","plan.activate"):
    if op=="player.possess":
     pid=data.get("playerId"); previous=before_states[0].get("unitId") if before_states else None
     if isinstance(pid,int) and isinstance(previous,int) and pid not in ACTIVE_POSSESSIONS: ACTIVE_POSSESSIONS[pid]=previous
@@ -604,6 +633,10 @@ def readback_action(entry):
   target=payload.get("target")
   ok=bool(target) and bool(states) and all(isinstance(st.get("target"),dict) and abs(float(st["target"].get("x",1e9))-float(target.get("x",-1e9)))<=2 and abs(float(st["target"].get("y",1e9))-float(target.get("y",-1e9)))<=2 for st in states)
   return {"kind":"unit-state","states":states,"targetApplied":ok,"verified":ok}
+ if op=="plan.activate":
+  name=payload.get("name"); rows=tty(['raw plan.list {}']); plans=rows[0].get("payload",{}).get("plans",[]) if rows and rows[0].get("status")=="ok" else []
+  plan=next((x for x in plans if x.get("name")==name),{})
+  return {"kind":"plan-activation","plan":plan,"verified":bool(plan.get("active") is True)}
  if op=="player.possess":
   pid=payload.get("playerId"); target_id=payload.get("targetId"); time.sleep(0.75)
   rows=tty(['raw player.get '+json.dumps({"id":pid},separators=(",",":"))]); player=rows[0].get("payload",{}) if rows else {}
@@ -655,27 +688,49 @@ def choose_production_build(context):
  queued=queue.get("plans",[]) if isinstance(queue,dict) else []
  cores=[c for c in context.get("coreLocations",[]) if isinstance(c,dict) and c.get("teamId")==team]
  scans=context.get("recentScans",[])
- for scan in reversed(scans if isinstance(scans,list) else []):
+ try:
+  with open(FEEDBACK_FILE,"r",encoding="utf-8") as fh: persisted_scans=json.load(fh).get("recentScans",[])
+ except Exception: persisted_scans=[]
+ scans=(scans if isinstance(scans,list) else [])+(persisted_scans if isinstance(persisted_scans,list) else [])
+ for scan in reversed(scans):
   samples=scan.get("oreSamples",{}) if isinstance(scan,dict) else {}
   for ore in ("lead","copper","titanium","coal"):
    for sample in samples.get(ore,[]) if isinstance(samples,dict) and isinstance(samples.get(ore),list) else []:
     if not isinstance(sample,dict) or sample.get("block")!="air" or sample.get("oreItem")!=ore: continue
     x=sample.get("x"); y=sample.get("y")
     if not isinstance(x,int) or not isinstance(y,int) or sample.get("teamId") not in (-1,team): continue
-    if cores and min((x-c["x"])**2+(y-c["y"])**2 for c in cores)>10000: continue
     if any(isinstance(q,dict) and abs(int(q.get("x",-99999))-x)<2 and abs(int(q.get("y",-99999))-y)<2 for q in queued): continue
     rows=tty(['raw world.query.blocksInRect '+json.dumps({"start":{"x":x,"y":y},"end":{"x":x+1,"y":y+1}},separators=(",",":"))])
     payload=rows[0].get("payload",{}) if rows else {}
     blocks=payload.get("blocks",[]) if isinstance(payload,dict) else []
     if len(blocks)!=4 or payload.get("hasMore"): continue
     if not all(isinstance(b,dict) and b.get("type")=="air" and b.get("oreItem")==ore and b.get("team")==-1 for b in blocks): continue
+    near_rows=tty(["raw world.query.blocksInRect "+json.dumps({"start":{"x":max(0,x-3),"y":max(0,y-3)},"end":{"x":x+4,"y":y+4}},separators=(",",":"))])
+    near_payload=near_rows[0].get("payload",{}) if near_rows else {}; near_blocks=near_payload.get("blocks",[]) if isinstance(near_payload,dict) else []
+    if near_payload.get("hasMore") or any(isinstance(b,dict) and b.get("type")=="mechanical-drill" and b.get("team")==team for b in near_blocks): continue
+    log("WORKER_PLAN_SELECTED worker=surge-production action=build.queue.add type=mechanical-drill ore="+ore+" x="+str(x)+" y="+str(y))
     return {"x":x,"y":y,"type":"mechanical-drill","ore":ore}
+ log("WORKER_PLAN_BLOCKED worker=surge-production reason=no_verified_empty_ore_footprint")
  return None
 
 def run_worker(worker, context):
  worker_id=str(worker.get("id","")); task=str(worker.get("task",""))
  if not worker_id or not task: return
- worker_context=dict(context)
+ worker_context={"coreLocations":context.get("coreLocations",[]),"buildCapability":context.get("buildCapability",{}),"goal":context.get("goal","")}
+ agent_players=[x for x in context.get("players",{}).get("players",[]) if is_agent_player(x)]
+ worker_context["players"]={"players":agent_players[:1]}
+ worker_context["events"]=context.get("events",[])[-3:]
+ worker_context["workerFindings"]=compact_value(context.get("workerFindings",[])[-3:],500)
+ worker_context["recentScans"]=compact_value(context.get("recentScans",[])[-4:],600)
+ worker_context["actionErrors"]=[{"op":e.get("op"),"code":(e.get("error") or {}).get("code"),"message":(e.get("error") or {}).get("message"),"localReason":e.get("localReason")} for e in context.get("actionErrors",[])[-2:] if isinstance(e,dict)]
+ worker_context["resources"]=compact_value(context.get("resources",{}),350)
+ worker_context["plans"]=compact_value(context.get("plans",{}),300)
+ worker_context["building"]=compact_value(context.get("building",{}),300)
+ worker_context["workers"]={"runnable":[{"id":worker_id,"task":task,"priority":worker.get("priority")} ]}
+ worker_context["chat"]=[]
+ worker_context["servers"]={}
+ memory_context=context.get("memory",{}) if isinstance(context.get("memory"),dict) else {}
+ worker_context["memory"]={"summary":str(memory_context.get("summary",""))[:220],"nextStep":str(memory_context.get("nextStep",""))[:100],"lastReason":str(memory_context.get("lastReason",""))[:120],"turn":memory_context.get("turn",0)}
  worker_context["activeWorker"]={"id":worker_id,"task":task,"priority":worker.get("priority"),"persistent":worker.get("persistent")}
  worker_context["coreWorldLocations"]=[{"tileX":c.get("x"),"tileY":c.get("y"),"x":int(c["x"])*8+4,"y":int(c["y"])*8+4} for c in context.get("coreLocations",[]) if isinstance(c,dict) and isinstance(c.get("x"),int) and isinstance(c.get("y"),int)]
  if worker_id=="surge-production":
@@ -688,22 +743,13 @@ def run_worker(worker, context):
   agent_player=next((p for p in context.get("players",{}).get("players",[]) if is_agent_player(p)),None)
   if isinstance(agent_player,dict):
    worker_context["agentPlayer"]=agent_player
-   builder_rows=tty(["raw unit.list "+json.dumps({"team":agent_player.get("team")},separators=(",",":"))])
-   builder_units=builder_rows[0].get("payload",{}).get("units",[]) if builder_rows else []
-   restore_builder=next((u for u in builder_units if isinstance(u,dict) and u.get("type") in ("mono","poly","mega") and u.get("controller")=="CommandAI" and isinstance(u.get("id"),int) and u.get("id")!=agent_player.get("unitId")),None)
-   if restore_builder: worker_context["restoreBuilder"]={"id":restore_builder.get("id"),"type":restore_builder.get("type"),"team":restore_builder.get("team")}
-   rows=tty(["raw unit.list "+json.dumps({"team":agent_player.get("team"),"radius":96,"x":agent_player.get("x"),"y":agent_player.get("y")},separators=(",",":"))]); units=rows[0].get("payload",{}).get("units",[]) if rows else []
-   restore_id=worker_context.get("restoreBuilder",{}).get("id")
-   idle=[u for u in units if isinstance(u,dict) and u.get("team")==agent_player.get("team") and u.get("id") not in (agent_player.get("unitId"),restore_id) and u.get("controller")=="CommandAI" and u.get("target") is None]
-   idle.sort(key=lambda u:(float(u.get("x",0))-float(agent_player.get("x",0)))**2+(float(u.get("y",0))-float(agent_player.get("y",0)))**2)
-   if idle: worker_context["exploreUnit"]=idle[0]
    own_cores=[c for c in context.get("coreLocations",[]) if isinstance(c,dict) and c.get("teamId")==agent_player.get("team") and isinstance(c.get("x"),int) and isinstance(c.get("y"),int)]
    core=min(own_cores,key=lambda c:(c["x"]*8+4-float(agent_player.get("x",0)))**2+(c["y"]*8+4-float(agent_player.get("y",0)))**2) if own_cores else None
    fresh=choose_fresh_scan_center(core,context.get("coreLocations",[])) if core else None
-   if fresh and idle:
-    unit=idle[0]; dx=fresh["x"]*8+4-float(unit.get("x",0)); dy=fresh["y"]*8+4-float(unit.get("y",0)); dist=max(1.0,(dx*dx+dy*dy)**0.5)
-    worker_context["exploreTarget"]={"x":int(float(unit.get("x",0))+dx/dist*64),"y":int(float(unit.get("y",0))+dy/dist*64)}
-  directive="Exploration is a unit movement job, not a scan. Use the supplied exploreUnit and short-range exploreTarget. First player.possess that same-team unit with local agentPlayer.id, then player.moveTo mode=to at exploreTarget. Do not send player.unpossess; the controller restores a live allied builder unit by player.possess and verifies that restoration. Move target is capped to a short step so the original unit remains in possession range. Never use unit.command: remote server overwrites its local target. Verify possession, coordinate delta, and restored original unit; no scan-only success. If either supplied object is missing, report a blocker."
+   if fresh:
+    dx=fresh["x"]*8+4-float(agent_player.get("x",0)); dy=fresh["y"]*8+4-float(agent_player.get("y",0)); dist=max(1.0,(dx*dx+dy*dy)**0.5)
+    worker_context["exploreTarget"]={"x":round(float(agent_player.get("x",0))+dx/dist*96),"y":round(float(agent_player.get("y",0))+dy/dist*96)}
+  directive="Exploration is a player-movement job, not a scan. Do not use unit.command or possession: remote CommandAI targets are overwritten and possession can replace the builder unit. Use player.moveTo with the supplied fresh-sector exploreTarget and live agentPlayer.id. The controller verifies coordinate delta and progress toward target. If target is missing, report a blocker; do not scan."
  elif worker_id=="defense-perimeter":
   agent_player=next((p for p in context.get("players",{}).get("players",[]) if is_agent_player(p)),None)
   if isinstance(agent_player,dict):
@@ -712,22 +758,26 @@ def run_worker(worker, context):
   directive="Defense perimeter: do not repeat scans without a fresh threat event. If a verified threat event exists, move the configured local player to its observed world position using player.moveTo. Otherwise make one short patrol move toward the supplied defenseTarget using player.moveTo. Do not use unit.command or player.possess/unpossess. Verify player.get position delta; no action means error, not success."
  else:
   directive="Choose one concrete safe world action. Read-only inspection alone is not task completion."
- system=SYSTEM+"\nDedicated worker "+worker_id+": "+directive+" Execute task: "+task+". Return JSON. Reports require action plus independent readback. Never report ok/completed for scans, waiting, or no-op. Use exact payload schemas."
+ system=WORKER_SYSTEM+"\nDedicated worker "+worker_id+": "+directive+" Execute task: "+task+". Reports require action plus independent readback. Never report ok/completed for scans, waiting, or no-op."
  try:
   answer=infer(worker_context,system)
   actions=answer.get("actions",[])
   if worker_id=="explore":
-   player=worker_context.get("agentPlayer",{}); unit=worker_context.get("exploreUnit",{}); target=worker_context.get("exploreTarget",{}); builder=worker_context.get("restoreBuilder",{})
-   actions=[{"op":"player.possess","payload":{"playerId":player.get("id"),"target":"unit","targetId":unit.get("id")}},
-            {"op":"player.moveTo","payload":{"playerId":player.get("id"),"mode":"to","target":target}}] if isinstance(player,dict) and isinstance(unit,dict) and isinstance(unit.get("id"),int) and isinstance(target,dict) and isinstance(target.get("x"),int) and isinstance(target.get("y"),int) and isinstance(builder,dict) and isinstance(builder.get("id"),int) else []
+   player=worker_context.get("agentPlayer",{}); target=worker_context.get("exploreTarget",{})
+   actions=[{"op":"player.moveTo","payload":{"playerId":player.get("id"),"mode":"to","target":target}}] if isinstance(player,dict) and isinstance(target,dict) and isinstance(target.get("x"),int) and isinstance(target.get("y"),int) else []
   elif worker_id=="defense-perimeter":
    player=worker_context.get("agentPlayer",{}); target=worker_context.get("defenseTarget",{})
    actions=[{"op":"player.moveTo","payload":{"playerId":player.get("id"),"mode":"to","target":target}}] if isinstance(player,dict) and isinstance(target,dict) and isinstance(target.get("x"),int) and isinstance(target.get("y"),int) else []
-  elif worker_id=="surge-production" and not any(isinstance(a,dict) and a.get("op")=="build.queue.add" for a in actions):
+  elif worker_id=="surge-production":
    candidate=choose_production_build(context)
    actions=[{"op":"build.queue.add","payload":{"plans":[{"x":candidate["x"],"y":candidate["y"],"type":candidate["type"]}],"mode":"append"}}] if candidate else []
   if worker_id in ("explore","defense-perimeter") and isinstance(actions,list):
-   actions=[a for a in actions if not (isinstance(a,dict) and a.get("op")=="player.unpossess")]
+   actions=[a for a in actions if not (isinstance(a,dict) and a.get("op") in ("player.possess","player.unpossess"))]
+  if not actions:
+   agent=worker_context.get("agentPlayer",{}); target=worker_context.get("exploreTarget" if worker_id=="explore" else "defenseTarget",{})
+   if isinstance(agent,dict) and isinstance(agent.get("id"),int) and isinstance(target,dict) and isinstance(target.get("x"),(int,float)) and isinstance(target.get("y"),(int,float)):
+    actions=[{"op":"player.moveTo","payload":{"playerId":agent["id"],"mode":"to","target":{"x":int(target["x"]),"y":int(target["y"])}}}]
+    log("WORKER_FALLBACK_MOVE id="+worker_id+" reason=model_returned_no_usable_action")
   results=execute_actions(actions,"worker:"+worker_id,
    allow_build=any(is_agent_player(p) for p in context.get("players",{}).get("players",[])),
    allow_player=any(is_agent_player(p) for p in context.get("players",{}).get("players",[])),
@@ -737,7 +787,7 @@ def run_worker(worker, context):
   for entry in results:
    row={"action":{"op":entry.get("op"),"payload":entry.get("payload",{})},"apiStatus":entry.get("status"),"apiResult":entry.get("response",{}),"error":entry.get("error",{})}
    if entry.get("status")=="ok" and entry.get("op") not in readonly:
-    rb=entry.get("readback") or readback_action(entry); row["readback"]=rb; row["stateChanged"]=bool(rb.get("verified"))
+    rb=entry.get("readback") or readback_action(entry); row["readback"]=rb; row["stateChanged"]=bool(entry.get("stateChanged",rb.get("verified")))
     if rb.get("verified"):
      verified=True
      movement_verified=movement_verified or entry.get("op")=="player.moveTo"
@@ -764,7 +814,7 @@ def run_worker(worker, context):
   if worker_id=="surge-production": verified=build_verified
   elif worker_id in ("explore","defense-perimeter"):
    possessed=possession_verified and isinstance(possessed_id,int) and isinstance(restore_id,int) and possessed_id!=restore_id
-   verified=unit_command_verified or (possessed and movement_verified and restore_verified) or (not isinstance(possessed_id,int) and movement_verified)
+   verified=unit_command_verified or (possessed and movement_verified and restore_verified) or (not possession_verified and movement_verified)
   if not results: audit.append({"error":"No action selected; task failed."})
   elif not verified: audit.append({"error":"Required world mutation was not confirmed by independent readback."})
   build_error=worker_context.get("buildCapability",{}).get("error",{}) if isinstance(worker_context.get("buildCapability"),dict) else {}
@@ -1039,7 +1089,7 @@ def main():
      state_rows=tty(["raw player.list {}","raw resources.core {}","raw unit.list {}"])
      state_map={str(x.get("op")):x.get("payload",{}) for x in state_rows if x.get("status")=="ok"}
      context={"goal":"Handle this single incoming player message immediately. Interpret Mindustry color tags: [color] applies until [] reset. Reply directly. Use gameplay operations for explicit, safe game requests.","chat":[message],"players":state_map.get("player.list",{}),"agentPlayer":next((p for p in state_map.get("player.list",{}).get("players",[]) if is_agent_player(p)),{}),"resources":compact_value(state_map.get("resources.core",{}),700),"units":compact_value(state_map.get("unit.list",{}),2200),"memory":{"summary":str(memory.get("summary",""))[:500],"openTasks":memory.get("openTasks",[])[:5],"lastReason":str(memory.get("lastReason",""))[:300]}}
-     chat_system=("You are the in-game Mindustry gameplay agent. Process exactly this one new message now; never wait to batch it. Always include one chat.send response with payload.message (never payload.text). Execute the requested safe gameplay action in the same response when possible. Available gameplay plugin operations: unit.list, unit.getState, unit.command, unit.control, unit.controlMultiple, player.moveTo, player.possess, player.unpossess, world.query.tile, world.query.blocksInRadius, resources.core, build.queue.add, plan.activate. Use only observed player/unit IDs and coordinates; command only allied units. [color] tags color following text; [] resets default. Return JSON with memory, actions, workerReports. Exact operations: chat.send, unit.list, unit.getState, unit.command, unit.control, unit.controlMultiple, player.moveTo, player.possess, player.unpossess, world.query.tile, world.query.blocksInRadius, resources.core, build.queue.add, plan.activate.")
+     chat_system=("You are the in-game Mindustry gameplay agent. Process exactly this one new message now; never wait to batch it. Always include one chat.send response with payload.message (never payload.text). Execute the requested safe gameplay action in the same response when possible. Available gameplay plugin operations: unit.list, unit.getState, unit.command, unit.control, unit.controlMultiple, player.moveTo, world.query.tile, world.query.blocksInRadius, resources.core, build.queue.add, plan.activate. Use only observed player/unit IDs and coordinates; command only allied units. [color] tags color following text; [] resets default. Return JSON with memory, actions, workerReports. Exact operations: chat.send, unit.list, unit.getState, unit.command, unit.control, unit.controlMultiple, player.moveTo, world.query.tile, world.query.blocksInRadius, resources.core, build.queue.add, plan.activate.")
      submitted_at=time.monotonic(); future=inference_executor.submit(infer,context,chat_system,160); chat_futures.append((future,context,submitted_at))
      log("CHAT_INFERENCE_SUBMITTED messages=1 immediate=true inflight="+str(len(chat_futures)))
     if inference_future is None and not chat_futures and not chat_inbox and (force_main or time.monotonic()-last_state>=SUMMARY_SECONDS):
@@ -1053,29 +1103,27 @@ def main():
        if queue_rows:
         if queue_rows[0].get("status")=="ok":
          qpayload=queue_rows[0].get("payload",{}); last_state_payload["build.queue.status"]=qpayload
-         speed=qpayload.get("buildingSpeed") if isinstance(qpayload,dict) else None
-         if not isinstance(speed,(int,float)) or speed<=0:
-          last_state_payload["build.queue.status.error"]={"code":"PLAYER_NOT_BUILDER","message":"Current player unit has no positive buildingSpeed; a builder-capable unit must be controlled before queueing construction."}
         else: last_state_payload["build.queue.status.error"]=queue_rows[0].get("error",{})
+     pending_for_context=[e for e in memory.get("pendingEvents",[]) if actionable_event(e)][:4]
      context={
-      "goal":"Execute one concrete gameplay task per cycle. Select a safe action, perform it, independently read back the world state, and report the action/payload, readback and measured state change. Scanning is only a prerequisite for choosing a target, never a completed task; deduplicate every scanned area and keep scan time under 30%. If construction is blocked by PLAYER_NOT_BUILDER, stop retrying and choose a verified movement/defense action. Never report success for empty actions, scans, or API ok without world readback.",
-      "events":[compact_event(x) for x in ([e for e in memory.get("pendingEvents",[]) if actionable_event(e)][-8:]+[e for e in event_payload.get("events",[])[-2:] if isinstance(e,dict) and e.get("status")!="NOT_COLLECTED"])],
+      "goal":"Execute one concrete gameplay task per cycle. Select a safe action, perform it, independently read back the world state, and report action/payload, readback and measured state change. Scanning is only a prerequisite, never a completed task; deduplicate areas and keep scan time under 30%. If construction is blocked by PLAYER_NOT_BUILDER, stop retrying and choose verified movement/defense. Never report success for empty actions or API ok without world readback.",
+      "events":[compact_event(x) for x in (pending_for_context+[e for e in event_payload.get("events",[])[-1:] if isinstance(e,dict) and e.get("status")!="NOT_COLLECTED"])],
       "snapshot":[],
-      "_pendingEventCount":len(memory.get("pendingEvents",[])),
+      "_pendingEventCount":len(pending_for_context),
       "_immediate_followup":bool(force_main),
-      "resources":compact_value(last_state_payload.get("resources.core",{}),700),
+      "resources":compact_value(last_state_payload.get("resources.core",{}),500),
       "coreLocations":[{"x":c.get("x"),"y":c.get("y"),"teamId":c.get("teamId")} for c in last_state_payload.get("resources.all",{}).get("cores",[])[:24] if isinstance(c,dict) and c.get("teamId")==next((p.get("team") for p in last_state_payload.get("player.list",{}).get("players",[]) if is_agent_player(p)),None)],
-      "players":{"players":[{k:p.get(k) for k in ("id","name","team","x","y","health","dead","unitId")} for p in last_state_payload.get("player.list",{}).get("players",[])[:5]]},
+      "players":{"players":[{k:p.get(k) for k in ("id","name","team","x","y","health","dead","unitId")} for p in last_state_payload.get("player.list",{}).get("players",[])[:3]]},
       "workers":{"runnable":[{k:w.get(k) for k in ("id","task","priority","persistent")} for w in last_state_payload.get("worker.list",{}).get("runnable",[])[:4]]},
-      "workerFindings":compact_value(last_state_payload.get("worker.list",{}).get("reports",[])[-6:],1400),
-      "plans":compact_value(last_state_payload.get("plan.list",{}),700),
-      "building":compact_value(last_state_payload.get("build.queue.status",{}),700),
-      "buildCapability":{"available":isinstance(last_state_payload.get("build.queue.status",{}).get("buildingSpeed"),(int,float)) and last_state_payload.get("build.queue.status",{}).get("buildingSpeed",0)>0,"error":last_state_payload.get("build.queue.status.error",{})},
-      "actionErrors":load_json(FEEDBACK_FILE,{"actionErrors":[]}).get("actionErrors",[])[-4:],
-      "recentScans":load_json(FEEDBACK_FILE,{"recentScans":[]}).get("recentScans",[])[-20:],
+      "workerFindings":compact_value(last_state_payload.get("worker.list",{}).get("reports",[])[-3:],500),
+      "plans":compact_value(last_state_payload.get("plan.list",{}),300),
+      "building":compact_value(last_state_payload.get("build.queue.status",{}),300),
+      "buildCapability":{"available":bool(last_state_payload.get("build.queue.status")) and not bool(last_state_payload.get("build.queue.status.error")),"error":last_state_payload.get("build.queue.status.error",{})},
+      "actionErrors":[{"op":e.get("op"),"code":(e.get("error") or {}).get("code"),"message":(e.get("error") or {}).get("message"),"localReason":e.get("localReason")} for e in load_json(FEEDBACK_FILE,{"actionErrors":[]}).get("actionErrors",[])[-2:] if isinstance(e,dict)],
+      "recentScans":compact_value(load_json(FEEDBACK_FILE,{"recentScans":[]}).get("recentScans",[])[-5:],650),
       "chat":[],
-      "servers":compact_value(server_payload,400),
-      "memory":{"summary":str(memory.get("summary",""))[:500],"openTasks":memory.get("openTasks",[])[:5],"nextStep":str(memory.get("nextStep",""))[:200],"lastReason":str(memory.get("lastReason",""))[:250],"lastActions":memory.get("lastActions",[])[:2],"turn":memory.get("turn",0)}
+      "servers":compact_value(server_payload,250),
+      "memory":{"summary":str(memory.get("summary",""))[:300],"openTasks":memory.get("openTasks",[])[:3],"nextStep":str(memory.get("nextStep",""))[:120],"lastReason":str(memory.get("lastReason",""))[:150],"lastActions":memory.get("lastActions",[])[:1],"turn":memory.get("turn",0)}
      }
      runnable=last_state_payload.get("worker.list",{}).get("runnable",[])
      if inference_future is None:

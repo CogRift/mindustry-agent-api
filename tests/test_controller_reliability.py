@@ -386,10 +386,10 @@ class ControllerReliabilityTests(unittest.TestCase):
         calls = []
         action = {"op": "player.moveTo", "payload": {"playerId": 123, "mode": "to", "target": {"x": 10, "y": 20}}}
         with patch.object(controller, "tty", side_effect=lambda rows, **kwargs: calls.append(rows) or [{"status": "ok", "payload": {"ok": True, "moving": True}}]):
-            denied = controller.execute_actions([action], "test", allow_player=False)
+            denied = controller.execute_actions([action], "worker:test", allow_player=False)
             self.assertEqual(denied, [])
             self.assertEqual(calls, [])
-            allowed = controller.execute_actions([action], "test", allow_player=True)
+            allowed = controller.execute_actions([action], "worker:explore", allow_player=True)
         self.assertEqual(allowed[0]["status"], "ok")
         self.assertTrue(any("raw player.moveTo" in call[0] for call in calls))
 
@@ -397,11 +397,23 @@ class ControllerReliabilityTests(unittest.TestCase):
         calls = []
         with patch.object(controller, "tty", side_effect=lambda lines, **kwargs: calls.append(lines) or [{"status": "ok", "payload": {}}]):
             reply = controller.fast_chat_reply([{"text": "привет"}])
-            result = controller.execute_actions([{"op": "chat.send", "payload": {"message": reply}}], "test-fast-chat", allow_chat=True)
+            result = controller.execute_actions([{"op": "chat.send", "payload": {"message": reply}}], "chat-interrupt", allow_chat=True)
         self.assertEqual(result[0]["status"], "ok")
         self.assertTrue(calls[0][0].startswith("raw chat.send "))
         payload = json.loads(calls[0][0][len("raw chat.send "):])
         self.assertIn("Привет!", payload["message"])
+
+    def test_test_label_cannot_send_chat_or_move_player(self):
+        calls = []
+        actions = [
+            {"op": "chat.send", "payload": {"message": "test"}},
+            {"op": "player.moveTo", "payload": {"playerId": 1, "mode": "to", "target": {"x": 10, "y": 20}}},
+        ]
+        with patch.object(controller, "tty", side_effect=lambda rows, **kwargs: calls.append(rows) or [{"status": "ok", "payload": {}}]):
+            result = controller.execute_actions(actions, "test-fast-chat", allow_chat=True, allow_player=True)
+        self.assertEqual([x["status"] for x in result], ["error", "error"])
+        self.assertTrue(all(x["error"]["code"] == "TEST_MUTATION_DISABLED" for x in result))
+        self.assertEqual(calls, [])
 
     def test_fastpath_is_not_blocked_by_an_existing_chat_inference(self):
         import inspect
@@ -483,7 +495,7 @@ class ControllerReliabilityTests(unittest.TestCase):
             stack.enter_context(patch.object(controller, "tty", side_effect=fake_tty))
             result = controller.execute_actions([
                 {"op": "build.queue.add", "payload": {"plans": [{"x": 1, "y": 2, "type": "conveyor"}]}}
-            ], "test", allow_build=True)
+            ], "worker:production", allow_build=True)
             self.assertEqual(result[0]["status"], "error")
             memory = json.loads((root / "feedback.json").read_text())
             error = memory["actionErrors"][-1]
@@ -623,17 +635,16 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertTrue(controller.scan_budget_available())
 
 
-    def test_compact_context_preserves_explore_possession_handoff(self):
+    def test_compact_context_preserves_direct_explore_move(self):
         compact = controller.compact_inference_context({
             "activeWorker": {"id": "explore", "task": "move an allied unit"},
             "agentPlayer": {"id": 1, "team": 1, "unitId": 7, "x": 100.0, "y": 200.0},
-            "exploreUnit": {"id": 8, "type": "antumbra", "team": 1},
             "exploreTarget": {"x": 500, "y": 600},
             "coreWorldLocations": [{"x": 100, "y": 200}],
             "players": {"players": [{"id": 1, "unitId": 7, "team": 1}]},
         })
         self.assertEqual(compact["agentPlayer"]["unitId"], 7)
-        self.assertEqual(compact["exploreUnit"]["id"], 8)
+        self.assertNotIn("exploreUnit", compact)
         self.assertEqual(compact["exploreTarget"], {"x": 500, "y": 600})
 
 
@@ -644,6 +655,7 @@ class ControllerReliabilityTests(unittest.TestCase):
             stack.enter_context(patch.object(controller, "tty", side_effect=[
                 [{"status": "ok", "payload": {"plans": []}}],
                 [{"status": "ok", "payload": {"blocks": blocks, "hasMore": False}}],
+                [{"status": "ok", "payload": {"blocks": [], "hasMore": False}}],
             ]))
             candidate = controller.choose_production_build({
                 "players": {"players": [{"id": 1, "team": 1}]},
