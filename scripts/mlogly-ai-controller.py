@@ -714,9 +714,17 @@ def choose_production_build(context):
  return None
 
 def run_worker(worker, context):
+ global BUILD_RETRY_AFTER, BUILD_BLOCK_REASON
  worker_id=str(worker.get("id","")); task=str(worker.get("task",""))
  if not worker_id or not task: return
  worker_context={"coreLocations":context.get("coreLocations",[]),"buildCapability":context.get("buildCapability",{}),"goal":context.get("goal","")}
+ if worker_id=="surge-production":
+  live_build=tty(["raw build.queue.status {}"])
+  live_cap=live_build[0].get("payload",{}) if live_build and live_build[0].get("status")=="ok" else {}
+  if isinstance(live_cap,dict) and live_cap:
+   worker_context["buildCapability"]=live_cap
+   if isinstance(live_cap.get("buildingSpeed"),(int,float)) and live_cap.get("buildingSpeed")>0:
+    BUILD_RETRY_AFTER=0.0; BUILD_BLOCK_REASON=""
  agent_players=[x for x in context.get("players",{}).get("players",[]) if is_agent_player(x)]
  worker_context["players"]={"players":agent_players[:1]}
  worker_context["events"]=context.get("events",[])[-3:]
@@ -826,7 +834,7 @@ def run_worker(worker, context):
       audit.append({"action":{"op":"player.possess","payload":entry.get("payload",{})},"apiStatus":entry.get("status"),"readback":rb,"stateChanged":bool(rb.get("verified"))})
       restore_verified=bool(rb.get("verified"))
       if restore_verified: ACTIVE_POSSESSIONS.pop(agent_player.get("id"),None)
-  if worker_id=="surge-production": verified=build_verified or movement_verified
+  if worker_id=="surge-production": verified=build_verified
   elif worker_id in ("explore","defense-perimeter"):
    possessed=possession_verified and isinstance(possessed_id,int) and isinstance(restore_id,int) and possessed_id!=restore_id
    verified=unit_command_verified or (possessed and movement_verified and restore_verified) or (not possession_verified and movement_verified)
