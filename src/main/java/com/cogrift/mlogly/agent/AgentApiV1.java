@@ -36,6 +36,7 @@ import mindustry.game.Schematics;
 import mindustry.world.blocks.logic.LogicBlock;
 import mindustry.world.blocks.logic.MemoryBlock;
 import mindustry.world.blocks.power.PowerNode;
+import mindustry.world.blocks.production.Drill;
 import mindustry.world.blocks.distribution.ItemBridge;
 
 import com.cogrift.mlogly.GameIdentity;
@@ -52,6 +53,8 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -61,6 +64,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -89,14 +93,26 @@ public final class AgentApiV1 {
     private final AgentSessionStore sessions;
     private final String webSocketUrl;
     private volatile String activeServerSessionId;
+    private volatile long activeServerConnectStartedAt;
     // All reads/writes happen on the Mindustry application thread.
     private final Set<Integer> stoppedProcessors = new HashSet<>();
     private final Map<String, QueryCursor> worldQueryCursors = new HashMap<>();
     private final Map<String, EditPreview> editPreviews = new HashMap<>();
+    private final Map<Integer, Deque<List<BuildPlan>>> buildQueueUndo = new HashMap<>();
+    private final Map<Integer, Deque<List<BuildPlan>>> buildQueueRedo = new HashMap<>();
+    private final List<BuildPlan> agentBuildPlans = new ArrayList<>();
+    private int agentBuildPlanPlayerId = -1;
+    private int agentBuildPlanGroup = -1;
+    private boolean agentBuildPlanAuthoritative;
+    private boolean agentBuildQueuePaused;
+    private long lastBuildQueueReconcile;
     private final Map<Integer, Vec2> playerMoveTargets = new HashMap<>();
     private boolean autoBuildApproachActive;
     private final Map<String, SelectionState> worldSelections = new HashMap<>();
     private final List<Map<String,Object>> chatHistory = new ArrayList<>();
+    private final List<String> previousUiChatLines = new ArrayList<>();
+    private boolean uiChatInitialized;
+    private boolean uiChatReflectionWarningLogged;
     private long chatSequence;
     private final Map<String,Map<String,Object>> serverPingResults = new ConcurrentHashMap<>();
     private final Set<String> serverPingsInFlight = ConcurrentHashMap.newKeySet();
@@ -120,11 +136,12 @@ public final class AgentApiV1 {
     private String lastAcknowledgedSnapshot;
     private volatile String latestAutomaticSnapshotId;
     private volatile Map<String,Object> latestAutomaticSnapshot = Map.of();
+    private volatile boolean automaticSnapshotQueued;
     private final ThreadLocal<RequestContext> responseContext = new ThreadLocal<>();
     private static final Set<String> TAG_EVENT_TYPES = Set.of("blockChanges", "chat", "messages");
     private final Map<String,TagRegistration> snapshotTags = new LinkedHashMap<>();
     private final List<Map<String,Object>> activityEntries = new ArrayList<>();
-    private boolean activityPanelEnabled;
+    private volatile boolean activityPanelEnabled = false;
     private long lastActivityEntryTime;
     private volatile String commandSchemaHash = "unavailable";
 
@@ -148,6 +165,7 @@ public final class AgentApiV1 {
         Path workerFile = operationJournalFile == null ? Path.of(System.getProperty("user.home"), ".local/share/Mindustry/mods/mlogly-agent/workers.json") : operationJournalFile.resolveSibling("workers.json");
         this.workers = new AgentWorkerDispatcher(8, 3, workerFile);
         Events.on(PlayerChatEvent.class, event -> recordIncomingChatMessage(event.player, event.message));
+        Events.on(mindustry.game.EventType.ClientChatEvent.class, event -> recordIncomingChatMessage(Vars.player, event.message));
         Events.on(BlockBuildBeginEvent.class, event -> {
             if (event.breaking && event.tile != null) {
                 String oldType = event.tile.build instanceof mindustry.world.blocks.ConstructBlock.ConstructBuild construct
@@ -171,6 +189,8 @@ public final class AgentApiV1 {
         Events.run(Trigger.update, this::updatePlayerMovement);
         Events.run(Trigger.update, this::scanCriticalThreats);
         Events.run(Trigger.update, this::flushChatFeed);
+        Events.run(Trigger.update, this::scanUiChatMessages);
+        Events.run(Trigger.update, this::maintainBuildQueue);
     }
 
     public List<Map<String, Object>> commandDescriptors() {
@@ -255,6 +275,25 @@ public final class AgentApiV1 {
             }
 
             validateSession(operation, meta);
+
+            // Event polling is a blocking queue wait. Keep it on the HTTP executor,
+            // never on Mindustry's render/update thread.
+            if (operation.equals("event.feed.poll")) {
+                Map<String, Object> result = eventFeedPoll(payload);
+                AgentOperationSchemaCatalog.Validation responseValidation =
+                    AgentOperationSchemaCatalog.validateResponse(operation, result);
+                if (!responseValidation.valid()) {
+                    throw new ApiException("INTERNAL_RESPONSE_SCHEMA_VIOLATION",
+                        "The provider produced a response outside its published operation schema", 500, false,
+                        AgentJson.object("operation", operation,
+                            "schemaVersion", AgentOperationSchemaCatalog.VERSION,
+                            "schemaRevision", AgentOperationSchemaCatalog.revision(),
+                            "diagnostics", responseValidation.diagnostics()));
+                }
+                recordActivity(operation, requestId, "ok", payload, result,
+                    (System.nanoTime() - activityStarted) / 1_000_000L);
+                return okOperation(requestId, operation, result);
+            }
 
             boolean mutation = isMutation(operation, payload);
             AgentOperationStore.Operation operationRecord = null;
@@ -424,13 +463,20 @@ public final class AgentApiV1 {
             case "admin.save" -> adminSave();
             case "admin.config" -> throw new ApiException("ADMIN_CONFIG_UNAVAILABLE","Runtime server configuration mutation is not exposed by this provider",501,false);
             case "build.queue.add" -> buildQueueAdd(payload);
+            case "game.fillArea" -> gameFillArea(payload);
+            case "game.autodrill" -> gameAutodrill(payload);
+            case "game.powerRoute" -> gamePowerRoute(payload);
+            case "game.conveyorRoute" -> gameConveyorRoute(payload);
+            case "game.schematicSearch" -> gameSchematicSearch(payload);
+            case "game.schematicPlace" -> gameSchematicPlace(payload);
+            case "game.undo" -> buildQueueHistory(false,payload);
+            case "game.redo" -> buildQueueHistory(true,payload);
             case "build.queue.list" -> buildQueueList(payload);
             case "build.queue.remove" -> buildQueueRemove(payload);
             case "build.queue.clear" -> buildQueueClear();
             case "build.queue.pause" -> setBuildPlanPaused(true);
             case "build.queue.resume" -> setBuildPlanPaused(false);
             case "build.queue.status" -> buildQueueStatus();
-            case "event.feed.poll" -> eventFeedPoll(payload);
             case "event.feed.summary" -> AgentJson.object("summary", eventFeed.summary(System.currentTimeMillis(), boundedInt(payload.get("intervalMs"), 10000, 1000, 300000, "intervalMs")));
             case "plan.save" -> namedPlans.save(requiredText(payload.get("name"), "name"), mapList(payload.get("blocks")), stringList(payload.get("tags")));
             case "plan.list" -> AgentJson.object("plans", namedPlans.list(), "active", namedPlans.active());
@@ -508,6 +554,7 @@ public final class AgentApiV1 {
             case "config.setBatch" -> editBlocks("config", payload);
             case "world.edit.commit" -> commitEdit(payload);
             case "world.edit.cancel" -> cancelEdit(payload);
+            case "world.info" -> worldInfo();
             case "world.query.tile" -> queryTile(payload);
             case "world.query.blocksInRadius" -> queryBlocksInRadius(payload);
             case "world.query.blocksInRadiusNext" -> queryBlocksNext(payload);
@@ -567,8 +614,11 @@ public final class AgentApiV1 {
     private static String activitySummary(Object value){String text=AgentJson.stringify(redactActivity(value));return text.length()>512?text.substring(0,509)+"...":text;}
     private static Object redactActivity(Object value){if(value instanceof Map<?,?>map){Map<String,Object>safe=new LinkedHashMap<>();for(Map.Entry<?,?>entry:map.entrySet()){String key=String.valueOf(entry.getKey());String lower=key.toLowerCase(Locale.ROOT);safe.put(key,lower.contains("password")||lower.contains("token")||lower.contains("secret")||lower.contains("apikey")?"[redacted]":redactActivity(entry.getValue()));}return safe;}if(value instanceof List<?>list){List<Object>safe=new ArrayList<>();for(Object item:list)safe.add(redactActivity(item));return safe;}return value;}
     public boolean activityPanelVisible(){return activityPanelEnabled;}
+    public void setActivityPanelVisible(boolean visible){activityPanelEnabled=visible;}
     public List<Map<String,Object>> activityLog(){synchronized(activityEntries){return List.copyOf(activityEntries);}}
     public void clearActivityLog(){clearActivityPanelLog();}
+    public Map<String,Object> workerStatus(){return AgentJson.object("workers",workers.list(),"runnable",workers.runnable(8),"reports",workers.reports(50));}
+    public List<Map<String,Object>> blockChangeLog(){synchronized(blockChangeHistory){return List.copyOf(blockChangeHistory.subList(Math.max(0,blockChangeHistory.size()-60),blockChangeHistory.size()));}}
 
     private Map<String,Object> editorQueryEntities(Map<String,Object>payload){requireEditor();Map<String,Object>a=mapOrEmpty(payload.get("start")),b=mapOrEmpty(payload.get("end"));int x1=requiredInt(a.get("x"),"start.x"),y1=requiredInt(a.get("y"),"start.y"),x2=requiredInt(b.get("x"),"end.x"),y2=requiredInt(b.get("y"),"end.y");requireTile(x1,y1);requireTile(x2,y2);if(x2<x1||y2<y1||(long)(x2-x1+1)*(y2-y1+1)>100000)throw new ApiException("INVALID_ARGUMENT","Invalid or oversized editor query bounds",400,false);List<Map<String,Object>>spawns=new ArrayList<>(),buildings=new ArrayList<>(),units=new ArrayList<>();for(int y=y1;y<=y2;y++)for(int x=x1;x<=x2;x++){mindustry.world.Tile tile=Vars.world.tile(x,y);if(tile.build!=null){Map<String,Object>entry=tileDescriptor(tile,x,y);buildings.add(entry);if(tile.block().name.toLowerCase(Locale.ROOT).contains("spawn"))spawns.add(entry);}}Groups.unit.each(unit->{int x=(int)(unit.x/Vars.tilesize),y=(int)(unit.y/Vars.tilesize);if(x>=x1&&x<=x2&&y>=y1&&y<=y2)units.add(unitDescriptor(unit));});return AgentJson.object("spawns",spawns,"units",units,"buildings",buildings);}
 
@@ -658,20 +708,33 @@ public final class AgentApiV1 {
     }
     private Map<String,Object> joinServer(Map<String,Object> payload){
         if(Vars.net==null||Vars.netClient==null||Vars.net.server())throw new ApiException("CLIENT_NETWORK_UNAVAILABLE","Joining an external server requires a Mindustry client instance",503,false);
-        if(activeServerSessionId!=null||Vars.net.active())throw new ApiException("ALREADY_CONNECTED","Mindustry networking is already active or connecting",409,false);
+        boolean worldLoaded=Vars.world!=null&&Vars.world.width()>0&&Vars.world.height()>0;
+        boolean netActive=Vars.net.active();
+        boolean connecting=Vars.netClient.isConnecting();
+        if(activeServerSessionId!=null||netActive||connecting){
+            if(netActive&&worldLoaded)throw new ApiException("ALREADY_CONNECTED","Mindustry is already connected to a loaded world",409,false,AgentJson.object("sessionId",activeServerSessionId));
+            long now=System.currentTimeMillis();if(activeServerConnectStartedAt==0L)activeServerConnectStartedAt=now;
+            if(now-activeServerConnectStartedAt<90000L)throw new ApiException("JOIN_IN_PROGRESS","A server connection is still being established",409,true,AgentJson.object("sessionId",activeServerSessionId,"connecting",connecting,"worldLoaded",worldLoaded));
+            try{Vars.netClient.disconnectQuietly();Vars.net.reset();}catch(Throwable ignored){}
+            activeServerSessionId=null;activeServerConnectStartedAt=0L;
+        }
         String id=requiredText(payload.get("id"),"id");
         if("current".equals(id))throw new ApiException("INVALID_SERVER_ID","The current session is not a remote server",400,false);
         String address=serverAddress(id);int port=serverPort(id);
         String password=optionalText(payload.get("password"));
         if(!password.isBlank())throw new ApiException("SERVER_PASSWORD_UNSUPPORTED","Password-based server joins are not exposed by this Mindustry API",501,false);
         String playerName=optionalText(payload.get("asPlayerName"));
-        if(!playerName.isBlank()){if(Vars.player==null)throw new ApiException("PLAYER_UNAVAILABLE","The local player is not initialized",503,false);Vars.player.name=playerName;}
-        if(Vars.player==null||Vars.player.name==null||Vars.player.name.trim().isEmpty())throw new ApiException("PLAYER_NAME_REQUIRED","Set a player name before joining a server",409,false);
+        String configuredName=!playerName.isBlank()?playerName:(Vars.player!=null&&Vars.player.name!=null?Vars.player.name:Core.settings.getString("name",""));
+        if(configuredName==null||configuredName.trim().isEmpty())throw new ApiException("PLAYER_NAME_REQUIRED","Set a player name before joining a server",409,false);
+        // NetClient creates the local Player during the connection handshake when joining from the main menu.
+        // Persist the requested name in settings first; requiring Vars.player here makes menu-to-server joins impossible.
+        Core.settings.put("name",configuredName.trim());
+        if(Vars.player!=null)Vars.player.name=configuredName.trim();
         if(Vars.logic!=null)Vars.logic.reset();
         Vars.net.reset();
         Vars.netClient.beginConnecting();
         String sessionId=UUID.randomUUID().toString();
-        activeServerSessionId=sessionId;
+        activeServerSessionId=sessionId;activeServerConnectStartedAt=System.currentTimeMillis();
 
         // ArcNet's connect call waits for registration; keep the Mindustry update loop free
         // so Client.update() can process the TCP/UDP handshake while this thread waits.
@@ -684,7 +747,7 @@ public final class AgentApiV1 {
                 try{
                     Core.app.post(()->{
                         if(!sessionId.equals(activeServerSessionId))return;
-                        activeServerSessionId=null;
+                        activeServerSessionId=null;activeServerConnectStartedAt=0L;
                         if(Vars.net!=null)Vars.net.disconnect();
                         if(Vars.netClient!=null)Vars.netClient.disconnectQuietly();
                     });
@@ -702,7 +765,7 @@ public final class AgentApiV1 {
         if(activeServerSessionId==null||!activeServerSessionId.equals(sessionId))throw new ApiException("SERVER_SESSION_NOT_FOUND","The requested server session is not active",404,false);
         if(Vars.net!=null)Vars.net.disconnect();
         if(Vars.netClient!=null)Vars.netClient.disconnectQuietly();
-        activeServerSessionId=null;
+        activeServerSessionId=null;activeServerConnectStartedAt=0L;
         return AgentJson.object("ok",true);
     }
     private void requireAdminServer(){if(Vars.netServer==null||Vars.netServer.admins==null)throw new ApiException("SERVER_ADMIN_UNAVAILABLE","Server administration is available only on a hosted server",503,false);}
@@ -747,7 +810,7 @@ public final class AgentApiV1 {
         }}
         Map<String,Object> storedState=new LinkedHashMap<>(deltas); storedState.put("displays",displayState);
         String id=UUID.randomUUID().toString(); snapshots.put(id,new SnapshotState(System.currentTimeMillis(),throughChatSequence,throughBlockSequence,storedState,players));
-        while(snapshots.size()>100)snapshots.remove(snapshots.keySet().iterator().next());
+        pruneSnapshots();
         return AgentJson.object("snapshotId",id,"since",sinceId,"deltas",deltas,"summaryOnly",false,"includeFull",includeFull);
     }
     private Map<String,Object> buildResponseDelta(Map<String,Object> requestMeta) {
@@ -792,7 +855,7 @@ public final class AgentApiV1 {
             Map<String,Object> storedState=AgentJson.object("displays",displayState,"playerChanges",computePlayerChanges(previous,players));
             String id=UUID.randomUUID().toString();
             snapshots.put(id,new SnapshotState(System.currentTimeMillis(),throughChatSequence,throughBlockSequence,storedState,players));
-            while(snapshots.size()>100)snapshots.remove(snapshots.keySet().iterator().next());
+            pruneSnapshots();
             List<Map<String,Object>> blockChanges=events.stream()
                 .filter(event->"blockChanges".equals(event.get("type")))
                 .map(event->mapOrEmpty(event.get("event"))).toList();
@@ -861,28 +924,36 @@ public final class AgentApiV1 {
     }
 
     private void captureAutomaticSnapshot(){
-        List<String> categories=List.of("messages","processorNotifications","blockChanges","attention","playerChanges","chat","resources","displays");
+        List<String> categories=List.of("messages","processorNotifications","blockChanges","attention","playerChanges","chat","resources");
         Map<String,Object> payload=AgentJson.object("categories",categories);
         if(latestAutomaticSnapshotId!=null)payload.put("since",latestAutomaticSnapshotId);
         Map<String,Object> snapshot=createSnapshot(payload);
         latestAutomaticSnapshotId=String.valueOf(snapshot.get("snapshotId"));
         latestAutomaticSnapshot=java.util.Collections.unmodifiableMap(new LinkedHashMap<>(snapshot));
     }
-    public Map<String,Object> snapshotForResponse(){ refreshAutomaticSnapshot(5000); return latestAutomaticSnapshot; }
-    private void refreshAutomaticSnapshot(int timeoutMs){
-        if(Core.app==null)return;
-        CompletableFuture<Void> future=new CompletableFuture<>();
-        try{Core.app.post(()->{try{captureAutomaticSnapshot();future.complete(null);}catch(Throwable failure){future.completeExceptionally(failure);}});}
-        catch(Throwable failure){arc.util.Log.err("Unable to schedule automatic snapshot capture",failure);return;}
-        try{future.get(timeoutMs,TimeUnit.MILLISECONDS);}
-        catch(TimeoutException failure){arc.util.Log.err("Automatic snapshot capture timed out",failure);}
-        catch(InterruptedException failure){Thread.currentThread().interrupt();arc.util.Log.err("Automatic snapshot capture interrupted",failure);}
-        catch(ExecutionException failure){arc.util.Log.err("Automatic snapshot capture failed",failure.getCause());}
+    public Map<String,Object> snapshotForResponse(){ refreshAutomaticSnapshot(); return latestAutomaticSnapshot; }
+    private void refreshAutomaticSnapshot(){
+        if(Core.app==null || automaticSnapshotQueued)return;
+        automaticSnapshotQueued=true;
+        try{Core.app.post(()->{try{captureAutomaticSnapshot();}catch(Throwable failure){arc.util.Log.err("Automatic snapshot capture failed",failure);}finally{automaticSnapshotQueued=false;}});}
+        catch(Throwable failure){automaticSnapshotQueued=false;arc.util.Log.err("Unable to schedule automatic snapshot capture",failure);}
     }
     private Map<Integer,Map<String,Object>> currentPlayerStates(){Map<Integer,Map<String,Object>>states=new LinkedHashMap<>();Groups.player.each(player->states.put(player.id(),playerDescriptor(player)));return states;}
     private List<Map<String,Object>> computePlayerChanges(SnapshotState previous,Map<Integer,Map<String,Object>>current){List<Map<String,Object>>changes=new ArrayList<>();for(Map.Entry<Integer,Map<String,Object>>entry:current.entrySet()){Map<String,Object>old=previous==null?null:previous.playerStates.get(entry.getKey());Map<String,Object>now=entry.getValue();Map<String,Object>delta=new LinkedHashMap<>();if(old==null)delta.put("joined",true);else for(String key:List.of("team","x","y","health","dead"))if(!java.util.Objects.equals(old.get(key),now.get(key)))delta.put(key,AgentJson.object("from",old.get(key),"to",now.get(key)));if(!delta.isEmpty())changes.add(AgentJson.object("playerId",entry.getKey(),"changes",delta));}return changes;}
     private List<Map<String,Object>> snapshotDisplays(){List<Map<String,Object>>result=new ArrayList<>();if(Vars.world==null)return result;for(int y=0;y<Vars.world.height();y++)for(int x=0;x<Vars.world.width();x++){mindustry.world.Tile tile=Vars.world.tile(x,y);if(tile==null||!(tile.build instanceof mindustry.world.blocks.logic.LogicDisplay.LogicDisplayBuild display))continue;int width=display.buffer==null?0:display.buffer.getWidth(),height=display.buffer==null?0:display.buffer.getHeight();result.add(AgentJson.object("x",x,"y",y,"type",tile.block().name,"width",width,"height",height,"changed",false,"lastFlushTick",null,"coordinateSystem","bottom-left-origin, y-up"));}return result;}
     private Map<String,Object> snapshotPlayerChanges(Map<String,Object>payload){SnapshotState state=requireSnapshot(payload);int playerId=requiredInt(payload.get("playerId"),"playerId");Map<String,Object>changes=new LinkedHashMap<>();Object raw=state.deltas.get("playerChanges");if(raw instanceof List<?> list)for(Object value:list){Map<String,Object>entry=mapOrEmpty(value);if(entry.get("playerId") instanceof Number n&&n.intValue()==playerId)changes.putAll(mapOrEmpty(entry.get("changes")));}return AgentJson.object("playerId",playerId,"changes",changes);}
+    private void pruneSnapshots(){
+        while(snapshots.size()>100){
+            String oldestId=null;
+            long oldestCreatedAt=Long.MAX_VALUE;
+            for(Map.Entry<String,SnapshotState> entry:snapshots.entrySet()){
+                long createdAt=entry.getValue().createdAt;
+                if(createdAt<oldestCreatedAt){oldestCreatedAt=createdAt;oldestId=entry.getKey();}
+            }
+            if(oldestId==null)return;
+            snapshots.remove(oldestId);
+        }
+    }
     private Map<String,Object> acknowledgeSnapshot(Map<String,Object>payload){String id=requiredText(payload.get("snapshotId"),"snapshotId");if(!snapshots.containsKey(id))throw new ApiException("SNAPSHOT_NOT_FOUND","Snapshot id is unknown",404,false);lastAcknowledgedSnapshot=id;return AgentJson.object("ok",true);}
     private Map<String,Object> snapshotCategories(){return AgentJson.object("categories",List.of(AgentJson.object("name","messages","description","Chat and system messages","supportsDetailPerPlayer",false),AgentJson.object("name","processorNotifications","description","NOT_COLLECTED: no stable public processor output hook in Mindustry v160.5","supportsDetailPerPlayer",false),AgentJson.object("name","blockChanges","description","Completed block placement and destruction events","supportsDetailPerPlayer",true),AgentJson.object("name","attention","description","Collected: coreDamage, enemyNearCore, fire and critical blockDestroyed; other attention types are NOT_COLLECTED","supportsDetailPerPlayer",false),AgentJson.object("name","playerChanges","description","Player state deltas","supportsDetailPerPlayer",true),AgentJson.object("name","chat","description","Chat event history","supportsDetailPerPlayer",false),AgentJson.object("name","resources","description","Per-core resource snapshot","supportsDetailPerPlayer",false),AgentJson.object("name","displays","description","Display metadata with Mindustry coordinate system","supportsDetailPerPlayer",false)));}
     private Map<String,Object> snapshotAttentionDetail(Map<String,Object>payload){SnapshotState state=requireSnapshot(payload);String category=requiredText(payload.get("category"),"category");Object details=state.deltas.get(category);if(details==null)throw new ApiException("CATEGORY_NOT_IN_SNAPSHOT","Category was not requested in this snapshot",404,false);return AgentJson.object("details",details);}
@@ -929,19 +1000,48 @@ public final class AgentApiV1 {
         }
         throw new ApiException("INVALID_ARGUMENT","target must be unit, turret or block",400,false);
     }
-    private Map<String,Object> unpossessPlayer(Map<String,Object>payload){Player player=Groups.player.getByID(requiredInt(payload.get("playerId"),"playerId"));if(player==null)throw new ApiException("PLAYER_NOT_FOUND","Unknown player id",404,false);Call.unitClear(player);return AgentJson.object("ok",true);}
+    private Map<String,Object> unpossessPlayer(Map<String,Object>payload){
+        Player player=Groups.player.getByID(requiredInt(payload.get("playerId"),"playerId"));
+        if(player==null)throw new ApiException("PLAYER_NOT_FOUND","Unknown player id",404,false);
+        if(payload.get("restoreUnitId") instanceof Number restoreId){
+            Unit restore=Groups.unit.getByID(restoreId.intValue());
+            if(restore==null)throw new ApiException("UNIT_NOT_FOUND","Restore unit not found",404,false);
+            if(restore.team.id!=player.team().id)throw new ApiException("TEAM_MISMATCH","A player may only restore control to a same-team unit",403,false);
+            if(restore.controller()==null)throw new ApiException("UNIT_NOT_CONTROLLABLE","Restore unit does not support player control",409,false);
+            Call.unitControl(player,restore);
+            return AgentJson.object("ok",true,"restoredUnitId",restore.id);
+        }
+        Call.unitClear(player);
+        return AgentJson.object("ok",true);
+    }
 
     private Map<String,Object> listUnits(Map<String,Object>payload){Integer team=payload.get("team") instanceof Number n?n.intValue():null;boolean radiusFilter=payload.get("radius") instanceof Number;double radius=radiusFilter?requiredFiniteNumber(payload.get("radius"),"radius"):Double.POSITIVE_INFINITY;double cx=payload.get("x") instanceof Number n?n.doubleValue():(Vars.player==null?0:Vars.player.x),cy=payload.get("y") instanceof Number n?n.doubleValue():(Vars.player==null?0:Vars.player.y);List<Map<String,Object>>units=new ArrayList<>();Groups.unit.each(unit->{if(team!=null&&unit.team.id!=team)return;if(radiusFilter){double dx=unit.x-cx,dy=unit.y-cy;if(dx*dx+dy*dy>radius*radius)return;}units.add(unitDescriptor(unit));});return AgentJson.object("units",units);}
     private Map<String,Object> getUnitState(Map<String,Object>payload){Unit unit=Groups.unit.getByID(requiredInt(payload.get("id"),"id"));if(unit==null)throw new ApiException("UNIT_NOT_FOUND","Unknown unit id",404,false);return unitDescriptor(unit);}
-    private Map<String,Object> unitDescriptor(Unit unit){String command=null;Map<String,Object>target=null;if(unit.controller() instanceof CommandAI ai){if(ai!=null){UnitCommand current=ai.currentCommand();command=current==null?null:current.name;if(ai.targetPos!=null)target=AgentJson.object("x",ai.targetPos.x,"y",ai.targetPos.y);}}String controller=unit.controller()==null?null:unit.controller().getClass().getSimpleName();return AgentJson.object("id",unit.id,"type",unit.type==null?"unknown":unit.type.name,"team",unit.team.id,"x",unit.x,"y",unit.y,"health",unit.health,"controller",controller,"command",command,"target",target,"flags",List.of(unit.dead?"dead":"alive",unit.isShooting()?"shooting":"not-shooting",unit.controller()!=null?"controllable":"no-controller"));}
+    private Map<String,Object> unitDescriptor(Unit unit){String command=null;Map<String,Object>target=null;Integer targetId=null;int queueLength=0;if(unit.controller() instanceof CommandAI ai){if(ai!=null){UnitCommand current=ai.currentCommand();command=current==null?null:current.name;if(ai.targetPos!=null)target=AgentJson.object("x",ai.targetPos.x,"y",ai.targetPos.y);if(ai.attackTarget instanceof Unit targetUnit)targetId=targetUnit.id;queueLength=ai.commandQueue==null?0:ai.commandQueue.size;if(queueLength>0&&UnitCommand.moveCommand.equals(current))command="patrol";}}String controller=unit.controller()==null?null:unit.controller().getClass().getSimpleName();return AgentJson.object("id",unit.id,"type",unit.type==null?"unknown":unit.type.name,"team",unit.team.id,"x",unit.x,"y",unit.y,"health",unit.health,"controller",controller,"command",command,"target",target,"targetId",targetId,"commandQueueLength",queueLength,"flags",List.of(unit.dead?"dead":"alive",unit.isShooting()?"shooting":"not-shooting",unit.controller()!=null?"controllable":"no-controller"));}
 
-    private Map<String,Object> commandUnits(Map<String,Object>payload){List<?>ids=(List<?>)payload.get("ids");String command=requiredText(payload.get("command"),"command");Map<String,Object>target=mapOrEmpty(payload.get("target"));List<Map<String,Object>>applied=new ArrayList<>();for(Object value:ids){int id=((Number)value).intValue();Unit unit=Groups.unit.getByID(id);if(unit==null)continue;if(Vars.player!=null&&unit.team.id!=Vars.player.team().id)continue;if(!(unit.controller() instanceof CommandAI ai))continue;
-            if("stop".equals(command)){ai.clearCommands();unit.vel.setZero();}
-            else if("follow".equals(command)){Unit follow=Groups.unit.getByID(requiredInt(payload.get("followId"),"followId"));if(follow==null)continue;ai.command(UnitCommand.assistCommand);ai.commandTarget(follow);}
-            else if("mine".equals(command)){ai.command(UnitCommand.mineCommand);}
-            else{ai.command(UnitCommand.moveCommand);if(target.get("x") instanceof Number&&target.get("y") instanceof Number){Vec2 pos=new Vec2(((Number)target.get("x")).floatValue(),((Number)target.get("y")).floatValue());if("patrol".equals(command))ai.commandQueue(pos);else ai.commandPosition(pos);}}
-            applied.add(AgentJson.object("id",id,"command",command,"ok",true));}
-        return AgentJson.object("ok",true,"applied",applied);}
+    private Map<String,Object> commandUnits(Map<String,Object>payload){
+        List<?> ids=(List<?>)payload.get("ids");String command=requiredText(payload.get("command"),"command");Map<String,Object>target=mapOrEmpty(payload.get("target"));
+        if(Vars.player==null||Vars.player.unit()==null)throw new ApiException("PLAYER_UNIT_UNAVAILABLE","A live local player unit is required to command allied units",409,false);
+        List<Integer>validIds=new ArrayList<>();List<Unit>validUnits=new ArrayList<>();
+        for(Object value:ids){int id=((Number)value).intValue();Unit unit=Groups.unit.getByID(id);if(unit==null||unit.team.id!=Vars.player.team().id||!(unit.controller() instanceof CommandAI))continue;validIds.add(id);validUnits.add(unit);}
+        if(validIds.isEmpty())throw new ApiException("NO_COMMANDABLE_UNITS","No requested allied unit is currently commandable",409,false);
+        int[] commandIds=validIds.stream().mapToInt(Integer::intValue).toArray();Unit follow=null;Vec2 position=null;UnitCommand selected;
+        if("follow".equals(command)){
+            follow=Groups.unit.getByID(requiredInt(payload.get("followId"),"followId"));
+            if(follow==null||follow.team.id!=Vars.player.team().id)throw new ApiException("INVALID_FOLLOW_TARGET","followId must identify a live allied unit",400,false);
+            selected=UnitCommand.assistCommand;
+        }else if("mine".equals(command))selected=UnitCommand.mineCommand;
+        else selected=UnitCommand.moveCommand;
+        if(target.get("x") instanceof Number&&target.get("y") instanceof Number)position=new Vec2(((Number)target.get("x")).floatValue(),((Number)target.get("y")).floatValue());
+        if("stop".equals(command))position=new Vec2(validUnits.get(0).x,validUnits.get(0).y);
+        if(("move".equals(command)||"patrol".equals(command)||"attack".equals(command))&&position==null)throw new ApiException("TARGET_REQUIRED","move, patrol and attack require target {x,y}",400,false);
+        // These Call methods send the authoritative command RPC to the remote server.
+        // Mutating CommandAI directly on the client is overwritten by the server tick.
+        Call.setUnitCommand(Vars.player,commandIds,selected);
+        Call.commandUnits(Vars.player,commandIds,null,follow,position,"patrol".equals(command),"attack".equals(command));
+        List<Map<String,Object>>applied=new ArrayList<>();for(Integer id:validIds)applied.add(AgentJson.object("id",id,"command",command,"target",target,"followId",follow==null?null:follow.id,"ok",true));
+        return AgentJson.object("ok",true,"applied",applied);
+    }
 
     private Map<String,Object> controlUnit(Map<String,Object>payload){Unit unit=Groups.unit.getByID(requiredInt(payload.get("id"),"id"));if(unit==null)throw new ApiException("UNIT_NOT_FOUND","Unknown unit id",404,false);Player controller=Groups.player.find(player->player.unit()==unit);if(controller==null)throw new ApiException("NOT_IN_CONTROL","Unit is not possessed by a player",403,false);String action=requiredText(payload.get("action"),"action");
         switch(action){case "shoot" -> controller.shooting(true);case "stop" -> {controller.shooting(false);unit.vel.setZero();}case "move" -> {float x=(float)requiredFiniteNumber(payload.get("x"),"x"),y=(float)requiredFiniteNumber(payload.get("y"),"y");unit.moveAt(new Vec2(x-unit.x,y-unit.y).nor());}case "aim" -> unit.aimLook((float)requiredFiniteNumber(payload.get("aimX"),"aimX"),(float)requiredFiniteNumber(payload.get("aimY"),"aimY"));case "drill" -> {mindustry.world.Tile tile=requireTile(requiredInt(payload.get("drillX"),"drillX"),requiredInt(payload.get("drillY"),"drillY"));unit.mineTile(tile);}case "launch" -> throw new ApiException("LAUNCH_UNSUPPORTED","Payload launch control is not supported for this unit controller",501,false);default -> throw new ApiException("INVALID_ARGUMENT","Unknown unit control action",400,false);}
@@ -991,6 +1091,14 @@ public final class AgentApiV1 {
             "targetX", x, "targetY", y, "movement", "continuous-unit-control");
     }
 
+    private boolean isBuildPlanPlaceableAtExecution(BuildPlan plan, Player player) {
+        if (Vars.world == null || plan == null || plan.block == null || player == null) return false;
+        mindustry.world.Tile anchor = Vars.world.tile(plan.x, plan.y);
+        if (anchor == null) return false;
+        if (anchor.build != null && anchor.block() == plan.block) return true;
+        return mindustry.world.Build.validPlaceIgnoreUnits(plan.block, player.team(), plan.x, plan.y, plan.rotation, true, true);
+    }
+
     private void updatePlayerMovement() {
         Player player = Vars.player;
         if (player == null || player.dead() || player.unit() == null) {
@@ -1005,6 +1113,25 @@ public final class AgentApiV1 {
             && unit.updateBuilding() && unit.plans() != null && unit.plans().size > 0) {
             BuildPlan plan = unit.plans().first();
             if (plan != null) {
+                if (!plan.breaking && plan.block != null && !isBuildPlanPlaceableAtExecution(plan, player)) {
+                    List<Map<String,Object>> underlying = new ArrayList<>();
+                    for (int dy = 0; dy < plan.block.size; dy++) for (int dx = 0; dx < plan.block.size; dx++) {
+                        mindustry.world.Tile part = Vars.world.tile(plan.x + dx, plan.y + dy);
+                        if (part != null) underlying.add(AgentJson.object("x", plan.x + dx, "y", plan.y + dy,
+                            "floor", part.floor().name, "overlay", part.overlay().name, "block", part.block().name));
+                    }
+                    List<BuildPlan> remaining=new ArrayList<>(agentBuildPlans);
+                    remaining.removeIf(candidate->candidate!=null&&candidate.x==plan.x&&candidate.y==plan.y&&candidate.block==plan.block);
+                    try{applyBuildPlans(player,remaining);}catch(ApiException ignored){unit.plans().removeFirst();}
+                    autoBuildApproachActive = false;
+                    unit.vel.setZero();
+                    Map<String,Object> rejected = AgentJson.object("type", "buildPlanRejected", "code", "BUILD_PLAN_NOT_PLACEABLE",
+                        "x", plan.x, "y", plan.y, "block", plan.block.name, "rotation", plan.rotation,
+                        "reason", "WORLD_CHANGED_AFTER_QUEUE", "underlyingBlocks", underlying,
+                        "message", "Placement became invalid after the plan was queued; the invalid plan was removed before construction.");
+                    publishAttention("buildPlanRejected:" + unit.id + ":" + plan.x + ":" + plan.y, rejected);
+                    return;
+                }
                 destination = new Vec2(plan.x * Vars.tilesize + Vars.tilesize / 2f,
                     plan.y * Vars.tilesize + Vars.tilesize / 2f);
                 stopDistance = Math.max(0f, unit.type.buildRange - 2f);
@@ -1174,6 +1301,66 @@ public final class AgentApiV1 {
     private Map<String,Object> chatMessages(Map<String,Object>payload){long since=payload.get("since") instanceof Number n?n.longValue():0L;int limit=boundedInt(payload.get("limit"),100,1,500,"limit");boolean teamOnly=Boolean.TRUE.equals(payload.get("team"));int team=Vars.player==null?-1:Vars.player.team().id;List<Map<String,Object>>result=new ArrayList<>();synchronized(chatHistory){for(Map<String,Object>entry:chatHistory){long time=((Number)entry.get("time")).longValue();if(time<since)continue;if(teamOnly&&(!Boolean.TRUE.equals(entry.get("team"))||!Integer.valueOf(team).equals(entry.get("teamId"))))continue;result.add(entry);}}if(result.size()>limit)return AgentJson.object("messages",List.copyOf(result.subList(result.size()-limit,result.size())));return AgentJson.object("messages",result);}
 
     private void flushChatFeed(){long now=System.currentTimeMillis();List<Map<String,Object>> batch; synchronized(pendingChatFeed){if(pendingChatFeed.isEmpty()||now-chatFeedWindowStarted<10000)return;batch=List.copyOf(pendingChatFeed);pendingChatFeed.clear();chatFeedWindowStarted=0;}Map<String,Object> event=AgentJson.object("type","chatBatch","count",batch.size(),"messages",batch,"time",now);eventFeed.publish("chat-window:"+(now/10000),AgentEventFeed.Priority.NORMAL,event,now);}
+
+    private void scanUiChatMessages() {
+        try {
+            if (Vars.ui == null || Vars.ui.chatfrag == null) return;
+            Field field = mindustry.ui.fragments.ChatFragment.class.getDeclaredField("messages");
+            field.setAccessible(true);
+            Object value = field.get(Vars.ui.chatfrag);
+            if (!(value instanceof arc.struct.Seq<?> messages)) return;
+            List<String> current = new ArrayList<>();
+            for (int i = 0; i < Math.min(messages.size, 120); i++) {
+                Object line = messages.get(i);
+                if (line instanceof String text) current.add(text);
+            }
+            if (!uiChatInitialized) {
+                previousUiChatLines.clear(); previousUiChatLines.addAll(current); uiChatInitialized = true; return;
+            }
+            int overlap = Math.min(previousUiChatLines.size(), current.size());
+            while (overlap > 0) {
+                boolean same = true;
+                for (int i = 0; i < overlap; i++) {
+                    if (!previousUiChatLines.get(previousUiChatLines.size() - overlap + i).equals(current.get(i))) { same = false; break; }
+                }
+                if (same) break;
+                overlap--;
+            }
+            int added = current.size() - overlap;
+            for (int i = added - 1; i >= 0; i--) recordUiChatLine(current.get(i));
+            previousUiChatLines.clear(); previousUiChatLines.addAll(current);
+        } catch (Throwable error) {
+            if (!uiChatReflectionWarningLogged) {
+                uiChatReflectionWarningLogged = true;
+                System.err.println("[MloglyAgent] UI chat fallback unavailable: " + error.getClass().getSimpleName() + ": " + error.getMessage());
+            }
+        }
+    }
+
+    private void recordUiChatLine(String formatted) {
+        if (formatted == null || formatted.isBlank()) return;
+        String plain = formatted.replaceAll("\\[[^\\]]*]", "").replace('\u00a7', ' ').trim();
+        for (Player player : Groups.player) {
+            if (player == null || !player.isAdded()) continue;
+            String name = player.plainName();
+            if (name == null || name.isBlank()) continue;
+            String prefix = name + ":";
+            if (!plain.regionMatches(true, 0, prefix, 0, prefix.length())) continue;
+            String message = plain.substring(prefix.length()).trim();
+            if (message.isEmpty()) return;
+            synchronized (chatHistory) {
+                long now = System.currentTimeMillis();
+                for (int i = chatHistory.size() - 1; i >= 0; i--) {
+                    Map<String,Object> old = chatHistory.get(i);
+                    if (now - ((Number) old.get("time")).longValue() > 5000) break;
+                    if (Integer.valueOf(player.id()).equals(old.get("playerId")) && message.equals(old.get("text"))) return;
+                }
+            }
+            recordChatMessage(player, message, false);
+            return;
+        }
+    }
+
     private Map<String,Object> placeLine(Map<String,Object> payload){
         Map<String,Object>a=mapOrEmpty(payload.get("start")),b=mapOrEmpty(payload.get("end"));
         int x1=requiredInt(a.get("x"),"start.x"),y1=requiredInt(a.get("y"),"start.y"),x2=requiredInt(b.get("x"),"end.x"),y2=requiredInt(b.get("y"),"end.y");
@@ -1387,27 +1574,221 @@ public final class AgentApiV1 {
 
     private boolean survivalMode(){return Vars.state!=null&&Vars.state.rules!=null&&!Vars.state.rules.infiniteResources;}
 
+    private List<BuildPlan> readNativePreviewPlans(Player player){
+        List<BuildPlan> plans=new ArrayList<>();for(BuildPlan plan:player.getPreviewPlans())if(plan!=null)plans.add(plan);return plans;
+    }
+
+    private boolean sameBuildPlans(List<BuildPlan> left,List<BuildPlan> right){
+        if(left.size()!=right.size())return false;for(int i=0;i<left.size();i++){BuildPlan a=left.get(i),b=right.get(i);if(a.x!=b.x||a.y!=b.y||a.rotation!=b.rotation||a.breaking!=b.breaking||a.block!=b.block||!Objects.equals(a.config,b.config))return false;}return true;
+    }
+
+    private boolean buildPlanComplete(BuildPlan plan){
+        if(plan==null||plan.breaking||plan.block==null)return false;mindustry.world.Tile tile=Vars.world.tile(plan.x,plan.y);if(tile==null||tile.build==null||tile.build.tile==null)return false;
+        return tile.build.tile.x==plan.x&&tile.build.tile.y==plan.y&&tile.block()==plan.block&&tile.build.health>=tile.build.maxHealth()-0.1f&&(plan.config==null||Objects.equals(tile.build.config(),plan.config));
+    }
+
+    private List<BuildPlan> unitBuildPlans(Player player){
+        List<BuildPlan> result=new ArrayList<>();if(player==null||player.unit()==null)return result;
+        for(BuildPlan plan:player.unit().plans())if(plan!=null)result.add(plan);return result;
+    }
+
+    private void replaceNativeBuildQueue(Player player,List<BuildPlan> plans){
+        Unit unit=player.unit();mindustry.input.InputHandler input=Vars.control==null?null:Vars.control.input;
+        if(unit==null||input==null)throw new ApiException("BUILD_QUEUE_INPUT_UNAVAILABLE","The local builder input handler is unavailable",409,false);
+        unit.plans().clear();
+        try{
+            java.lang.reflect.Method flush=mindustry.input.InputHandler.class.getDeclaredMethod("flushPlans",arc.struct.Seq.class);
+            flush.setAccessible(true);
+            for(BuildPlan plan:plans){
+                if(plan==null)continue;BuildPlan copy=plan.copy();
+                if(copy.block!=null){arc.struct.Seq<BuildPlan> one=new arc.struct.Seq<>();one.add(copy);flush.invoke(input,one);}
+                else if(copy.breaking)unit.plans().addLast(copy);
+            }
+        }catch(ReflectiveOperationException|RuntimeException failure){
+            throw new ApiException("BUILD_QUEUE_COMMIT_FAILED","Mindustry rejected the native build queue commit: "+failure.getMessage(),409,false,
+                AgentJson.object("expectedCount",plans.size(),"actualCount",unit.plans().size));
+        }
+        List<BuildPlan> actual=unitBuildPlans(player);
+        if(!sameBuildPlans(actual,plans)){
+            List<Map<String,Object>> missing=new ArrayList<>();
+            for(BuildPlan expected:plans){boolean found=actual.stream().anyMatch(a->a.x==expected.x&&a.y==expected.y&&a.block==expected.block&&a.breaking==expected.breaking);if(!found)missing.add(buildPlanDescriptor(expected,missing.size()));}
+            throw new ApiException("BUILD_QUEUE_COMMIT_FAILED","Mindustry native InputHandler did not retain every requested build plan",409,false,
+                AgentJson.object("expectedCount",plans.size(),"actualCount",actual.size(),"missing",missing));
+        }
+        if(plans.isEmpty())agentBuildQueuePaused=false;
+        input.isBuilding=!agentBuildQueuePaused&&!plans.isEmpty();unit.updateBuilding(input.isBuilding);
+    }
+
+    private void publishPreviewBuildPlans(Player player,List<BuildPlan> plans){
+        int group=Math.max(player.lastPreviewPlanGroup(),player.lastPreviewPlanGroupServer())+1;group=Math.max(group,agentBuildPlanGroup+1);
+        mindustry.io.TypeIO.ClientBuildPlans snapshot=new mindustry.io.TypeIO.ClientBuildPlans();snapshot.addAll(plans);
+        player.handlePreviewPlans(group,snapshot);player.lastPreviewPlanTimestamp(arc.util.Time.millis()-101L);player.getPreviewPlans();
+        if(Vars.net!=null&&Vars.net.client())Call.clientPlanSnapshot(group,snapshot);agentBuildPlanGroup=group;
+    }
+
+    private void publishBuildPlans(Player player,List<BuildPlan> plans){
+        commitBuildPlansToUnit(player,plans);publishPreviewBuildPlans(player,plans);
+    }
+
+    private void commitBuildPlansToUnit(Player player,List<BuildPlan> plans){
+        List<BuildPlan> previous=unitBuildPlans(player);
+        try{replaceNativeBuildQueue(player,plans);}
+        catch(RuntimeException failure){try{replaceNativeBuildQueue(player,previous);}catch(RuntimeException ignored){}throw failure;}
+    }
+
+    private List<BuildPlan> localBuildPlans(Player player){
+        if(agentBuildPlanPlayerId!=player.id){agentBuildPlanPlayerId=player.id;agentBuildPlanGroup=-1;agentBuildPlans.clear();agentBuildPlanAuthoritative=false;agentBuildQueuePaused=false;}
+        List<BuildPlan> live=readNativePreviewPlans(player);
+        if(!agentBuildPlanAuthoritative){agentBuildPlans.clear();List<BuildPlan> nativeQueue=unitBuildPlans(player);agentBuildPlans.addAll(nativeQueue.isEmpty()?live:nativeQueue);agentBuildPlanAuthoritative=true;}
+        boolean pruned=agentBuildPlans.removeIf(this::buildPlanComplete);
+        if(pruned||!sameBuildPlans(live,agentBuildPlans)||!sameBuildPlans(unitBuildPlans(player),agentBuildPlans))publishBuildPlans(player,agentBuildPlans);
+        return new ArrayList<>(agentBuildPlans);
+    }
+
+    private void applyBuildPlans(Player player,List<BuildPlan> plans){
+        List<BuildPlan> previous=new ArrayList<>(agentBuildPlans);int previousPlayer=agentBuildPlanPlayerId;boolean previousAuthoritative=agentBuildPlanAuthoritative;
+        try{
+            commitBuildPlansToUnit(player,plans);agentBuildPlanPlayerId=player.id;agentBuildPlans.clear();agentBuildPlans.addAll(plans);agentBuildPlanAuthoritative=true;publishPreviewBuildPlans(player,agentBuildPlans);
+        }catch(RuntimeException failure){agentBuildPlanPlayerId=previousPlayer;agentBuildPlans.clear();agentBuildPlans.addAll(previous);agentBuildPlanAuthoritative=previousAuthoritative;throw failure;}
+    }
+
+    private void maintainBuildQueue(){
+        Player player=Vars.player;if(player==null||player.dead()||player.unit()==null||!agentBuildPlanAuthoritative||agentBuildPlans.isEmpty())return;
+        long now=arc.util.Time.millis();if(now-lastBuildQueueReconcile<500L)return;lastBuildQueueReconcile=now;
+        boolean pruned=agentBuildPlans.removeIf(this::buildPlanComplete);List<BuildPlan> live=readNativePreviewPlans(player);List<BuildPlan> actual=unitBuildPlans(player);
+        if(pruned||!sameBuildPlans(live,agentBuildPlans)||!sameBuildPlans(actual,agentBuildPlans))try{publishBuildPlans(player,agentBuildPlans);}catch(ApiException failure){publishAttention("buildQueueCommitFailed:"+player.id,AgentJson.object("type","buildQueueCommitFailed","code",failure.code,"message",failure.getMessage(),"details",failure.details));}
+    }
+
     private void submitBuildPlan(BuildPlan plan){
-        Player player=requireLocalPlayer();
-        if(!player.isBuilder()||player.unit()==null)throw new ApiException("PLAYER_NOT_BUILDER","The local player must control a builder unit to submit world build plans",403,false);
-        player.unit().plans().add(plan);
+        Player player=requireLocalPlayer();if(!player.isBuilder()||player.unit()==null)throw new ApiException("PLAYER_NOT_BUILDER","The local player must control a builder unit to submit world build plans",403,false);
+        List<BuildPlan> updated=localBuildPlans(player);updated.add(plan);applyBuildPlans(player,updated);
+    }
+
+    private void rememberBuildQueue(Player player){
+        int id=player.id;Deque<List<BuildPlan>> undo=buildQueueUndo.computeIfAbsent(id,k->new ArrayDeque<>());
+        undo.addLast(List.copyOf(localBuildPlans(player)));while(undo.size()>32)undo.removeFirst();buildQueueRedo.remove(id);
+    }
+    private Map<String,Object> buildQueueHistory(boolean redo,Map<String,Object> payload){
+        Player player=requireLocalPlayer();if(!player.isBuilder()||player.unit()==null)throw new ApiException("PLAYER_NOT_BUILDER","The local player must control a builder unit to manage its construction plan",409,false);
+        int id=player.id,count=boundedInt(payload.get("count"),1,1,32,"count"),restoredCount=0;
+        Map<Integer,Deque<List<BuildPlan>>> source=redo?buildQueueRedo:buildQueueUndo,target=redo?buildQueueUndo:buildQueueRedo;
+        Deque<List<BuildPlan>> from=source.get(id),to=target.computeIfAbsent(id,k->new ArrayDeque<>());
+        for(int step=0;step<count;step++){if(from==null||from.isEmpty())break;to.addLast(List.copyOf(localBuildPlans(player)));while(to.size()>32)to.removeFirst();applyBuildPlans(player,from.removeLast());restoredCount++;}
+        Map<String,Object> queueReadback=buildQueueList(AgentJson.object());
+        return AgentJson.object("ok",restoredCount>0,"reason",restoredCount>0?null:(redo?"REDO_EMPTY":"UNDO_EMPTY"),"restoredCount",restoredCount,"undoDepth",buildQueueUndo.getOrDefault(id,new ArrayDeque<>()).size(),"redoDepth",buildQueueRedo.getOrDefault(id,new ArrayDeque<>()).size(),"scope","player-build-queue","queueReadback",queueReadback);
+    }
+    private Set<Integer> queuedFootprintPositions(Player player){
+        Set<Integer> positions=new HashSet<>();for(BuildPlan plan:localBuildPlans(player)){if(plan==null||plan.block==null)continue;for(int dy=0;dy<plan.block.size;dy++)for(int dx=0;dx<plan.block.size;dx++){mindustry.world.Tile tile=Vars.world.tile(plan.x+dx,plan.y+dy);if(tile!=null)positions.add(tile.pos());}}return positions;
+    }
+    private Map<String,Integer> buildResourceCost(List<Map<String,Object>> plans){
+        Map<String,Integer> required=new LinkedHashMap<>();for(Map<String,Object> plan:plans){String type=requiredText(plan.get("type"),"type");if(plan.get("x") instanceof Number x&&plan.get("y") instanceof Number y){mindustry.world.Tile existing=Vars.world.tile(x.intValue(),y.intValue());if(existing!=null&&existing.build!=null&&existing.block().name.equals(type))continue;}mindustry.world.Block block=resolveBlock(type);try{Object stacks=block.getClass().getField("requirements").get(block);if(stacks!=null&&stacks.getClass().isArray())for(int i=0;i<java.lang.reflect.Array.getLength(stacks);i++){Object stack=java.lang.reflect.Array.get(stacks,i);Object item=stack.getClass().getField("item").get(stack);int amount=((Number)stack.getClass().getField("amount").get(stack)).intValue();String name=String.valueOf(item.getClass().getField("name").get(item));required.merge(name,amount,Integer::sum);}}catch(ReflectiveOperationException ignored){}}
+        return required;
+    }
+    private Map<String,Object> checkBuildResources(List<Map<String,Object>> plans,boolean includeQueue){
+        Map<String,Integer> required=buildResourceCost(plans);Map<String,Integer> reserved=new LinkedHashMap<>();
+        if(includeQueue)try{Player player=requireLocalPlayer();List<Map<String,Object>> queued=new ArrayList<>();for(BuildPlan plan:localBuildPlans(player))if(plan.block!=null)queued.add(AgentJson.object("type",plan.block.name));reserved.putAll(buildResourceCost(queued));}catch(ApiException ignored){}
+        for(Map.Entry<String,Integer> item:reserved.entrySet())required.merge(item.getKey(),item.getValue(),Integer::sum);
+        Map<String,Object> raw=coreResources(AgentJson.object());Map<String,Object> available=raw.get("items") instanceof Map<?,?> m?stringMap(m):Map.of();Map<String,Object> shortages=new LinkedHashMap<>();
+        for(Map.Entry<String,Integer> cost:required.entrySet()){int have=available.get(cost.getKey()) instanceof Number n?n.intValue():0;if(have<cost.getValue())shortages.put(cost.getKey(),AgentJson.object("requiredIncludingQueue",cost.getValue(),"available",have,"missing",cost.getValue()-have));}
+        if(!shortages.isEmpty())throw new ApiException("INSUFFICIENT_RESOURCES","Not enough core inventory after reserving the existing build queue",409,false,AgentJson.object("shortages",shortages,"plannedBlocks",plans.size()));
+        return AgentJson.object("requiredIncludingQueue",required,"alreadyQueuedReservation",reserved,"available",available);
+    }
+
+    private Map<String,Object> gameConveyorRoute(Map<String,Object> payload){
+        Map<String,Object> a=mapOrEmpty(payload.get("start")),b=mapOrEmpty(payload.get("end"));int sx=requiredInt(a.get("x"),"start.x"),sy=requiredInt(a.get("y"),"start.y"),tx=requiredInt(b.get("x"),"end.x"),ty=requiredInt(b.get("y"),"end.y");requireTile(sx,sy);requireTile(tx,ty);String belt=requiredText(payload.get("type"),"type");resolveBlock(belt);boolean allowBridges=!Boolean.FALSE.equals(payload.get("allowBridges"));boolean intersections=Boolean.TRUE.equals(payload.get("allowIntersections"));ItemBridge bridge=null;if(allowBridges){String bridgeName=optionalText(payload.get("bridgeType"));if(bridgeName.isBlank())bridgeName="bridge-conveyor";mindustry.world.Block raw=Vars.content.getByName(ContentType.block,bridgeName);if(raw instanceof ItemBridge itemBridge)bridge=itemBridge;else throw new ApiException("BRIDGE_TYPE_INVALID","bridgeType must identify an item bridge block",400,false);}
+        int width=Vars.world.width(),height=Vars.world.height();int[] parent=new int[width*height];Arrays.fill(parent,Integer.MIN_VALUE);boolean[] viaBridge=new boolean[width*height];ArrayDeque<Integer> queue=new ArrayDeque<>();Set<Integer> reserved=new HashSet<>("replace".equals(payload.get("mode"))?Set.of():queuedFootprintPositions(requireLocalPlayer()));Object rawAvoid=payload.get("avoid");if(rawAvoid instanceof List<?> avoidList)for(Object value:avoidList){Map<String,Object> point=mapOrEmpty(value);if(point.get("x") instanceof Number px&&point.get("y") instanceof Number py){mindustry.world.Tile avoided=Vars.world.tile(px.intValue(),py.intValue());if(avoided!=null)reserved.add(avoided.pos());}}int start=sy*width+sx,goal=ty*width+tx;if(reserved.contains(Vars.world.tile(sx,sy).pos())||reserved.contains(Vars.world.tile(tx,ty).pos())||Vars.world.tile(sx,sy).build!=null||Vars.world.tile(tx,ty).build!=null)throw new ApiException("ROUTE_ENDPOINT_OCCUPIED","Route endpoints must be empty tiles",409,false);parent[start]=-1;queue.add(start);int[][] dirs={{1,0},{0,1},{-1,0},{0,-1}};int visited=0;
+        while(!queue.isEmpty()&&parent[goal]==Integer.MIN_VALUE&&visited++<width*height){int index=queue.removeFirst(),x=index%width,y=index/width;for(int[] d:dirs){for(int distance=1;distance<=1;distance++){int nx=x+d[0],ny=y+d[1];if(nx<0||ny<0||nx>=width||ny>=height)continue;int next=ny*width+nx;if(parent[next]!=Integer.MIN_VALUE)continue;mindustry.world.Tile tile=Vars.world.tile(nx,ny);if(tile.build!=null&&!(intersections&&tile.block().name.equals(belt))||reserved.contains(tile.pos()))continue;parent[next]=index;queue.addLast(next);}}
+            if(bridge!=null&&!viaBridge[index])for(int[] d:dirs)for(int distance=2;distance<=bridge.range+1;distance++){int nx=x+d[0]*distance,ny=y+d[1]*distance;if(nx<0||ny<0||nx>=width||ny>=height)break;int next=ny*width+nx;if(parent[next]!=Integer.MIN_VALUE)continue;mindustry.world.Tile end=Vars.world.tile(nx,ny);if(end.build!=null||reserved.contains(end.pos())||!bridge.positionsValid(x,y,nx,ny))continue;parent[next]=index;viaBridge[next]=true;queue.addLast(next);}}
+        if(parent[goal]==Integer.MIN_VALUE)throw new ApiException("PATH_NOT_FOUND",allowBridges?"No conveyor/bridge route exists":"No clear conveyor route exists",409,false);List<Integer> path=new ArrayList<>();for(int at=goal;at>=0;at=parent[at])path.add(at);java.util.Collections.reverse(path);List<Map<String,Object>> plans=new ArrayList<>(),pathInfo=new ArrayList<>(),bridgeInfo=new ArrayList<>();Set<Integer> planned=new HashSet<>();
+        for(int i=0;i<path.size();i++){int index=path.get(i),x=index%width,y=index/width;boolean prev=i>0&&viaBridge[index],next=i+1<path.size()&&viaBridge[path.get(i+1)];String type=belt;Object config=null;if(prev||next){type=bridge.name;int partner=prev?path.get(i-1):path.get(i+1);config=AgentJson.object("x",partner%width,"y",partner/width);}else{int[] p=i+1<path.size()?new int[]{path.get(i+1)%width,path.get(i+1)/width}:i>0?new int[]{path.get(i-1)%width,path.get(i-1)/width}:new int[]{x+1,y};int[] c={x,y};plans.add(AgentJson.object("x",x,"y",y,"type",belt,"rotation",directionBetween(c,p)));planned.add(index);pathInfo.add(AgentJson.object("x",x,"y",y,"type",belt));continue;}
+            Map<String,Object> plan=AgentJson.object("x",x,"y",y,"type",type,"rotation",0,"config",config);if(planned.add(index))plans.add(plan);pathInfo.add(AgentJson.object("x",x,"y",y,"type",type));if(next){int partner=path.get(i+1);bridgeInfo.add(AgentJson.object("from",AgentJson.object("x",x,"y",y),"to",AgentJson.object("x",partner%width,"y",partner/width)));}}
+        if(plans.isEmpty())throw new ApiException("EMPTY_ROUTE","No new route blocks are needed",409,false);if(plans.size()>1000)throw new ApiException("ROUTE_TOO_LONG","Conveyor route exceeds 1000 blocks",413,false);Map<String,Object> resources=checkBuildResources(plans,!"replace".equals(payload.get("mode")));Map<String,Object> result=buildQueueAdd(AgentJson.object("plans",plans,"mode",payload.getOrDefault("mode","append")));result.put("path",pathInfo);result.put("bridges",bridgeInfo);result.put("resourceCheck",resources);return result;
+    }
+
+    private Map<String,Object> gameSchematicSearch(Map<String,Object> payload){
+        if(Vars.schematics==null)throw new ApiException("SCHEMATIC_LIBRARY_UNAVAILABLE","Mindustry schematic library unavailable",503,true);String query=optionalText(payload.get("query")).toLowerCase(Locale.ROOT);int limit=boundedInt(payload.get("limit"),20,1,100,"limit");List<Map<String,Object>> matches=new ArrayList<>();for(Schematic schematic:Vars.schematics.all()){String name=schematic.name(),file=schematic.file==null?"":schematic.file.name(),tags=schematic.tags==null?"":schematic.tags.toString();if(query.isBlank()||name.toLowerCase(Locale.ROOT).contains(query)||file.toLowerCase(Locale.ROOT).contains(query)||tags.toLowerCase(Locale.ROOT).contains(query))matches.add(AgentJson.object("name",name,"file",file,"width",schematic.width,"height",schematic.height,"tiles",schematic.tiles.size,"tags",tags));if(matches.size()>=limit)break;}return AgentJson.object("matches",matches,"total",matches.size());
+    }
+    private Map<String,Object> gameSchematicPlace(Map<String,Object> payload){
+        if(Vars.schematics==null)throw new ApiException("SCHEMATIC_LIBRARY_UNAVAILABLE","Mindustry schematic library unavailable",503,true);String query=requiredText(payload.get("name"),"name");Schematic selected=null;for(Schematic schematic:Vars.schematics.all())if(schematic.name().equalsIgnoreCase(query)||(schematic.file!=null&&schematic.file.name().equalsIgnoreCase(query))){selected=schematic;break;}if(selected==null)throw new ApiException("SCHEMATIC_NOT_FOUND","No exact schematic name or file matched",404,false);
+        int x=requiredInt(payload.get("x"),"x"),y=requiredInt(payload.get("y"),"y");requireTile(x,y);arc.struct.Seq<BuildPlan> buildPlans=Vars.schematics.toPlans(selected,x,y);List<Map<String,Object>> plans=new ArrayList<>();for(BuildPlan plan:buildPlans){if(plan.block==null)continue;Map<String,Object> item=AgentJson.object("x",plan.x,"y",plan.y,"type",plan.block.name,"rotation",plan.rotation);if(plan.config!=null)item.put("config",plan.config);plans.add(item);}if(plans.isEmpty())throw new ApiException("EMPTY_SCHEMATIC","Schematic has no buildable blocks",409,false);Map<String,Object> resources=checkBuildResources(plans,!"replace".equals(payload.get("mode")));Map<String,Object> result=buildQueueAdd(AgentJson.object("plans",plans,"mode",payload.getOrDefault("mode","append")));result.put("schematic",selected.name());result.put("resourceCheck",resources);return result;
+    }
+
+    private Map<String,Object> gamePowerRoute(Map<String,Object> payload){
+        Map<String,Object> from=mapOrEmpty(payload.get("from")),to=mapOrEmpty(payload.get("to"));int fx=requiredInt(from.get("x"),"from.x"),fy=requiredInt(from.get("y"),"from.y"),tx=requiredInt(to.get("x"),"to.x"),ty=requiredInt(to.get("y"),"to.y");mindustry.world.Tile source=requireTile(fx,fy),target=requireTile(tx,ty);if(source.build==null||target.build==null)throw new ApiException("POWER_ENDPOINT_REQUIRED","from and to must be existing buildings",409,false);
+        String requested=optionalText(payload.get("nodeType"));List<String> names=requested.isBlank()?List.of("kinetic-tower","beam-node","surge-tower","large-power-node","power-node"):List.of(requested);ApiException lastFailure=null;
+        for(String name:names){mindustry.world.Block raw=Vars.content.getByName(ContentType.block,name);if(!(raw instanceof PowerNode node))continue;try{Map<String,Object> routePlan=planPowerRoute(node,fx,fy,tx,ty,"replace".equals(payload.get("mode")));@SuppressWarnings("unchecked") List<Map<String,Object>> plans=(List<Map<String,Object>>)routePlan.get("plans");Map<String,Object> resources=checkBuildResources(plans,!"replace".equals(payload.get("mode")));Map<String,Object> result=buildQueueAdd(AgentJson.object("plans",plans,"mode",payload.getOrDefault("mode","append")));result.put("route",routePlan.get("route"));result.put("nodeType",node.name);result.put("nodeRange",node.laserRange);result.put("linksOnlyBetweenNodes",true);result.put("endpointsLeftUnconnected",true);result.put("resourceCheck",resources);return result;}catch(ApiException failure){lastFailure=failure;if(!requested.isBlank())throw failure;}}
+        if(lastFailure!=null)throw lastFailure;throw new ApiException("POWER_NODE_TYPE_NOT_FOUND","No supported power node type is available",404,false);
+    }
+    private Map<String,Object> planPowerRoute(PowerNode node,int fx,int fy,int tx,int ty,boolean replaceQueue){
+        int range=Math.max(2,(int)node.laserRange-1),width=Vars.world.width(),height=Vars.world.height();Set<Integer> reserved=replaceQueue?Set.of():queuedFootprintPositions(requireLocalPlayer());int[] parent=new int[width*height];Arrays.fill(parent,Integer.MIN_VALUE);ArrayDeque<Integer> queue=new ArrayDeque<>();
+        for(int y=Math.max(0,fy-range);y<=Math.min(height-1,fy+range);y++)for(int x=Math.max(0,fx-range);x<=Math.min(width-1,fx+range);x++){mindustry.world.Tile tile=Vars.world.tile(x,y);if(tile.build==null&&!reserved.contains(tile.pos())&&Math.hypot(x-fx,y-fy)<=range){int index=y*width+x;parent[index]=-1;queue.add(index);}}
+        int end=-1,visited=0;int[][] dirs={{1,0},{-1,0},{0,1},{0,-1}};while(!queue.isEmpty()&&visited++<width*height){int index=queue.removeFirst(),x=index%width,y=index/width;if(Math.hypot(x-tx,y-ty)<=range){end=index;break;}for(int[] d:dirs){int nx=x+d[0],ny=y+d[1];if(nx<0||ny<0||nx>=width||ny>=height)continue;int next=ny*width+nx;if(parent[next]!=Integer.MIN_VALUE)continue;mindustry.world.Tile tile=Vars.world.tile(nx,ny);if(tile.build!=null||reserved.contains(tile.pos()))continue;parent[next]=index;queue.addLast(next);}}
+        if(end<0)throw new ApiException("POWER_ROUTE_BLOCKED","No free route through the map between endpoint ranges",409,false);List<Integer> path=new ArrayList<>();for(int at=end;at>=0;at=parent[at])path.add(at);java.util.Collections.reverse(path);
+        List<Map<String,Object>> plans=new ArrayList<>(),route=new ArrayList<>();int previous=-1,step=range;for(int i=0;i<path.size();i+=step){int index=path.get(i),x=index%width,y=index/width;Map<String,Object> plan=AgentJson.object("x",x,"y",y,"type",node.name,"rotation",0);if(previous>=0)plan.put("config",previous);plans.add(plan);route.add(AgentJson.object("x",x,"y",y,"type",node.name,"linksToPrevious",previous>=0));previous=Vars.world.tile(x,y).pos();if(plans.size()>128)throw new ApiException("POWER_ROUTE_TOO_LONG","Power route requires more than 128 nodes",413,false);}
+        return AgentJson.object("plans",plans,"route",route);
+    }
+
+    private Map<String,Object> gameAutodrill(Map<String,Object> payload){
+        int x1=requiredInt(payload.get("x1"),"x1"),y1=requiredInt(payload.get("y1"),"y1"),x2=requiredInt(payload.get("x2"),"x2"),y2=requiredInt(payload.get("y2"),"y2");if(x2<x1||y2<y1||(long)(x2-x1+1)*(y2-y1+1)>10000)throw new ApiException("INVALID_AREA","Autodrill area invalid or exceeds 10000 tiles",400,false);
+        Team team=requireLocalPlayer().team();String ore=optionalText(payload.get("ore"));int limit=boundedInt(payload.get("maxDrills"),16,1,32,"maxDrills");Map<String,Object> output=mapOrEmpty(payload.get("output"));int outputX=output.get("x") instanceof Number n?n.intValue():-1,outputY=output.get("y") instanceof Number n?n.intValue():-1;List<Drill> drills=new ArrayList<>();for(String name:List.of("airblast-drill","laser-drill","pneumatic-drill","mechanical-drill")){mindustry.world.Block block=Vars.content.getByName(ContentType.block,name);if(block instanceof Drill drill)drills.add(drill);}drills.sort((a,b)->Integer.compare(b.tier,a.tier));
+        List<Map<String,Object>> plans=new ArrayList<>(),spots=new ArrayList<>();Set<Integer> covered="replace".equals(payload.get("mode"))?new HashSet<>():new HashSet<>(queuedFootprintPositions(requireLocalPlayer()));for(int y=y1;y<=y2&&plans.size()<limit;y++)for(int x=x1;x<=x2&&plans.size()<limit;x++){mindustry.world.Tile tile=requireTile(x,y);Item drop=tile.drop();if(drop==null||(!ore.isBlank()&&!ore.equals(drop.name))||tile.build!=null||covered.contains(tile.pos()))continue;Drill chosen=null;int rotation=0,outX=x+2,outY=y+1;ApiException resourceFailure=null;for(Drill drill:drills){if(!drill.canPlaceOn(tile,team,0))continue;int size=drill.size,rot=0;if(outputX>=0&&outputY>=0){double dx=outputX-(x+size/2.0),dy=outputY-(y+size/2.0);rot=Math.abs(dx)>=Math.abs(dy)?(dx>=0?0:2):(dy>=0?1:3);}int ox=x+(rot==0?size:rot==2?-1:size/2),oy=y+(rot==1?size:rot==3?-1:size/2);mindustry.world.Tile out=Vars.world.tile(ox,oy);if(out==null||out.build!=null||!drill.canPlaceOn(tile,team,rot))continue;boolean footprintFree=true;for(int dy=0;dy<size;dy++)for(int dx=0;dx<size;dx++){mindustry.world.Tile part=Vars.world.tile(x+dx,y+dy);if(part==null||part.build!=null||covered.contains(part.pos()))footprintFree=false;}if(!footprintFree)continue;List<Map<String,Object>> candidatePlans=new ArrayList<>(plans);candidatePlans.add(AgentJson.object("x",x,"y",y,"type",drill.name,"rotation",rot));try{checkBuildResources(candidatePlans,!"replace".equals(payload.get("mode")));}catch(ApiException failure){if("INSUFFICIENT_RESOURCES".equals(failure.code)){resourceFailure=failure;continue;}throw failure;}chosen=drill;rotation=rot;outX=ox;outY=oy;break;}if(chosen==null){if(resourceFailure!=null&&plans.isEmpty())throw resourceFailure;continue;}plans.add(AgentJson.object("x",x,"y",y,"type",chosen.name,"rotation",rotation));spots.add(AgentJson.object("x",x,"y",y,"ore",drop.name,"drill",chosen.name,"tier",chosen.tier,"rotation",rotation,"outputX",outX,"outputY",outY));for(int dy=0;dy<chosen.size;dy++)for(int dx=0;dx<chosen.size;dx++)covered.add(Vars.world.tile(x+dx,y+dy).pos());}
+        if(plans.isEmpty())throw new ApiException("NO_DRILL_SPOTS","No mineable ore tiles with free drill footprints",409,false);Map<String,Object> resources=checkBuildResources(plans,!"replace".equals(payload.get("mode")));Map<String,Object> result=buildQueueAdd(AgentJson.object("plans",plans,"mode",payload.getOrDefault("mode","append")));result.put("drills",spots);result.put("resourceCheck",resources);result.put("logistics",AgentJson.object("status","not-requested","reason","Supply output target with output:{x,y} to auto-route belts and bridges"));if(outputX>=0&&outputY>=0&&!spots.isEmpty()&&!"preview".equals(payload.get("mode"))){
+            mindustry.world.Tile target=Vars.world.tile(outputX,outputY);List<int[]> endpoints=new ArrayList<>();
+            if(target!=null&&target.build==null){endpoints.add(new int[]{outputX,outputY});for(int[] d:new int[][]{{1,0},{-1,0},{0,1},{0,-1}}){int ex=outputX+d[0],ey=outputY+d[1];mindustry.world.Tile candidate=Vars.world.tile(ex,ey);if(candidate!=null&&candidate.build==null)endpoints.add(new int[]{ex,ey});}}
+            else if(target!=null&&target.build!=null){mindustry.gen.Building targetBuild=target.build;for(int dy=-6;dy<=6;dy++)for(int dx=-6;dx<=6;dx++){mindustry.world.Tile candidate=Vars.world.tile(outputX+dx,outputY+dy);if(candidate==null||candidate.build!=null)continue;boolean adjacent=false;for(int[] d:new int[][]{{1,0},{-1,0},{0,1},{0,-1}}){mindustry.world.Tile neighbour=Vars.world.tile(candidate.x+d[0],candidate.y+d[1]);if(neighbour!=null&&neighbour.build==targetBuild){adjacent=true;break;}}if(adjacent)endpoints.add(new int[]{candidate.x,candidate.y});}}
+            List<Map<String,Object>> routes=new ArrayList<>(),unrouted=new ArrayList<>();Set<Integer> usedEndpoints=new HashSet<>();
+            for(int i=0;i<spots.size();i++){Map<String,Object> spot=spots.get(i);int sx=((Number)spot.get("outputX")).intValue(),sy=((Number)spot.get("outputY")).intValue();List<int[]> candidates=new ArrayList<>(endpoints);candidates.sort(Comparator.comparingInt(point->Math.abs(point[0]-sx)+Math.abs(point[1]-sy)));List<Map<String,Object>> avoid=new ArrayList<>();for(int j=0;j<spots.size();j++)if(j!=i){Map<String,Object> other=spots.get(j);avoid.add(AgentJson.object("x",other.get("outputX"),"y",other.get("outputY")));}ApiException routeFailure=null;boolean routed=false;for(int[] endpoint:candidates){int endpointPos=Vars.world.tile(endpoint[0],endpoint[1]).pos();if(usedEndpoints.contains(endpointPos))continue;try{Map<String,Object> route=gameConveyorRoute(AgentJson.object("start",AgentJson.object("x",sx,"y",sy),"end",AgentJson.object("x",endpoint[0],"y",endpoint[1]),"type","conveyor","allowBridges",true,"bridgeType","bridge-conveyor","avoid",avoid,"mode","append"));routes.add(AgentJson.object("drill",AgentJson.object("x",spot.get("x"),"y",spot.get("y")),"from",AgentJson.object("x",sx,"y",sy),"to",AgentJson.object("x",endpoint[0],"y",endpoint[1]),"path",route.get("path"),"bridges",route.get("bridges"),"resourceCheck",route.get("resourceCheck")));usedEndpoints.add(endpointPos);routed=true;break;}catch(ApiException failure){routeFailure=failure;}}if(!routed)unrouted.add(AgentJson.object("drill",AgentJson.object("x",spot.get("x"),"y",spot.get("y")),"output",AgentJson.object("x",sx,"y",sy),"reason",routeFailure==null?"NO_FREE_CORE_ENDPOINT":routeFailure.code,"message",routeFailure==null?"No unused empty target tile adjacent to destination":routeFailure.getMessage()));}
+            String logisticsStatus=unrouted.isEmpty()?"queued":routes.isEmpty()?"blocked":"partial";result.put("logistics",AgentJson.object("status",logisticsStatus,"routes",routes,"unrouted",unrouted,"routeCount",routes.size()));result.put("queueReadback",buildQueueList(AgentJson.object()));
+        }return result;
+    }
+
+    private Map<String,Object> gameFillArea(Map<String,Object> payload){
+        int x1=requiredInt(payload.get("x1"),"x1"),y1=requiredInt(payload.get("y1"),"y1"),x2=requiredInt(payload.get("x2"),"x2"),y2=requiredInt(payload.get("y2"),"y2");
+        if(x2<x1||y2<y1||(long)(x2-x1+1)*(y2-y1+1)>256)throw new ApiException("INVALID_AREA","game.fillArea is limited to 256 tiles per batch",400,false);
+        String type=requiredText(payload.get("type"),"type");int rotation=boundedInt(payload.get("rotation"),0,0,3,"rotation");
+        mindustry.world.Block block=resolveBlock(type);if(block.size!=1)throw new ApiException("FAST_FILL_BLOCK_SIZE","game.fillArea supports size-1 blocks; use a named plan for multi-tile blocks",400,false);
+        List<Map<String,Object>> plans=new ArrayList<>();Set<Integer> reserved="replace".equals(payload.get("mode"))?Set.of():queuedFootprintPositions(requireLocalPlayer());for(int y=y1;y<=y2;y++)for(int x=x1;x<=x2;x++){mindustry.world.Tile tile=requireTile(x,y);if(tile.build==null&&!reserved.contains(tile.pos()))plans.add(AgentJson.object("x",x,"y",y,"type",type,"rotation",rotation));}
+        if(plans.isEmpty())throw new ApiException("NO_FREE_TILES","The requested area contains no free tiles",409,false);
+        // Preflight exact cumulative item cost against the live allied core inventory.
+        Map<String,Object> resources=checkBuildResources(plans,!"replace".equals(payload.get("mode")));Map<String,Integer> required=(Map<String,Integer>)resources.get("requiredIncludingQueue");Map<String,Object> available=(Map<String,Object>)resources.get("available");
+        Map<String,Object> result=buildQueueAdd(AgentJson.object("plans",plans,"mode",payload.getOrDefault("mode","append")));
+        result.put("requestedTiles",(x2-x1+1)*(y2-y1+1));result.put("freeTiles",plans.size());result.put("resourceCost",required);result.put("resourceReadback",available);return result;
+    }
+
+    private ApiException buildPlanNotPlaceable(mindustry.world.Block block,int x,int y,int rotation){
+        List<Map<String,Object>> underlying=new ArrayList<>();
+        for(int dy=0;dy<block.size;dy++)for(int dx=0;dx<block.size;dx++){
+            int tx=x+dx,ty=y+dy;mindustry.world.Tile part=Vars.world.tile(tx,ty);
+            underlying.add(AgentJson.object("x",tx,"y",ty,"floor",part==null?"out-of-world":part.floor().name,
+                "overlay",part==null?"out-of-world":part.overlay().name,"block",part==null?"out-of-world":part.block().name));
+        }
+        return new ApiException("BUILD_PLAN_NOT_PLACEABLE","Block "+block.name+" cannot be placed at this location",409,false,
+            AgentJson.object("x",x,"y",y,"type",block.name,"rotation",rotation,"reason","PLACEMENT_RULES_REJECTED",
+                "message","Mindustry placement rules reject the floor, footprint, environment or occupied tiles","underlyingBlocks",underlying));
     }
 
     private Map<String,Object> buildQueueAdd(Map<String,Object> payload){
-        Player player=requireLocalPlayer();if(!player.isBuilder())throw new ApiException("PLAYER_NOT_BUILDER","A builder unit is required",403,false);
+        Player player=requireLocalPlayer();if(!player.isBuilder()||player.unit()==null)throw new ApiException("PLAYER_NOT_BUILDER","A builder unit is required",403,false);
         Object raw=payload.get("plans");if(!(raw instanceof List<?> list)||list.isEmpty())throw new ApiException("INVALID_ARGUMENT","plans must be a non-empty array",400,false);
         String mode=optionalText(payload.get("mode"));if(mode.isBlank())mode="append";if(!Set.of("append","replace","preview").contains(mode))throw new ApiException("INVALID_ARGUMENT","mode must be append, replace or preview",400,false);
-        List<Map<String,Object>> accepted=new ArrayList<>(),rejected=new ArrayList<>();List<BuildPlan> parsed=new ArrayList<>();
-        for(Object value:list){Map<String,Object> item=mapOrEmpty(value);int x=requiredInt(item.get("x"),"plans.x"),y=requiredInt(item.get("y"),"plans.y");try{requireTile(x,y);mindustry.world.Block block=resolveBlock(requiredText(item.get("type"),"plans.type"));Object config=item.containsKey("config")?resolveConfig(block,item.get("config")):null;parsed.add(new BuildPlan(x,y,boundedInt(item.get("rotation"),0,0,3,"rotation"),block,config));accepted.add(AgentJson.object("x",x,"y",y,"type",block.name));}catch(ApiException failure){rejected.add(AgentJson.object("x",x,"y",y,"reason",failure.code));}}
-        if("preview".equals(mode))return AgentJson.object("accepted",List.of(),"rejected",rejected,"preview",accepted);
-        if(!rejected.isEmpty()&&parsed.isEmpty())return AgentJson.object("accepted",List.of(),"rejected",rejected);
-        if("replace".equals(mode))player.unit().plans().clear();for(BuildPlan plan:parsed)player.unit().plans().add(plan);
-        return AgentJson.object("accepted",accepted,"rejected",rejected,"total",player.unit().plans().size,"syncState","clientSnapshot");
+        List<Map<String,Object>> accepted=new ArrayList<>(),rejected=new ArrayList<>(),alreadyPresent=new ArrayList<>();List<BuildPlan> parsed=new ArrayList<>();
+        for(Object value:list){Map<String,Object> item=mapOrEmpty(value);int x=requiredInt(item.get("x"),"plans.x"),y=requiredInt(item.get("y"),"plans.y");try{mindustry.world.Tile tile=requireTile(x,y);mindustry.world.Block block=resolveBlock(requiredText(item.get("type"),"plans.type"));int rotation=boundedInt(item.get("rotation"),0,0,3,"rotation");if(tile.build==null&&!mindustry.world.Build.validPlaceIgnoreUnits(block,player.team(),x,y,rotation,true,true))throw buildPlanNotPlaceable(block,x,y,rotation);Object config=item.get("config")!=null?resolveConfig(block,item.get("config")):null;parsed.add(new BuildPlan(x,y,rotation,block,config));}catch(ApiException e){if("BUILD_PLAN_NOT_PLACEABLE".equals(e.code))throw e;rejected.add(AgentJson.object("x",x,"y",y,"reason",e.code));}}
+        Set<Integer> reserved="replace".equals(mode)?new HashSet<>():queuedFootprintPositions(player),newFootprints=new HashSet<>();List<BuildPlan> valid=new ArrayList<>();
+        for(BuildPlan plan:parsed){boolean conflict=false;for(int dy=0;dy<plan.block.size;dy++)for(int dx=0;dx<plan.block.size;dx++){mindustry.world.Tile tile=Vars.world.tile(plan.x+dx,plan.y+dy);if(tile==null||reserved.contains(tile.pos())||newFootprints.contains(tile.pos())){conflict=true;continue;}if(tile.build!=null&&!(tile.build.tile.x==plan.x&&tile.build.tile.y==plan.y&&tile.block()==plan.block))conflict=true;}
+            if(conflict){rejected.add(AgentJson.object("x",plan.x,"y",plan.y,"reason","BUILD_QUEUE_CONFLICT"));continue;}
+            mindustry.world.Tile tile=Vars.world.tile(plan.x,plan.y);if(tile.build!=null&&tile.block()==plan.block){alreadyPresent.add(AgentJson.object("x",plan.x,"y",plan.y,"type",plan.block.name));continue;}
+            for(int dy=0;dy<plan.block.size;dy++)for(int dx=0;dx<plan.block.size;dx++)newFootprints.add(Vars.world.tile(plan.x+dx,plan.y+dy).pos());valid.add(plan);accepted.add(AgentJson.object("x",plan.x,"y",plan.y,"type",plan.block.name,"beforeType",tile.build==null?"air":tile.block().name));}
+        if("preview".equals(mode))return AgentJson.object("accepted",List.of(),"alreadyPresent",alreadyPresent,"rejected",rejected,"preview",accepted);
+        if(!rejected.isEmpty()&&valid.isEmpty()&&alreadyPresent.isEmpty())throw new ApiException("BUILD_QUEUE_REJECTED","No requested plan can be queued",409,false,AgentJson.object("rejected",rejected));
+        if(!valid.isEmpty()||"replace".equals(mode)){rememberBuildQueue(player);List<BuildPlan> updated="replace".equals(mode)?new ArrayList<>():localBuildPlans(player);updated.addAll(valid);applyBuildPlans(player,updated);}
+        Map<String,Object> readback=buildQueueList(AgentJson.object());List<Map<String,Object>> queued=castMapList(readback.get("plans"));List<Map<String,Object>> missing=new ArrayList<>();for(Map<String,Object> item:accepted)if(queued.stream().noneMatch(q->Objects.equals(q.get("x"),item.get("x"))&&Objects.equals(q.get("y"),item.get("y"))&&Objects.equals(q.get("type"),item.get("type"))))missing.add(item);
+        if(!missing.isEmpty())throw new ApiException("BUILD_QUEUE_READBACK_FAILED","Native player preview queue did not retain requested blocks",409,false,AgentJson.object("missing",missing,"queue",readback));
+        return AgentJson.object("accepted",accepted,"alreadyPresent",alreadyPresent,"rejected",rejected,"total",queued.size(),"syncState","unitBuildQueue+previewSnapshot","queueReadback",readback);
     }
-    private Map<String,Object> buildQueueList(Map<String,Object> payload){Unit unit=requireLocalBuilderUnit();List<Map<String,Object>> plans=new ArrayList<>();for(int i=0;i<unit.plans().size;i++){BuildPlan p=unit.plans().get(i);if(p!=null){Map<String,Object>d=buildPlanDescriptor(p,i);d.put("valid",p.breaking||p.block!=null);plans.add(d);}}return AgentJson.object("plans",plans,"total",plans.size());}
-    private Map<String,Object> buildQueueRemove(Map<String,Object> payload){Unit unit=requireLocalBuilderUnit();Object raw=payload.get("indices");if(!(raw instanceof List<?> list))throw new ApiException("INVALID_ARGUMENT","indices must be an array",400,false);Set<Integer> remove=new HashSet<>();for(Object v:list){if(!(v instanceof Number n))throw new ApiException("INVALID_ARGUMENT","indices must contain integers",400,false);int i=n.intValue();if(i<0||i>=unit.plans().size)throw new ApiException("BUILD_PLAN_INDEX_NOT_FOUND","Build plan index is out of range",404,false);remove.add(i);}List<BuildPlan> kept=new ArrayList<>();List<Integer> removed=new ArrayList<>();for(int i=0;i<unit.plans().size;i++){if(remove.contains(i))removed.add(i);else kept.add(unit.plans().get(i));}unit.plans().clear();for(BuildPlan p:kept)unit.plans().addLast(p);return AgentJson.object("removed",removed,"total",kept.size());}
-    private Map<String,Object> buildQueueClear(){Map<String,Object> r=clearBuildPlan();return AgentJson.object("ok",true,"removedCount",r.get("cleared"));}
-    private Map<String,Object> buildQueueStatus(){Unit u=requireLocalBuilderUnit();BuildPlan p=u.plans().isEmpty()?null:u.plans().first();return AgentJson.object("activePlan",p==null?null:buildPlanDescriptor(p,0),"progress",null,"updateBuilding",u.updateBuilding(),"buildingSpeed",null);}
+    private Map<String,Object> buildQueueList(Map<String,Object> payload){Player player=requireLocalPlayer();List<BuildPlan> queue=unitBuildPlans(player);List<Map<String,Object>> plans=new ArrayList<>();for(int i=0;i<queue.size();i++){BuildPlan plan=queue.get(i);if(plan!=null){Map<String,Object> row=buildPlanDescriptor(plan,i);row.put("valid",plan.breaking||plan.block!=null);plans.add(row);}}return AgentJson.object("plans",plans,"total",plans.size(),"syncState","unitBuildQueue+previewSnapshot");}
+    private Map<String,Object> buildQueueRemove(Map<String,Object> payload){Player player=requireLocalPlayer();List<BuildPlan> current=localBuildPlans(player);Object raw=payload.get("indices");if(!(raw instanceof List<?> list))throw new ApiException("INVALID_ARGUMENT","indices must be an array",400,false);Set<Integer> remove=new HashSet<>();for(Object value:list){if(!(value instanceof Number n))throw new ApiException("INVALID_ARGUMENT","indices must contain integers",400,false);int index=n.intValue();if(index<0||index>=current.size())throw new ApiException("BUILD_PLAN_INDEX_NOT_FOUND","Build plan index is out of range",404,false);remove.add(index);}if(!remove.isEmpty())rememberBuildQueue(player);List<BuildPlan> kept=new ArrayList<>();List<Integer> removed=new ArrayList<>();for(int i=0;i<current.size();i++){if(remove.contains(i))removed.add(i);else kept.add(current.get(i));}if(!removed.isEmpty())applyBuildPlans(player,kept);return AgentJson.object("removed",removed,"total",kept.size(),"queueReadback",buildQueueList(AgentJson.object()));}
+    private Map<String,Object> buildQueueClear(){Player player=requireLocalPlayer();int removed=localBuildPlans(player).size();if(removed>0)rememberBuildQueue(player);applyBuildPlans(player,List.of());return AgentJson.object("ok",true,"removedCount",removed,"queueReadback",buildQueueList(AgentJson.object()));}
+    private Map<String,Object> buildQueueStatus(){Player player=requireLocalPlayer();Unit unit=player.unit();List<BuildPlan> plans=unitBuildPlans(player);BuildPlan first=plans.isEmpty()?null:plans.get(0);return AgentJson.object("activePlan",first==null?null:buildPlanDescriptor(first,0),"progress",first==null?null:first.progress,"updateBuilding",unit!=null&&unit.updateBuilding(),"buildingSpeed",unit==null||unit.type==null?0f:unit.type.buildSpeed,"queueTotal",plans.size());}
     private Map<String,Object> buildQueuePreview(Map<String,Object> payload){Map<String,Object> result=buildQueueAdd(AgentJson.object("plans",payload.get("plans"),"mode","preview"));return AgentJson.object("valid",result.get("preview"),"invalid",result.get("rejected"),"conflicts",List.of(),"nonUnitBlocks",List.of());}
 
     private void purgeEditPreviews(){long now=System.currentTimeMillis();editPreviews.entrySet().removeIf(e->e.getValue().expiresAt<now);}
@@ -1468,7 +1849,10 @@ public final class AgentApiV1 {
         Integer byPlayerId = actor == null ? null : actor.id();
         boolean local = actor != null && Vars.player != null && actor.id() == Vars.player.id();
         int teamId = team == null ? -1 : team.id;
-        Map<String,Object> entry=AgentJson.object("time",System.currentTimeMillis(),"sequence",0,"x",x,"y",y,"change",change,"type",oldType,"newType",newType,"byPlayerId",byPlayerId,"byType",byType,"isLocalPlayer",local,"teamId",teamId);
+        String actorName=actor==null?"":stripMindustryTags(String.valueOf(actor.name)).trim();
+        String configuredAiName=stripMindustryTags(System.getenv().getOrDefault("MLOGLY_AGENT_PLAYER_NAME","Surge Ylloy")).trim();
+        boolean aiActor=!actorName.isBlank()&&actorName.equalsIgnoreCase(configuredAiName);
+        Map<String,Object> entry=AgentJson.object("time",System.currentTimeMillis(),"sequence",0,"x",x,"y",y,"change",change,"type",oldType,"newType",newType,"byPlayerId",byPlayerId,"actorName",actorName,"isAiPlayer",aiActor,"byType",byType,"isLocalPlayer",local,"teamId",teamId);
         String position=x+":"+y; Map<String,Object> priorOwner;
         synchronized(recentBlockOwners){priorOwner=recentBlockOwners.get(position);if("placed".equals(change)){recentBlockOwners.put(position,AgentJson.object("teamId",teamId,"byPlayerId",byPlayerId,"byType",byType));while(recentBlockOwners.size()>50)recentBlockOwners.remove(recentBlockOwners.keySet().iterator().next());}else if("destroyed".equals(change))recentBlockOwners.remove(position);}
         boolean ourBlock=priorOwner!=null&&Vars.player!=null&&Integer.valueOf(Vars.player.team().id).equals(priorOwner.get("teamId"));
@@ -1479,6 +1863,7 @@ public final class AgentApiV1 {
         eventFeed.publish(key, "destroyed".equals(change) ? AgentEventFeed.Priority.HIGH : AgentEventFeed.Priority.NORMAL, entry, System.currentTimeMillis());
         if("destroyed".equals(change) && isCriticalBlock(oldType)){Map<String,Object> attention=AgentJson.object("type","blockDestroyed","reason",criticalReason(byType,teamId),"x",x,"y",y,"block",oldType,"byPlayerId",byPlayerId,"byType",byType,"isLocalPlayer",local,"teamId",teamId,"time",System.currentTimeMillis());synchronized(attentionHistory){attentionHistory.add(attention);if(attentionHistory.size()>256)attentionHistory.remove(0);}eventFeed.publish("critical:"+x+":"+y,AgentEventFeed.Priority.HIGH,attention,System.currentTimeMillis());}
     }
+    private static String stripMindustryTags(String value){return value==null?"":value.replaceAll("\\\\[[^]]*]","");}
     private boolean isCriticalBlock(String type){return type!=null&&(type.contains("core")||type.contains("reactor")||type.contains("turret")||type.contains("foreshadow")||type.contains("spectre"));}
     private String criticalReason(String byType,int teamId){return  ("unit".equals(byType)||"player".equals(byType))&&Vars.player!=null&&teamId>=0&&teamId!=Vars.player.team().id?"enemyHit":"unknown";}
     private List<Map<String,Object>> mapList(Object value){if(!(value instanceof List<?> list))throw new IllegalArgumentException("Expected array");List<Map<String,Object>> out=new ArrayList<>();for(Object item:list)out.add(mapOrEmpty(item));return out;}
@@ -1497,7 +1882,22 @@ public final class AgentApiV1 {
     }
     private void publishAttention(String key,Map<String,Object> event){synchronized(attentionHistory){attentionHistory.add(event);if(attentionHistory.size()>256)attentionHistory.remove(0);}eventFeed.publish(key,AgentEventFeed.Priority.HIGH,event,System.currentTimeMillis());}
     private Map<String,Object> eventFeedPoll(Map<String,Object> payload){int max=boundedInt(payload.get("limit"),64,1,256,"limit");List<Map<String,Object>> out=new ArrayList<>();for(AgentEventFeed.Entry e:eventFeed.drain(max))out.add(AgentJson.object("priority",e.priority().name().toLowerCase(Locale.ROOT),"sequence",e.sequence(),"time",e.time(),"key",e.key(),"event",e.payload()));return AgentJson.object("events",out,"remaining",eventFeed.size());}
-    private Map<String,Object> restoreNamedPlan(Map<String,Object> payload){Map<String,Object> plan=namedPlans.get(requiredText(payload.get("name"),"name"));if(Boolean.TRUE.equals(plan.get("paused")))throw new ApiException("PLAN_PAUSED","Resume the named plan before restore",409,false);List<Map<String,Object>> blocks=castMapList(plan.get("blocks"));Map<String,Object> result=survivalMode()?buildQueueAdd(AgentJson.object("plans",blocks,"mode",optionalText(payload.get("mode")).isBlank()?"append":payload.get("mode"))):applyEdit("place",blocks,true);return AgentJson.object("name",plan.get("name"),"restoredVia",survivalMode()?"build.queue.add":"world.edit.place","result",result);}
+    private Map<String,Object> restoreNamedPlan(Map<String,Object> payload){
+        Map<String,Object> plan=namedPlans.get(requiredText(payload.get("name"),"name"));
+        if(Boolean.TRUE.equals(plan.get("paused")))throw new ApiException("PLAN_PAUSED","Resume the named plan before restore",409,false);
+        List<Map<String,Object>> blocks=castMapList(plan.get("blocks")),pending=new ArrayList<>(),alreadyPresent=new ArrayList<>();
+        for(Map<String,Object> block:blocks){
+            int x=requiredInt(block.get("x"),"x"),y=requiredInt(block.get("y"),"y");mindustry.world.Tile tile=requireTile(x,y);String type=requiredText(block.get("type"),"type");
+            if(tile.build!=null){if(tile.block().name.equals(type)){Map<String,Object> presentPlan=AgentJson.object("x",x,"y",y,"type",type);if(block.get("config")!=null)presentPlan.put("config",block.get("config"));alreadyPresent.add(presentPlan);continue;}throw new ApiException("PLAN_RESTORE_CONFLICT","Saved plan tile is occupied by a different block",409,false,AgentJson.object("x",x,"y",y,"expected",type,"actual",tile.block().name));}
+            Map<String,Object> clean=new LinkedHashMap<>(block);if(clean.get("config")==null)clean.remove("config");pending.add(clean);
+        }
+        if(pending.isEmpty())return AgentJson.object("name",plan.get("name"),"restoredVia","world-readback","alreadyPresent",alreadyPresent,"pendingCount",0,"result",AgentJson.object("accepted",List.of(),"total",0,"verified",true));
+        Map<String,Object> resources=checkBuildResources(pending,!"replace".equals(payload.get("mode")));
+        Map<String,Object> result=buildQueueAdd(AgentJson.object("plans",pending,"mode",optionalText(payload.get("mode")).equals("replace")?"replace":"append"));
+        List<Map<String,Object>> newlyPresent=castMapList(result.get("alreadyPresent"));alreadyPresent.addAll(newlyPresent);
+        List<Map<String,Object>> accepted=castMapList(result.get("accepted"));result.put("resourceCheck",resources);
+        return AgentJson.object("name",plan.get("name"),"restoredVia","build.queue.add","alreadyPresent",alreadyPresent,"pendingCount",accepted.size(),"result",result);
+    }
     private record PendingBlockChange(String oldType,Unit unit,Team team) {}
 
     private boolean isNonUnit(String action,Map<String,Object> item,mindustry.world.Tile tile){
@@ -1524,12 +1924,18 @@ public final class AgentApiV1 {
             if(type==String.class&&raw instanceof String)return raw;
             if(type.getName().equals("mindustry.type.Item")&&name!=null){Object item=Vars.content.getByName(mindustry.ctype.ContentType.item,name);if(item!=null)return item;}
             if(type.isEnum()&&name!=null)try{@SuppressWarnings({"rawtypes","unchecked"}) Object value=Enum.valueOf((Class)type,name);return value;}catch(IllegalArgumentException ignored){}
+            if(type.getName().equals("arc.math.geom.Point2")){
+                if(raw instanceof Map<?,?> point){Map<String,Object> xy=mapOrEmpty(point);if(xy.get("x") instanceof Number px&&xy.get("y") instanceof Number py)return new arc.math.geom.Point2(px.intValue(),py.intValue());}
+                if(raw instanceof Number packed)return arc.math.geom.Point2.unpack(packed.intValue());
+            }
             if(type==Integer.class&&raw instanceof Number n)return n.intValue();
             if(type==Float.class&&raw instanceof Number n)return n.floatValue();
             if(type==Boolean.class&&raw instanceof Boolean)return raw;
         }
         throw new ApiException("INVALID_CONFIG","Configuration value is not accepted by block "+block.name,400,false);
     }
+
+    private Map<String,Object> worldInfo(){requireWorld();return AgentJson.object("width",Vars.world.width(),"height",Vars.world.height(),"tileSize",8);}
 
     private Map<String, Object> queryTile(Map<String, Object> payload) {
         int x = requiredInt(payload.get("x"), "x"), y = requiredInt(payload.get("y"), "y");
@@ -1719,10 +2125,10 @@ public final class AgentApiV1 {
             "health",building==null?null:building.health,"config",building==null?null:objectDescriptor(building.config()));
     }
 
-    private static void requireWorld(){if(Vars.world==null||Vars.world.tiles==null)throw new ApiException("WORLD_UNAVAILABLE","Mindustry world is not initialized",503,true);}
+    private static void requireWorld(){if(Vars.world==null||Vars.world.tiles==null||Vars.world.width()<=0||Vars.world.height()<=0)throw new ApiException("WORLD_UNAVAILABLE","No active Mindustry world is loaded",503,true);}
 
     private static mindustry.world.Tile requireTile(int x,int y) {
-        if(Vars.world==null || Vars.world.tiles==null) throw new ApiException("WORLD_UNAVAILABLE","Mindustry world is not initialized",503,true);
+        requireWorld();
         if(x<0 || y<0 || x>=Vars.world.width() || y>=Vars.world.height()) throw new ApiException("WORLD_COORDINATE_OUT_OF_BOUNDS","Coordinates outside active world",400,false,
             AgentJson.object("x",x,"y",y,"worldWidth",Vars.world.width(),"worldHeight",Vars.world.height()));
         mindustry.world.Tile tile=Vars.world.tile(x,y); if(tile==null)throw new ApiException("TILE_NOT_FOUND","Tile does not exist",404,false); return tile;
@@ -2933,60 +3339,13 @@ public final class AgentApiV1 {
             "stuck",plan.stuck,"initialized",plan.initialized);
     }
 
-    private Map<String,Object> getBuildPlan() {
-        Unit unit=requireLocalBuilderUnit();
-        List<Map<String,Object>> plans=new ArrayList<>();
-        for(int i=0;i<unit.plans().size;i++){BuildPlan plan=unit.plans().get(i);if(plan!=null)plans.add(buildPlanDescriptor(plan,i));}
-        return AgentJson.object("unitId",unit.id,"paused",!unit.updateBuilding(),"updateBuilding",unit.updateBuilding(),
-            "count",plans.size(),"plans",plans,"syncState","clientSnapshot");
-    }
+    private Map<String,Object> getBuildPlan(){Player player=requireLocalPlayer();List<BuildPlan> plans=unitBuildPlans(player);List<Map<String,Object>> rows=new ArrayList<>();for(int i=0;i<plans.size();i++)rows.add(buildPlanDescriptor(plans.get(i),i));Unit unit=player.unit();return AgentJson.object("unitId",unit==null?0:unit.id,"playerId",player.id,"paused",unit==null||!unit.updateBuilding(),"updateBuilding",unit!=null&&unit.updateBuilding(),"count",rows.size(),"plans",rows,"syncState","unitBuildQueue+previewSnapshot");}
 
-    private Map<String,Object> setBuildPlanPaused(boolean paused) {
-        Unit unit=requireLocalBuilderUnit();
-        boolean previous=!unit.updateBuilding();
-        unit.updateBuilding(!paused);
-        return AgentJson.object("ok",true,"paused",paused,"previousPaused",previous,
-            "unitId",unit.id,"planCount",unit.plans().size,"syncState","clientSnapshot");
-    }
+    private Map<String,Object> setBuildPlanPaused(boolean paused){Player player=requireLocalPlayer();Unit unit=player.unit();mindustry.input.InputHandler input=Vars.control==null?null:Vars.control.input;if(unit==null||input==null)throw new ApiException("PLAYER_UNIT_UNAVAILABLE","Local player builder or input handler is unavailable",409,false);boolean previous=agentBuildQueuePaused;agentBuildQueuePaused=paused;input.isBuilding=!paused&&!unit.plans().isEmpty();unit.updateBuilding(input.isBuilding);return AgentJson.object("ok",true,"paused",paused,"previousPaused",previous,"unitId",unit.id,"planCount",unit.plans().size,"syncState","unitBuildQueue+previewSnapshot");}
 
-    private Map<String,Object> editBuildPlan(Map<String,Object> payload) {
-        Unit unit=requireLocalBuilderUnit();
-        int index=requiredInt(payload.get("index"),"index");
-        if(index<0||index>=unit.plans().size)
-            throw new ApiException("BUILD_PLAN_INDEX_NOT_FOUND","No build plan exists at the requested index",404,false);
-        BuildPlan previous=unit.plans().get(index);
-        String mode=requiredText(payload.get("mode"),"mode");
-        int x=payload.containsKey("x")?requiredInt(payload.get("x"),"x"):previous.x;
-        int y=payload.containsKey("y")?requiredInt(payload.get("y"),"y"):previous.y;
-        mindustry.world.Tile tile=requireTile(x,y);
-        BuildPlan replacement;
-        if("break".equals(mode)){
-            replacement=new BuildPlan(x,y);
-        }else if("place".equals(mode)){
-            mindustry.world.Block block=payload.containsKey("type")
-                ?resolveBlock(requiredText(payload.get("type"),"type")):previous.block;
-            if(block==null)throw new ApiException("BUILD_PLAN_TYPE_REQUIRED","A block type is required when changing a break plan to placement",400,false);
-            int rotation=boundedInt(payload.get("rotation"),previous.rotation<0?0:previous.rotation,0,3,"rotation");
-            Object config=payload.containsKey("config")?resolveConfig(block,payload.get("config")):previous.config;
-            replacement=new BuildPlan(x,y,rotation,block,config);
-        }else{
-            throw new ApiException("INVALID_BUILD_PLAN_MODE","mode must be place or break",400,false);
-        }
-        List<BuildPlan> updated=new ArrayList<>(unit.plans().size);
-        for(int i=0;i<unit.plans().size;i++)updated.add(i==index?replacement:unit.plans().get(i));
-        unit.plans().clear();
-        for(BuildPlan plan:updated)unit.plans().addLast(plan);
-        return AgentJson.object("ok",true,"previous",buildPlanDescriptor(previous,index),
-            "plan",buildPlanDescriptor(replacement,index),"count",unit.plans().size,"syncState","clientSnapshot");
-    }
+    private Map<String,Object> editBuildPlan(Map<String,Object> payload){Player player=requireLocalPlayer();List<BuildPlan> plans=localBuildPlans(player);int index=requiredInt(payload.get("index"),"index");if(index<0||index>=plans.size())throw new ApiException("BUILD_PLAN_INDEX_NOT_FOUND","No build plan exists at the requested index",404,false);BuildPlan previous=plans.get(index);String mode=requiredText(payload.get("mode"),"mode");int x=payload.containsKey("x")?requiredInt(payload.get("x"),"x"):previous.x,y=payload.containsKey("y")?requiredInt(payload.get("y"),"y"):previous.y;requireTile(x,y);BuildPlan replacement;if("break".equals(mode))replacement=new BuildPlan(x,y);else if("place".equals(mode)){mindustry.world.Block block=payload.containsKey("type")?resolveBlock(requiredText(payload.get("type"),"type")):previous.block;if(block==null)throw new ApiException("BUILD_PLAN_TYPE_REQUIRED","A block type is required",400,false);int rotation=boundedInt(payload.get("rotation"),previous.rotation<0?0:previous.rotation,0,3,"rotation");Object config=payload.containsKey("config")?resolveConfig(block,payload.get("config")):previous.config;replacement=new BuildPlan(x,y,rotation,block,config);}else throw new ApiException("INVALID_BUILD_PLAN_MODE","mode must be place or break",400,false);plans.set(index,replacement);rememberBuildQueue(player);applyBuildPlans(player,plans);return AgentJson.object("ok",true,"previous",buildPlanDescriptor(previous,index),"plan",buildPlanDescriptor(replacement,index),"count",plans.size(),"syncState","unitBuildQueue+previewSnapshot");}
 
-    private Map<String,Object> clearBuildPlan() {
-        Unit unit=requireLocalBuilderUnit();
-        int removed=unit.plans().size;
-        unit.plans().clear();
-        unit.clearBuilding();
-        return AgentJson.object("ok",true,"cleared",removed,"count",0,"unitId",unit.id,"syncState","clientSnapshot");
-    }
+    private Map<String,Object> clearBuildPlan(){Player player=requireLocalPlayer();int removed=localBuildPlans(player).size();if(removed>0)rememberBuildQueue(player);applyBuildPlans(player,List.of());return AgentJson.object("ok",true,"cleared",removed,"count",0,"unitId",player.unit()==null?0:player.unit().id,"playerId",player.id,"syncState","unitBuildQueue+previewSnapshot");}
 
     private Map<String, Object> patchProgram(Map<String, Object> payload) {
         LogicBlock.LogicBuild processor = requireProcessor(payload);

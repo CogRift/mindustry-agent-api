@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Mlogly — Mindustry Logic</title>
+<style>
+:root{
+ --bg:#f4f2ec;--paper:#fffefa;--ink:#1b211d;--muted:#59645d;--line:#d9ddd5;
+ --primary:#435b35;--on-primary:#fff;--secondary:#65558f;--tertiary:#8b4e2f;
+ --lime:#d8f28b;--lav:#e9e2f5;--blue:#dce9ef;--peach:#f5e1d2;
+ --radius-xl:28px;--radius-lg:20px;--radius-md:12px;
+ --shadow:0 12px 32px #1d28170d;--mono:ui-monospace,SFMono-Regular,Consolas,monospace;
+}
+*{box-sizing:border-box}
+html,body{margin:0;width:100%;height:100%;background:#e8e9e3;color:var(--ink);font-family:Roboto,"Segoe UI",Arial,sans-serif}
+body{display:grid;place-items:center;overflow:hidden}
+.deck{position:relative;width:min(100vw,177.7778vh);height:min(100vh,56.25vw);aspect-ratio:16/9;background:var(--bg);overflow:hidden;box-shadow:0 24px 80px #17201522}
+.slide{position:absolute;inset:0;display:none;padding:6.4% 7.1% 7.4%;overflow:hidden}
+.slide.active{display:flex;flex-direction:column;animation:arrive .24s ease-out}
+@keyframes arrive{from{opacity:.45;transform:translateY(5px)}to{opacity:1;transform:none}}
+.eyebrow{font-size:clamp(10px,.78vw,13px);font-weight:700;letter-spacing:.13em;text-transform:uppercase;color:var(--secondary);margin-bottom:2.5%}
+h1,h2,h3,p{margin:0}
+h1{font-size:clamp(52px,7vw,104px);line-height:.91;letter-spacing:-.065em;font-weight:780;max-width:900px}
+h2{font-size:clamp(32px,4.35vw,64px);line-height:1.02;letter-spacing:-.052em;font-weight:760;max-width:1040px}
+h3{font-size:clamp(16px,1.55vw,23px);line-height:1.12;letter-spacing:-.025em}
+.lead{font-size:clamp(16px,1.55vw,23px);line-height:1.4;color:var(--muted);max-width:690px;margin-top:3%}
+.body{font-size:clamp(12px,1.08vw,16px);line-height:1.45;color:var(--muted)}
+.footer{position:absolute;left:7.1%;right:7.1%;bottom:3.1%;display:flex;justify-content:space-between;align-items:center;color:#747d75;font-size:clamp(9px,.68vw,11px);letter-spacing:.08em}
+.number{color:var(--ink);font-weight:700;font-variant-numeric:tabular-nums}
+.cover{background:var(--lime)}
+.cover .eyebrow{color:#4d612c}
+.cover .lead{color:#3f4b30}
+.cover-art{position:absolute;right:8%;top:19%;width:30%;height:58%;display:grid;place-items:center}
+.orbit{position:absolute;width:100%;aspect-ratio:1;border:1.5px solid #536a34;border-radius:50%;transform:rotate(-25deg) scaleY(.56)}
+.orbit:before,.orbit:after{content:"";position:absolute;border:1.5px solid #536a34;border-radius:50%;inset:15% -8%;transform:rotate(55deg)}
+.orbit:after{inset:-8% 15%;transform:rotate(-55deg)}
+.core{width:44%;aspect-ratio:1;border-radius:32% 68% 58% 42%;background:var(--primary);color:white;display:grid;place-items:center;font-size:clamp(50px,7vw,100px);font-weight:800;letter-spacing:-.1em;transform:rotate(-12deg);box-shadow:0 18px 34px #30462225}
+.cover .footer{color:#536144}
+.cover .number{color:var(--ink)}
+.two-col{display:grid;grid-template-columns:1fr 1fr;gap:6%;align-items:center;flex:1;margin-top:2%}
+.code{background:#202923;color:#e5eee4;border-radius:var(--radius-lg);padding:5%;font:clamp(11px,1vw,15px)/1.9 var(--mono);box-shadow:var(--shadow)}
+.code .comment{color:#95a69a}.code .cmd{color:#d8f28b}.code .arg{color:#d6b7ff}.code .value{color:#f4b98e}
+.rail{display:flex;align-items:stretch;gap:1%;margin-top:7%;width:100%}
+.rail-step{flex:1;min-width:0;padding:2.2% 1.5%;border-top:3px solid var(--primary);background:var(--paper);border-radius:0 0 12px 12px}
+.rail-step:nth-of-type(3n){border-color:var(--secondary)}
+.rail-step b{display:block;font-size:clamp(12px,1.12vw,17px);margin-bottom:8px}
+.rail-step small{display:block;color:var(--muted);font-size:clamp(10px,.82vw,13px);line-height:1.35}
+.rail-arrow{align-self:center;color:#879087;font-size:clamp(15px,1.7vw,25px)}
+.task-grid{display:grid;grid-template-columns:1fr 1fr;gap:3.2%;margin-top:5%;flex:1}
+.task{padding:5.5%;background:var(--paper);border-radius:var(--radius-xl);display:flex;flex-direction:column;justify-content:space-between;box-shadow:var(--shadow)}
+.task.dynamic{background:var(--lav)}
+.task-label{font:700 clamp(10px,.8vw,13px) var(--mono);letter-spacing:.08em;color:var(--primary);margin-bottom:12%}
+.dynamic .task-label{color:var(--secondary)}
+.task strong{font-size:clamp(26px,3vw,44px);line-height:1.02;letter-spacing:-.045em}
+.task p{max-width:390px;margin-top:6%;font-size:clamp(13px,1.12vw,17px);line-height:1.45;color:var(--muted)}
+.arch{display:grid;grid-template-columns:.85fr 1.5fr;gap:7%;align-items:center;flex:1;margin-top:3%}
+.master{background:var(--primary);color:white;border-radius:var(--radius-xl);padding:17% 8%;text-align:center}
+.master strong{font-size:clamp(23px,3vw,44px);letter-spacing:-.04em}
+.nodes{display:grid;grid-template-columns:1fr 1fr;gap:14% 8%;position:relative}
+.node{background:var(--blue);border-radius:var(--radius-lg);padding:13% 5%;text-align:center;font-size:clamp(13px,1.2vw,18px);font-weight:700}
+.node:nth-child(2){background:var(--peach)}.node:nth-child(3){background:var(--lav)}.node:nth-child(4){background:var(--lime)}
+.arch-caption{grid-column:1/-1;text-align:center;margin-top:1%;color:var(--muted);font-size:clamp(11px,.9vw,14px)}
+.metrics{display:grid;grid-template-columns:1fr 1fr;gap:0 8%;margin-top:5%;max-width:850px}
+.metric{display:flex;align-items:baseline;gap:14px;padding:4% 0;border-bottom:1px solid var(--line)}
+.metric strong{font-size:clamp(34px,4.5vw,66px);letter-spacing:-.065em;font-weight:760}
+.metric span{font-size:clamp(12px,1.08vw,16px);color:var(--muted)}
+.status{display:flex;align-items:center;gap:5%;padding:5% 0;margin-top:6%;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+.status strong{font-size:clamp(25px,3.2vw,47px);letter-spacing:-.045em;max-width:48%}
+.status p{max-width:420px;color:var(--muted);font-size:clamp(13px,1.1vw,17px);line-height:1.45}
+.stages{display:grid;grid-template-columns:repeat(3,1fr);gap:2%;margin-top:6%}
+.stage{padding:4% 3%;border-top:3px solid var(--line)}
+.stage.current{border-color:var(--primary)}
+.stage.future{border-color:var(--secondary)}
+.stage b{display:block;font-size:clamp(14px,1.25vw,19px);margin-bottom:10px}
+.stage span{font-size:clamp(11px,.9vw,14px);line-height:1.4;color:var(--muted)}
+.end{background:var(--primary);color:white}
+.end .eyebrow{color:var(--lime)}.end .lead{color:#d8e1d5}
+.end .footer{color:#c3d0c0}.end .number{color:white}
+.nav{position:absolute;right:2%;bottom:2%;display:flex;gap:7px;z-index:5}
+.nav button{width:36px;height:36px;border:0;border-radius:50%;background:#fff;color:var(--ink);font-size:18px;cursor:pointer;box-shadow:0 2px 10px #0002}
+.nav button:focus-visible{outline:3px solid var(--secondary);outline-offset:3px}
+.progress{position:absolute;bottom:0;left:0;height:4px;background:var(--secondary);width:0;z-index:6;transition:width .18s}
+@media(max-aspect-ratio:4/3){.slide{padding:6% 6% 8%}.cover-art{right:4%;opacity:.65}.two-col{gap:3%}.footer{left:6%;right:6%}}
+@media(prefers-reduced-motion:reduce){.slide.active{animation:none}.progress{transition:none}}
+@media print{html,body{display:block;background:white;overflow:visible}.deck{width:100%;height:auto;overflow:visible;box-shadow:none}.slide{position:relative;display:flex!important;width:100%;height:56.25vw;page-break-after:always;animation:none}.nav,.progress{display:none!important}}
+</style>
+</head>
+<body>
+<main class="deck" aria-label="Презентация Mlogly">
+<section class="slide cover active">
+ <div class="eyebrow">Mindustry Logic · архитектура и направление</div>
+ <h1>Mlogly</h1>
+ <p class="lead">Среда визуальной разработки и системного программирования для Mindustry.</p>
+ <div class="cover-art" aria-hidden="true"><div class="orbit"></div><div class="core">M</div></div>
+ <div class="footer"><span>ПРОЕКТНЫЙ ОБЗОР</span><span class="number">01 / 08</span></div>
+</section>
+<section class="slide">
+ <div class="eyebrow">01 · Зачем</div>
+ <h2>От отдельных команд — к структуре программы.</h2>
+ <div class="two-col">
+  <p class="lead">Mlogly проектируется как единая среда для авторинга, сборки и явной отладки многопроцессорных систем Mindustry.</p>
+  <div class="code"><span class="comment">; логика остаётся MLOG</span><br><span class="cmd">set</span> counter <span class="value">0</span><br><span class="arg">:loop</span><br><span class="cmd">op</span> add counter counter <span class="value">1</span><br><span class="cmd">jump</span> 2 lessThan counter <span class="value">10</span><br><span class="cmd">print</span> counter</div>
+ </div>
+ <div class="footer"><span>ПРОБЛЕМА И ЦЕЛЬ</span><span class="number">02 / 08</span></div>
+</section>
+<section class="slide">
+ <div class="eyebrow">02 · Авторинг и сборка</div>
+ <h2>Визуальный исходник. Формальная сборка.</h2>
+ <p class="lead">Планируемый compiler pipeline связывает блоки, семантику и машинный код.</p>
+ <div class="rail">
+  <div class="rail-step"><b>Blockly MIPS</b><small>Граф программы</small></div><div class="rail-arrow">→</div>
+  <div class="rail-step"><b>Frontend</b><small>Символы и типы</small></div><div class="rail-arrow">→</div>
+  <div class="rail-step"><b>IR</b><small>Нормализованная модель</small></div><div class="rail-arrow">→</div>
+  <div class="rail-step"><b>Планирование</b><small>Задачи и ресурсы</small></div><div class="rail-arrow">→</div>
+  <div class="rail-step"><b>MLOG</b><small>Генерация и проверка</small></div>
+ </div>
+ <div class="footer"><span>ЦЕЛЕВАЯ АРХИТЕКТУРА · НЕ ГОТОВАЯ ФУНКЦИЯ</span><span class="number">03 / 08</span></div>
+</section>
+<section class="slide">
+ <div class="eyebrow">03 · Модель выполнения</div>
+ <h2>Static и Dynamic — два контракта.</h2>
+ <div class="task-grid">
+  <article class="task"><div class="task-label">STATIC TASK</div><div><strong>Без разделения</strong><p>Один Worker на экземпляр. Контекст остаётся в процессоре; Yield не сохраняет его.</p></div></article>
+  <article class="task dynamic"><div class="task-label">DYNAMIC TASK</div><div><strong>С продолжением</strong><p>Контекст сохраняется и восстанавливается на Yield между последовательными сегментами.</p></div></article>
+ </div>
+ <div class="footer"><span>КОНТРАКТЫ RUNTIME</span><span class="number">04 / 08</span></div>
+</section>
+<section class="slide">
+ <div class="eyebrow">04 · RTOS</div>
+ <h2>Распределение ресурсов — по фиксированной топологии.</h2>
+ <div class="arch">
+  <div class="master"><strong>Master</strong><p class="body" style="color:#e0e9dc;margin-top:12px">координация</p></div>
+  <div class="nodes"><div class="node">Worker 01</div><div class="node">Worker 02</div><div class="node">Worker 03</div><div class="node">Worker 04</div></div>
+  <p class="arch-caption">Состав и роли задаются конфигурацией. Динамических выборов лидера и миграции задач нет.</p>
+ </div>
+ <div class="footer"><span>ЦЕЛЕВАЯ МОДЕЛЬ RTOS</span><span class="number">05 / 08</span></div>
+</section>
+<section class="slide">
+ <div class="eyebrow">05 · Ограничения платформы</div>
+ <h2>Компилятор должен знать цену каждой инструкции.</h2>
+ <div class="metrics">
+  <div class="metric"><strong>1000</strong><span>инструкций на процессор</span></div>
+  <div class="metric"><strong>64</strong><span>ячейки в cell</span></div>
+  <div class="metric"><strong>512</strong><span>ячеек в bank</span></div>
+  <div class="metric"><strong>2</strong><span>временные шкалы: @tick / @second</span></div>
+ </div>
+ <div class="footer"><span>MINDUSTRY 160.5 · ЦЕЛЕВАЯ ВЕРСИЯ</span><span class="number">06 / 08</span></div>
+</section>
+<section class="slide">
+ <div class="eyebrow">06 · Фактическое состояние</div>
+ <h2>Основа мода развивается. IDE и компилятор — впереди.</h2>
+ <div class="status"><strong>Provider<br>в разработке</strong><p>Мод для Mindustry 160.5: локальный API, обнаружение команд, проверка MLOG и обмен схемами.</p></div>
+ <div class="stages">
+  <div class="stage current"><b>Сейчас</b><span>Game-side provider и API v1 — в разработке.</span></div>
+  <div class="stage future"><b>Далее</b><span>Язык блоков, compiler frontend, планирование RTOS.</span></div>
+  <div class="stage"><b>Позже</b><span>Полная IDE, отладка и интеграция редактора.</span></div>
+ </div>
+ <div class="footer"><span>СТАТУС ПО README И ROADMAP РЕПОЗИТОРИЯ</span><span class="number">07 / 08</span></div>
+</section>
+<section class="slide end">
+ <div class="eyebrow">Mlogly</div>
+ <h2>Сделать сложную логику обозримой. Не скрывая её стоимость.</h2>
+ <p class="lead">Визуальный авторинг · проверяемая компиляция · предсказуемое выполнение.</p>
+ <div class="footer"><span>АРХИТЕКТУРНАЯ ЦЕЛЬ ПРОЕКТА</span><span class="number">08 / 08</span></div>
+</section>
+<div class="progress" id="progress"></div>
+<nav class="nav" aria-label="Навигация по слайдам">
+ <button id="prev" type="button" aria-label="Предыдущий слайд">‹</button>
+ <button id="next" type="button" aria-label="Следующий слайд">›</button>
+</nav>
+</main>
+<script>
+(()=>{const slides=[...document.querySelectorAll('.slide')],bar=document.getElementById('progress');let index=0;
+function show(n){index=Math.max(0,Math.min(slides.length-1,n));slides.forEach((s,i)=>s.classList.toggle('active',i===index));bar.style.width=((index+1)/slides.length*100)+'%';}
+document.getElementById('prev').addEventListener('click',()=>show(index-1));
+document.getElementById('next').addEventListener('click',()=>show(index+1));
+document.addEventListener('keydown',e=>{if(['ArrowRight','PageDown',' '].includes(e.key)){e.preventDefault();show(index+1)}else if(['ArrowLeft','PageUp'].includes(e.key)){e.preventDefault();show(index-1)}else if(e.key==='Home')show(0);else if(e.key==='End')show(slides.length-1)});
+let touchX=null;document.querySelector('.deck').addEventListener('touchstart',e=>{touchX=e.changedTouches[0].clientX},{passive:true});document.querySelector('.deck').addEventListener('touchend',e=>{if(touchX===null)return;const dx=e.changedTouches[0].clientX-touchX;if(Math.abs(dx)>45)show(index+(dx<0?1:-1));touchX=null},{passive:true});show(0)})();
+</script>
+</body>
+</html>

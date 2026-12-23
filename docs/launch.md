@@ -58,3 +58,44 @@ Command:
 KEEP_HEADLESS_LOGS=1 ./gradlew headlessSmoke
 ```
 Run it inside the user scope described above. The smoke harness currently owns startup/teardown; it is not a persistent service unit.
+
+
+## Desktop client runtime (2026-12-20)
+
+The installed Mlogly Agent mod is compiled for Java 26 (class-file version 70).
+The Mindustry crash reports from 2026-12-20 show the client running Java 17
+(class-file support up to version 61), which causes
+`UnsupportedClassVersionError` while loading
+`com.cogrift.mlogly.agent.AgentApiV1`.
+
+Do not use the stock `/usr/bin/mindustry` launcher on this host: its JVM
+selection loop stops at the first matching `java-*-openjdk` directory, so it
+selects Java 17 even though Java 26 is installed. The verified runtime is
+`/usr/lib/jvm/java-26-openjdk/bin/java` (OpenJDK 26.0.2.1).
+
+The user's default launch paths are configured to use Java 26:
+
+- CLI wrapper: `~/.local/bin/mindustry`
+- User desktop entry: `~/.local/share/applications/mindustry.desktop`
+- Repository restart helper defaults to `$HOME/.local/bin/mindustry`
+
+The wrapper executes:
+
+```sh
+/usr/lib/jvm/java-26-openjdk/bin/java -jar /usr/share/java/mindustry/mindustry.jar "$@"
+```
+
+The system-owned `/usr/bin/mindustry` was not modified (it requires root
+authorization). The user-local wrapper takes precedence in interactive shells
+whose PATH includes `~/.local/bin`; the desktop entry calls it by absolute path.
+
+Verification performed:
+- `zsh -ic 'command -v mindustry'` resolves to `~/.local/bin/mindustry`.
+- `bash -n ~/.local/bin/mindustry` passes.
+- `/usr/lib/jvm/java-26-openjdk/bin/java -version` reports OpenJDK 26.0.2.1.
+- The user desktop entry points directly to the wrapper.
+- The restart helper's default executable is the same wrapper.
+
+The CLI wrapper's JVM is pinned explicitly; the system launcher may still select
+Java 17 for callers that bypass the user-local wrapper. A GUI launch was not
+started during this configuration change.

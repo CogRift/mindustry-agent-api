@@ -86,8 +86,11 @@ public final class AgentHttpServer implements AutoCloseable {
     public String webSocketUrl() { return webSocketServer.url(); }
     public List<Map<String, Object>> commandDescriptors() { return agentApi.commandDescriptors(); }
     public boolean activityPanelVisible() { return agentApi.activityPanelVisible(); }
+    public void setActivityPanelVisible(boolean visible) { agentApi.setActivityPanelVisible(visible); }
     public List<Map<String,Object>> activityLog() { return agentApi.activityLog(); }
     public void clearActivityLog() { agentApi.clearActivityLog(); }
+    public Map<String,Object> workerStatus() { return agentApi.workerStatus(); }
+    public List<Map<String,Object>> blockChangeLog() { return agentApi.blockChangeLog(); }
 
     private void handle(HttpExchange exchange) throws IOException {
         try {
