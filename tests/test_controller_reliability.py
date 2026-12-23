@@ -74,7 +74,9 @@ class ControllerReliabilityTests(unittest.TestCase):
 
     def test_model_operation_enum_allows_chat_but_excludes_hallucinated_operations(self):
         allowed = controller.OUTPUT_SCHEMA["properties"]["actions"]["items"]["properties"]["op"]["enum"]
-        self.assertIn("world.query.blocksInRadius", allowed)
+        self.assertNotIn("world.query.blocksInRadius", allowed)
+        self.assertIn("game.autodrill", allowed)
+        self.assertIn("game.conveyorRoute", allowed)
         self.assertNotIn("resources.all", allowed)
         self.assertNotIn("worker.find", allowed)
         self.assertNotIn("worker.runnable", allowed)
@@ -92,7 +94,9 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertNotIn("chat_futures", source)
         self.assertNotIn("worker.list", source)
         self.assertIn("chat_inbox[-8:]", source)
-        self.assertIn("payload exactly {x,y,radius}", controller.SYSTEM)
+        self.assertNotIn("payload exactly {x,y,radius}", controller.SYSTEM)
+        self.assertIn("Never issue raw tile/radius scans", controller.SYSTEM)
+        self.assertIn("game.autodrill", controller.SYSTEM)
         self.assertNotIn("world.query.blocksInRect", controller.OUTPUT_SCHEMA["properties"]["actions"]["items"]["properties"]["op"]["enum"])
         self.assertIn("SINGLE_AGENT_CYCLE_SUBMITTED", source)
         self.assertNotIn("CHAT_FAST_ACK", source)
