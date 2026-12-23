@@ -939,6 +939,22 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(calls[1]["status"], "error")
         self.assertIn("readback=not-run", calls[1]["detail"])
 
+    def test_server_join_uses_backoff_after_capacity_or_transport_failure(self):
+        old_retry = controller.SERVER_JOIN_RETRY_UNTIL
+        controller.SERVER_JOIN_RETRY_UNTIL = 200.0
+        try:
+            payload = {"servers": [{"id": controller.TARGET_SERVER_ID, "state": "online"}]}
+            with patch.object(controller, "tty", return_value=[{"status": "ok", "payload": payload}]) as tty, \
+                 patch.object(controller, "load_json", return_value={}), \
+                 patch.object(controller.time, "monotonic", return_value=100.0), \
+                 patch.object(controller, "log"):
+                result = controller.server_state()
+            self.assertTrue(result["joinBackoff"])
+            self.assertEqual(tty.call_count, 1)
+            self.assertEqual(tty.call_args.args[0], ["raw servers.list {}"])
+        finally:
+            controller.SERVER_JOIN_RETRY_UNTIL = old_retry
+
     def test_chat_rejects_unverified_disconnect_and_world_restart_claims(self):
         for message in (
             "Сессия завершена или игрок отключился. Перезагрузите мир.",
