@@ -547,7 +547,7 @@ def recover_pending_chat(memory):
   if int(message.get("time", 0) or 0) <= last_response: continue
   key=str(message.get("id") or message.get("sequence") or (message.get("playerName"),message.get("time"),message.get("text")))
   if key in known: continue
-  known.add(key); recovered.append(message)
+  known.add(key); message["_controllerReceivedMonotonic"]=time.monotonic(); recovered.append(message)
  if recovered:
   pending.extend(recovered); del pending[:-120]
   log("CHAT_RECOVERED_AFTER_RESTART count="+str(len(recovered)))
@@ -562,7 +562,8 @@ def append_chat_messages(memory, items):
   if AGENT_PLAYER_NAME and AGENT_PLAYER_NAME.casefold() in sender.casefold():
    continue
   key=str(message.get("id") or message.get("sequence") or (message.get("playerName"),message.get("time"),message.get("text")))
-  if key not in known: known.add(key); added.append(message)
+  if key not in known:
+   known.add(key); message["_controllerReceivedMonotonic"]=time.monotonic(); added.append(message)
  if added:
   recent.extend(added); del recent[:-120]; pending.extend(added); del pending[:-120]
  return added
@@ -689,7 +690,7 @@ def main():
       log("INFERENCE_ERROR "+type(e).__name__+": "+str(e)[:400])
      immediate_followup=bool((context or {}).get("_immediate_followup",False))
      inference_future=None; pending_context=None; force_main=not immediate_followup
-    for chat_future,context in list(chat_futures):
+    for chat_future,context,submitted_at in list(chat_futures):
      if chat_future.done():
       try:
        answer=chat_future.result(); actions=answer.get("actions",[])
@@ -697,9 +698,9 @@ def main():
        execute_actions(actions,"chat-interrupt",allow_chat=bool(context.get("chat")),allow_build=agent_present)
        if answer.get("memory"): memory["summary"]=str(answer["memory"])[:600]
        memory["lastChatResponseAt"]=int(time.time()*1000); save_json(MEMORY_FILE,memory)
-       log("CHAT_INFERENCE_DONE messages="+str(len(context.get("chat",[])))+" actions="+str(len(actions)))
+       log("CHAT_INFERENCE_DONE messages="+str(len(context.get("chat",[])))+" latency_ms="+str(int((time.monotonic()-submitted_at)*1000))+" actions="+str(len(actions)))
       except Exception as e: log("CHAT_INFERENCE_ERROR "+type(e).__name__+": "+str(e)[:400])
-      chat_futures.remove((chat_future,context)); force_main=True
+      chat_futures.remove((chat_future,context,submitted_at)); force_main=True
     pending_chat=memory.get("pendingChat",[])
     if pending_chat:
      batch=list(pending_chat[:30])
@@ -709,7 +710,7 @@ def main():
       if result and result[0].get("status")=="ok":
        del memory["pendingChat"][:len(batch)]
        memory["lastChatResponseAt"]=int(time.time()*1000); save_json(MEMORY_FILE,memory)
-       log("CHAT_FASTPATH_REPLY messages="+str(len(batch))+" latency_ms="+str(int((time.time()-float(batch[0].get("time",time.time()*1000)/1000))*1000))
+       log("CHAT_FASTPATH_REPLY messages="+str(len(batch))+" latency_ms="+str(int((time.monotonic()-float(batch[0].get("_controllerReceivedMonotonic",time.monotonic())))*1000))
            +" status=ok")
        continue
     if pending_chat and not chat_futures:
@@ -719,7 +720,7 @@ def main():
      del memory["pendingChat"][:len(batch)]
      context={"goal":"Handle incoming player messages immediately. Reply briefly using chat.send, including to greetings. Convert legitimate requests into safe, verifiable game actions; if not actionable, identify autonomous work. Never invent observations.","chat":batch,"players":state_map.get("player.list",{}),"resources":compact_value(state_map.get("resources.core",{}),700),"memory":{"summary":str(memory.get("summary",""))[:500],"openTasks":memory.get("openTasks",[])[:5],"lastReason":str(memory.get("lastReason",""))[:300]}}
      chat_system=("You are the in-game Mindustry assistant. The user sent a chat message to you. Read the supplied chat batch and reply directly in game chat. Always answer greetings. For every non-empty batch return exactly one action: {\"op\":\"chat.send\",\"payload\":{\"message\":\"brief natural reply\"}}. Do not choose a read-only action instead of replying. Do not ignore a message because it is short. Do not send unsolicited messages. Do not execute game actions in this interrupt. Return only the required JSON object with memory, actions, workerReports. Exact operation: chat.send.")
-     future=inference_executor.submit(infer,context,chat_system,96); chat_futures.append((future,context)); last_chat_submit=time.monotonic()
+     submitted_at=time.monotonic(); future=inference_executor.submit(infer,context,chat_system,96); chat_futures.append((future,context,submitted_at)); last_chat_submit=submitted_at
      log("CHAT_INFERENCE_SUBMITTED messages="+str(len(batch))+" independent=true pending="+str(len(chat_futures))); save_json(MEMORY_FILE,memory)
     if inference_future is None and not chat_futures and not memory.get("pendingChat") and (force_main or time.monotonic()-last_state>=SUMMARY_SECONDS):
      rows=tty(['raw resources.core {}','raw resources.all {}','raw player.list {}','raw worker.list {}','raw plan.list {}'])
