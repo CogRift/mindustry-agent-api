@@ -1828,6 +1828,11 @@ def reject_goal_misaligned_builds(actions, memory, label="single-agent", incomin
  if not isinstance(actions,list) or not isinstance(memory,dict): return actions
  goal=gameplay_goal_text(memory,incoming_messages)
  if not re.search(r"thorium|reactor|торий|реактор",goal,re.I): return actions
+ active=memory.get("activeUserGoal",{}) if isinstance(memory.get("activeUserGoal"),dict) else {}
+ blocked=memory.get("blockedGoal",{}) if isinstance(memory.get("blockedGoal"),dict) else {}
+ if str(active.get("status","pending")).casefold()=="blocked" and blocked.get("status")=="BLOCKED":
+  log("THORIUM_GOAL_ACTIONS_SUPPRESSED reason=goal_already_blocked")
+  return []
  kept=[]
  for action in actions:
   target=unwrap_fast_worker_action(action)

@@ -399,6 +399,14 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual((result["x1"], result["y1"], result["x2"], result["y2"]), (256, 453, 256, 453))
         self.assertTrue(all(isinstance(result[k], int) for k in ("x1", "y1", "x2", "y2")))
 
+    def test_blocked_thorium_goal_suppresses_stale_model_actions(self):
+        memory = {"activeUserGoal": {"text": "построй ториевый реактор", "status": "blocked"}, "blockedGoal": {"status": "BLOCKED", "reason": "SCHEMATIC_NOT_FOUND"}}
+        action = {"op": "worker.remove", "payload": {"x": 2052, "y": 3626}}
+        with patch.object(controller, "log"):
+            result = controller.reject_goal_misaligned_builds([action], memory)
+        self.assertEqual(result, [])
+        self.assertEqual(memory["blockedGoal"]["reason"], "SCHEMATIC_NOT_FOUND")
+
     def test_empty_thorium_schematic_search_blocks_goal_and_sends_one_reply(self):
         memory = {"activeUserGoal": {"text": "построй ториевый реактор", "status": "pending"}}
         reports = [{"time": 1234, "detail": json.dumps({"op": "game.schematicSearch", "status": "ok", "response": {"matches": [], "total": 0}})}]
@@ -1320,7 +1328,7 @@ class ControllerReliabilityTests(unittest.TestCase):
             self.assertEqual(result[0]["error"]["code"], "UNVERIFIED_SESSION_CLAIM")
 
     def test_worker_scan_without_mutation_is_reported_as_error(self):
-        with patch.object(controller, "infer") as infer, patch.object(controller, "report_worker") as report:
+        with patch.dict(controller.ACTIVE_POSSESSIONS, {}, clear=True), patch.object(controller, "infer") as infer, patch.object(controller, "report_worker") as report:
             result = controller.run_worker({"id": "explore", "task": "scan"}, {"players": {"players": []}, "coreLocations": []})
         infer.assert_not_called()
         report.assert_called_once()
@@ -1365,7 +1373,7 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(payload, {"team": 1, "radius": 120})
 
     def test_worker_without_action_reports_error_not_success(self):
-        with patch.object(controller, "infer") as infer, patch.object(controller, "report_worker") as report:
+        with patch.dict(controller.ACTIVE_POSSESSIONS, {}, clear=True), patch.object(controller, "infer") as infer, patch.object(controller, "report_worker") as report:
             result = controller.run_worker({"id": "explore", "task": "scan", "priority": 1}, {"players": {"players": []}, "coreLocations": []})
         infer.assert_not_called()
         report.assert_called_once()
