@@ -89,6 +89,7 @@ public final class AgentApiV1 {
     private final GameIdentity game;
     private final AgentTraceBuffer trace;
     private final AgentOperationStore operations;
+    private final Path agentTraceFile;
     private final AgentTaskStore tasks = new AgentTaskStore(256, 10 * 60 * 1000L);
     private final AgentSessionStore sessions;
     private final String webSocketUrl;
@@ -131,6 +132,7 @@ public final class AgentApiV1 {
     private double lastThreatScanTick;
     private final Map<Integer,Float> coreHealth = new HashMap<>();
     private final Set<String> activeThreatKeys = new HashSet<>();
+    private final Map<Integer, PingSnapshot> playerPingSnapshots = new HashMap<>();
     private long blockChangeSequence;
     private final Map<String,SnapshotState> snapshots = new ConcurrentHashMap<>();
     private String lastAcknowledgedSnapshot;
@@ -160,6 +162,7 @@ public final class AgentApiV1 {
         this.sessions = sessions;
         this.webSocketUrl = webSocketUrl;
         this.operations = new AgentOperationStore(operationJournalFile);
+        this.agentTraceFile = Path.of(System.getProperty("user.home"), ".local/share/Mindustry/mods/mlogly-agent/ai-agent-trace.jsonl");
         Path planFile = operationJournalFile == null ? Path.of(System.getProperty("user.home"), ".local/share/Mindustry/mods/mlogly-agent/plans.json") : operationJournalFile.resolveSibling("named-plans.json");
         this.namedPlans = new NamedPlanStore(planFile);
         Path workerFile = operationJournalFile == null ? Path.of(System.getProperty("user.home"), ".local/share/Mindustry/mods/mlogly-agent/workers.json") : operationJournalFile.resolveSibling("workers.json");
@@ -187,6 +190,7 @@ public final class AgentApiV1 {
                 recordBlockChange(event.tile.x, event.tile.y, "destroyed", event.tile.block().name, null, null, event.tile.build == null ? null : event.tile.build.team);
         });
         Events.run(Trigger.update, this::updatePlayerMovement);
+        Events.run(Trigger.update, this::scanPlayerPings);
         Events.run(Trigger.update, this::scanCriticalThreats);
         Events.run(Trigger.update, this::flushChatFeed);
         Events.run(Trigger.update, this::scanUiChatMessages);
@@ -557,6 +561,7 @@ public final class AgentApiV1 {
             case "world.info" -> worldInfo();
             case "world.query.tile" -> queryTile(payload);
             case "world.query.blocksInRadius" -> queryBlocksInRadius(payload);
+            case "world.query.radar" -> queryRadar(payload);
             case "world.query.teamBlocks" -> queryTeamBlocks(payload);
             case "world.query.blocksInRadiusNext" -> queryBlocksNext(payload);
             case "world.query.blocksInRect" -> queryBlocksInRect(payload, false);
@@ -617,6 +622,16 @@ public final class AgentApiV1 {
     public boolean activityPanelVisible(){return activityPanelEnabled;}
     public void setActivityPanelVisible(boolean visible){activityPanelEnabled=visible;}
     public List<Map<String,Object>> activityLog(){synchronized(activityEntries){return List.copyOf(activityEntries);}}
+    public List<Map<String,Object>> agentTraceLog(){
+        if(!java.nio.file.Files.isRegularFile(agentTraceFile)) return List.of();
+        try{
+            if(java.nio.file.Files.size(agentTraceFile)>4L*1024*1024) return List.of();
+            List<String> lines=java.nio.file.Files.readAllLines(agentTraceFile,java.nio.charset.StandardCharsets.UTF_8);
+            List<Map<String,Object>> result=new ArrayList<>();
+            for(int i=Math.max(0,lines.size()-100);i<lines.size();i++) try{result.add(AgentJson.parseObject(lines.get(i)));}catch(RuntimeException ignored){}
+            return List.copyOf(result);
+        }catch(java.io.IOException ignored){return List.of();}
+    }
     public void clearActivityLog(){clearActivityPanelLog();}
     public Map<String,Object> workerStatus(){return AgentJson.object("workers",workers.list(),"runnable",workers.runnable(8),"reports",workers.reports(50));}
     public List<Map<String,Object>> blockChangeLog(){synchronized(blockChangeHistory){return List.copyOf(blockChangeHistory.subList(Math.max(0,blockChangeHistory.size()-60),blockChangeHistory.size()));}}
@@ -1602,8 +1617,10 @@ public final class AgentApiV1 {
             flush.setAccessible(true);
             for(BuildPlan plan:plans){
                 if(plan==null)continue;BuildPlan copy=plan.copy();
+                // Preserve breaking intent explicitly across BuildPlan.copy().
+                copy.breaking=plan.breaking;
                 if(copy.block!=null){arc.struct.Seq<BuildPlan> one=new arc.struct.Seq<>();one.add(copy);flush.invoke(input,one);}
-                else if(copy.breaking)unit.plans().addLast(copy);
+                else if(copy.breaking){unit.addBuild(copy);}
             }
         }catch(ReflectiveOperationException|RuntimeException failure){
             throw new ApiException("BUILD_QUEUE_COMMIT_FAILED","Mindustry rejected the native build queue commit: "+failure.getMessage(),409,false,
@@ -1816,8 +1833,9 @@ public final class AgentApiV1 {
                     placed.add(AgentJson.object("x",x,"y",y,"type",block.name,"rotation",plan.rotation,"submitted",true));
                 }else if("destroy".equals(action)){
                     if(tile.build==null)throw new ApiException("BUILDING_NOT_FOUND","No building at requested tile",404,false);
-                    BuildPlan plan=new BuildPlan(x,y);plan.breaking=true;submitBuildPlan(plan);
-                    destroyed.add(AgentJson.object("x",x,"y",y,"destroyed",true,"submitted",true));
+                    // Server-authoritative deconstruction; break BuildPlans are not retained by Unit.plans() here.
+                    mindustry.world.Build.beginBreak(player.unit(),player.team(),x,y);
+                    destroyed.add(AgentJson.object("x",x,"y",y,"destroyed",true,"submitted",true,"mode","server-deconstruction"));
                 }else if("config".equals(action)){
                     if(tile.build==null)throw new ApiException("BUILDING_NOT_FOUND","No building at requested tile",404,false);
                     Object config=resolveConfig(tile.build.block,item.get("config"));Call.tileConfig(player,tile.build,config);
@@ -1843,7 +1861,7 @@ public final class AgentApiV1 {
                     }
                     modified.add(AgentJson.object("x",x,"y",y,"submitted",true));
                 }
-            }catch(ApiException failure){failed.add(AgentJson.object("x",x,"y",y,"reason",failure.code));}
+            }catch(ApiException failure){failed.add(AgentJson.object("x",x,"y",y,"reason",failure.code,"message",failure.getMessage(),"details",failure.details));}
         }
         return AgentJson.object("previewId",null,"placed",placed,"destroyed",destroyed,"modified",modified,"failed",failed,"syncState","pending");
     }
@@ -1858,7 +1876,7 @@ public final class AgentApiV1 {
         boolean local = actor != null && Vars.player != null && actor.id() == Vars.player.id();
         int teamId = team == null ? -1 : team.id;
         String actorName=actor==null?"":stripMindustryTags(String.valueOf(actor.name)).trim();
-        String configuredAiName=stripMindustryTags(System.getenv().getOrDefault("MLOGLY_AGENT_PLAYER_NAME","Surge Ylloy")).trim();
+        String configuredAiName=stripMindustryTags(System.getenv().getOrDefault("MLOGLY_AGENT_PLAYER_NAME","AI Agent")).trim();
         boolean aiActor=!actorName.isBlank()&&actorName.equalsIgnoreCase(configuredAiName);
         Map<String,Object> entry=AgentJson.object("time",System.currentTimeMillis(),"sequence",0,"x",x,"y",y,"change",change,"type",oldType,"newType",newType,"byPlayerId",byPlayerId,"actorName",actorName,"isAiPlayer",aiActor,"byType",byType,"isLocalPlayer",local,"teamId",teamId);
         String position=x+":"+y; Map<String,Object> priorOwner;
@@ -1912,6 +1930,52 @@ public final class AgentApiV1 {
         return AgentJson.object("name",plan.get("name"),"restoredVia","build.queue.add","alreadyPresent",alreadyPresent,"pendingCount",accepted.size(),"result",result);
     }
     private record PendingBlockChange(String oldType,Unit unit,Team team) {}
+    private record PingSnapshot(float pingTime,float x,float y,String text) {}
+
+    private void scanPlayerPings(){
+        if(Vars.world==null||!Vars.world.isGenerating()){
+            Set<Integer> seen=new HashSet<>();
+            Groups.player.each(player->{
+                seen.add(player.id);
+                float pingTime=player.pingTime;
+                float px=player.pingX,py=player.pingY;
+                String text=player.pingText==null?"":player.pingText;
+                PingSnapshot previous=playerPingSnapshots.put(player.id,new PingSnapshot(pingTime,px,py,text));
+                if(previous==null) return;
+                boolean targetChanged=Math.abs(previous.x()-px)>0.5f||Math.abs(previous.y()-py)>0.5f||!Objects.equals(previous.text(),text);
+                boolean pingStarted=pingTime>0.05f&&(previous.pingTime()<=0.05f||pingTime>previous.pingTime()+0.12f||targetChanged);
+                if(pingStarted) publishPlayerPointer(player,px,py,text);
+            });
+            playerPingSnapshots.keySet().removeIf(id->!seen.contains(id));
+        }
+    }
+
+    private void publishPlayerPointer(Player player,float worldX,float worldY,String text){
+        int x=Math.max(0,Math.min(Vars.world.width()-1,Math.round(worldX/Vars.tilesize)));
+        int y=Math.max(0,Math.min(Vars.world.height()-1,Math.round(worldY/Vars.tilesize)));
+        mindustry.world.Tile tile=Vars.world.tile(x,y);
+        if(tile==null) return;
+        Map<String,Object> target=AgentJson.object("x",x,"y",y,"block",tile.block().name,
+            "floor",tile.floor()==null?null:tile.floor().name,"overlay",tile.overlay()==null?null:tile.overlay().name,
+            "oreItem",tile.drop()==null?null:tile.drop().name,
+            "building",tile.build==null?null:AgentJson.object("id",tile.build.id,"type",tile.build.block.name,"team",tile.build.team.id,"health",tile.build.health));
+        List<Map<String,Object>> nearbyPlayers=new ArrayList<>(),nearbyUnits=new ArrayList<>(),nearbyBlocks=new ArrayList<>();
+        Groups.player.each(other->{if(other!=player&&Math.abs(other.x-worldX)<=Vars.tilesize*2&&Math.abs(other.y-worldY)<=Vars.tilesize*2)nearbyPlayers.add(AgentJson.object("id",other.id,"name",other.name,"team",other.team().id,"tileX",(int)(other.x/Vars.tilesize),"tileY",(int)(other.y/Vars.tilesize)));});
+        Groups.unit.each(unit->{if(Math.abs(unit.x-worldX)<=Vars.tilesize*2&&Math.abs(unit.y-worldY)<=Vars.tilesize*2)nearbyUnits.add(AgentJson.object("id",unit.id,"type",unit.type==null?"unknown":unit.type.name,"team",unit.team.id,"tileX",(int)(unit.x/Vars.tilesize),"tileY",(int)(unit.y/Vars.tilesize)));});
+        for(int ty=Math.max(0,y-4);ty<=Math.min(Vars.world.height()-1,y+4)&&nearbyBlocks.size()<24;ty++)for(int tx=Math.max(0,x-4);tx<=Math.min(Vars.world.width()-1,x+4)&&nearbyBlocks.size()<24;tx++){
+            mindustry.world.Tile around=Vars.world.tile(tx,ty);
+            if(around!=null&&around.build!=null)nearbyBlocks.add(AgentJson.object("x",tx,"y",ty,"type",around.block().name,"team",around.build.team.id));
+        }
+        long now=System.currentTimeMillis();
+        Map<String,Object> event=AgentJson.object("type","playerPointed","playerId",player.id,"playerName",player.name,"team",player.team().id,
+            "position",AgentJson.object("x",worldX,"y",worldY,"tileX",x,"tileY",y),"text",text,"target",target,
+            "nearbyPlayers",nearbyPlayers,"nearbyUnits",nearbyUnits,"nearbyBlocks",nearbyBlocks,"time",now);
+        publishAttention("player-point:"+player.id, event);
+        Map<String,Object> marker=AgentJson.object("type","playerMapMarkerPlaced","markerType","ping_location","playerId",player.id,"playerName",player.name,
+            "team",player.team().id,"position",AgentJson.object("x",worldX,"y",worldY,"tileX",x,"tileY",y),
+            "target",target,"text",text,"nearbyPlayers",nearbyPlayers,"nearbyUnits",nearbyUnits,"nearbyBlocks",nearbyBlocks,"time",now);
+        publishAttention("player-map-marker:"+player.id,marker);
+    }
 
     private boolean isNonUnit(String action,Map<String,Object> item,mindustry.world.Tile tile){
         if("place".equals(action))return resolveBlock(requiredText(item.get("type"),"type")).size>1;
@@ -1948,7 +2012,21 @@ public final class AgentApiV1 {
         throw new ApiException("INVALID_CONFIG","Configuration value is not accepted by block "+block.name,400,false);
     }
 
-    private Map<String,Object> worldInfo(){requireWorld();return AgentJson.object("width",Vars.world.width(),"height",Vars.world.height(),"tileSize",8);}
+    private Map<String,Object> worldInfo(){
+        requireWorld();
+        mindustry.game.Rules rules=Vars.state!=null?Vars.state.rules:null;
+        mindustry.game.Gamemode mode=rules!=null?rules.mode():null;
+        String mapName=Vars.state!=null&&Vars.state.map!=null?Vars.state.map.name():null;
+        String modeName=rules!=null?rules.modeName:null;
+        if(mapName!=null&&mapName.isBlank())mapName=null;
+        if(modeName!=null&&modeName.isBlank())modeName=null;
+        return AgentJson.object(
+            "width",Vars.world.width(),"height",Vars.world.height(),"tileSize",8,
+            "mapName",mapName,"mode",mode!=null?mode.name():"unknown","modeName",modeName,
+            "sandbox",mode==mindustry.game.Gamemode.sandbox,
+            "attackMode",rules!=null&&rules.attackMode,"pvp",rules!=null&&rules.pvp,
+            "infiniteResources",rules!=null&&rules.infiniteResources,"editor",rules!=null&&rules.editor);
+    }
 
     private Map<String, Object> queryTile(Map<String, Object> payload) {
         int x = requiredInt(payload.get("x"), "x"), y = requiredInt(payload.get("y"), "y");
@@ -1967,6 +2045,41 @@ public final class AgentApiV1 {
         blocks.sort(Comparator.comparingInt((Map<String,Object>b)->((Number)b.get("x")).intValue())
             .thenComparingInt(b->((Number)b.get("y")).intValue()));
         return AgentJson.object("blocks",List.copyOf(blocks),"teamId",teamId,"total",blocks.size());
+    }
+
+    private Map<String, Object> queryRadar(Map<String, Object> payload) {
+        Map<String,Object> origin=mapOrEmpty(payload.get("origin"));
+        String kind=requiredText(origin.get("kind"),"origin.kind").toLowerCase(Locale.ROOT);
+        int x,y;
+        Map<String,Object> resolved;
+        switch(kind){
+            case "self", "player" -> {
+                Player player;
+                if(kind.equals("self")) player=Vars.player;
+                else player=Groups.player.getByID(requiredInt(origin.get("id"),"origin.id"));
+                if(player==null) throw new ApiException("RADAR_ORIGIN_NOT_FOUND","Radar player origin is not available",404,false);
+                x=(int)(player.x/Vars.tilesize); y=(int)(player.y/Vars.tilesize);
+                resolved=AgentJson.object("kind",kind,"id",player.id,"name",player.name,"tileX",x,"tileY",y);
+            }
+            case "unit" -> {
+                Unit unit=Groups.unit.getByID(requiredInt(origin.get("id"),"origin.id"));
+                if(unit==null) throw new ApiException("RADAR_ORIGIN_NOT_FOUND","Radar unit origin is not available",404,false);
+                x=(int)(unit.x/Vars.tilesize); y=(int)(unit.y/Vars.tilesize);
+                resolved=AgentJson.object("kind",kind,"id",unit.id,"type",unit.type==null?"unknown":unit.type.name,"team",unit.team.id,"tileX",x,"tileY",y);
+            }
+            case "block" -> {
+                x=requiredInt(origin.get("x"),"origin.x"); y=requiredInt(origin.get("y"),"origin.y");
+                mindustry.world.Tile tile=requireTile(x,y);
+                resolved=AgentJson.object("kind",kind,"x",x,"y",y,"type",tile.block().name,"team",tile.build==null?-1:tile.build.team.id);
+            }
+            default -> throw new ApiException("INVALID_ARGUMENT","origin.kind must be self, player, unit, or block",400,false);
+        }
+        Map<String,Object> query=new LinkedHashMap<>();
+        query.put("x",x); query.put("y",y); query.put("radius",payload.get("radius"));
+        query.put("types",payload.get("types")); query.put("chunkSize",payload.get("chunkSize"));
+        Map<String,Object> result=queryBlocksInRadius(query);
+        result.put("origin",resolved); result.put("center",AgentJson.object("x",x,"y",y));
+        return result;
     }
 
     private Map<String, Object> queryBlocksInRadius(Map<String, Object> payload) {

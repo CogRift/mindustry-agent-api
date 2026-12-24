@@ -117,7 +117,11 @@ public final class AgentOperationSchemaCatalog {
             "x", integer(0, 32767, null), "y", integer(0, 32767, null)));
         Map<String, Object> playerVector = schema(List.of("x", "y"), props(
             "x", number(-1000000d, 1000000d, null), "y", number(-1000000d, 1000000d, null)));
-        add("world.info", "http-json", "none", false, true, empty(), response(List.of("width","height","tileSize"), props("width",integer(1,32767,null),"height",integer(1,32767,null),"tileSize",integer(1,32,8))));
+        add("world.info", "http-json", "none", false, true, empty(), response(
+            List.of("width","height","tileSize","mapName","mode","modeName","sandbox","attackMode","pvp","infiniteResources","editor"),
+            props("width",integer(1,32767,null),"height",integer(1,32767,null),"tileSize",integer(1,32,8),
+                "mapName",nullableString(128),"mode",objectWith("type","string","enum",List.of("survival","sandbox","attack","pvp","editor","unknown")),"modeName",nullableString(128),
+                "sandbox",bool(),"attackMode",bool(),"pvp",bool(),"infiniteResources",bool(),"editor",bool())));
         add("world.query.tile", "http-json", "none", false, true,
             schema(List.of("x", "y"), props("x", integer(0, 32767, null), "y", integer(0, 32767, null))),
             response(List.of("x", "y", "type", "floor", "overlay", "ore", "oreItem", "rotation", "team"), props(
@@ -132,6 +136,15 @@ public final class AgentOperationSchemaCatalog {
             response(List.of("cursor", "blocks", "total", "hasMore"), props(
                 "cursor", nullableString(128), "blocks", array(objectAny(), 200),
                 "total", integer(0, 100000, null), "hasMore", bool())));
+        add("world.query.radar", "http-json", "none", false, true,
+            schema(List.of("origin", "radius"), props("origin", schema(List.of("kind"), props(
+                "kind", enumString("self,player,unit,block"), "id", integer(0, Integer.MAX_VALUE, null),
+                "x", integer(0, 32767, null), "y", integer(0, 32767, null))),
+                "radius", number(0, 128.0, null), "types", array(str(128), 256),
+                "chunkSize", integer(1, 200, 100))),
+            response(List.of("cursor", "blocks", "total", "hasMore", "origin", "center"), props(
+                "cursor", nullableString(128), "blocks", array(objectAny(), 200),
+                "total", integer(0, 100000, null), "hasMore", bool(), "origin", objectAny(), "center", objectAny())));
         add("world.query.teamBlocks","http-json","none",false,true,
             schema(List.of("teamId"),props("teamId",integer(0,255,null),"limit",integer(1,50,50))),
             response(List.of("blocks","teamId","total"),props("blocks",array(objectAny(),50),"teamId",integer(0,255,null),"total",integer(0,100000,null))));
