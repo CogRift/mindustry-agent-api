@@ -2126,6 +2126,8 @@ class ControllerReliabilityTests(unittest.TestCase):
 
     def test_chat_model_defaults_to_separate_cpu_runner(self):
         source = pathlib.Path(controller.__file__).read_text(encoding="utf-8")
+        self.assertIn("one or two short sentences", source)
+        self.assertIn("do not turn them into tutorials, lists, examples, or unsolicited instructions", source)
         launcher = (pathlib.Path(controller.__file__).resolve().parents[1] / "scripts" / "mlogly-ai-controller").read_text(encoding="utf-8")
         self.assertIn('CHAT_MODEL=os.getenv("MLOGLY_CHAT_MODEL","LiquidAI/lfm2.5-2.6b:latest")', source)
         self.assertIn('MLOGLY_CHAT_MODEL="${MLOGLY_CHAT_MODEL:-LiquidAI/lfm2.5-2.6b:latest}"', launcher)
