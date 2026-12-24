@@ -2067,6 +2067,10 @@ def main():
  # Bounds are never restored from stale feedback: validate coordinates against the live world tile API.
  last_snapshot=0; last_state=0; last_build_readback=0; last_team_blocks_at=0.0; last_team_blocks=[]; last_team_block_state={}; last_team_block_alerts=[]; enemy_alert_until=0.0; last_state_payload={}; failures=0; inference_executor=concurrent.futures.ThreadPoolExecutor(max_workers=1,thread_name_prefix="mlogly-main"); inference_future=None; chat_executor=concurrent.futures.ThreadPoolExecutor(max_workers=1,thread_name_prefix="mlogly-chat-fast"); chat_future=None; last_idle_maintenance_at=0.0; idle_maintenance_pending=False; chat_pending=[]; chat_batch=[]; main_chat_pending=[]; main_chat_batch=[]; chat_submitted_at=0.0; CHAT_SEEN.clear(); CHAT_REPLY_SEEN.clear(); pending_context=None; force_main=False; initial_inference_pending=False; state_refresh_requested=True; memory=load_json(MEMORY_FILE,{"summary":"Fresh start","openTasks":[],"nextStep":"Wait for an explicit task","recentEvents":[],"pendingEvents":[],"turn":0}); recover_pending_chat(memory)
  mark_out_of_bounds_goal(memory)
+ if isinstance(memory.get("activeUserGoal"),dict) and str(memory["activeUserGoal"].get("text","")).strip() and str(memory["activeUserGoal"].get("status","pending")).casefold() in ("pending","in_progress","blocked"):
+  memory["activeUserGoal"]["status"]="pending"
+  memory["activeUserGoalReplayPending"]=True
+  log("ACTIVE_GAMEPLAY_GOAL_QUEUED_FOR_MODEL_REPLAY text="+str(memory["activeUserGoal"].get("text",""))[:120])
  memory.pop("plannedTask",None)
  stale_plan_loop=any(token in (str(memory.get(k,""))).casefold() for k in ("summary","lastReason","nextStep") for token in ("invalid_payload", "plan_1", "plan.delete", "deleting plan", "failed to delete a plan"))
  if stale_plan_loop:
