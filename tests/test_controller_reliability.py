@@ -115,8 +115,9 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertIn("world.edit.selectionDelete", controller.MODEL_ALLOWED)
         self.assertIn("world.edit.commit", controller.MODEL_ALLOWED)
         text = pathlib.Path(controller.__file__).read_text(encoding="utf-8")
-        self.assertIn('mode="rect"', text)
-        self.assertIn('mode="line"', text)
+        self.assertIn('mode:"rect"', text)
+        self.assertIn('mode:"line"', text)
+        self.assertIn('start:{x:x1,y:y1},end:{x:x2,y:y2}', text)
         self.assertIn("world.edit.selectionDelete", text)
 
     def test_plan_delete_is_deterministic_and_requires_requester_named_live_plan(self):
