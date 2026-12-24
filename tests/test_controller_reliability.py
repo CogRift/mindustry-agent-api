@@ -806,6 +806,23 @@ class ControllerReliabilityTests(unittest.TestCase):
         filtered = controller.filter_chat_turn_actions([{"op": "chat.send", "payload": {"message": "__MLONLY_NO_REPLY__"}}], [{"text": "@SurgeYlloy, иди сюда"}])
         self.assertEqual(filtered, [])
 
+    def test_check_first_correction_is_conversation_not_new_gameplay_goal(self):
+        message = "какой нах деструктив таск, ты сначала проверь"
+        self.assertFalse(controller.is_gameplay_chat([{"text": message}]))
+        filtered = controller.filter_chat_turn_actions([{"op": "chat.send", "payload": {"message": "__MLONLY_NO_REPLY__"}}], [{"text": message}])
+        self.assertEqual(filtered[0]["payload"]["message"], "Понял. Сначала проверю, ничего не удаляя.")
+
+    def test_classifier_fallback_is_not_suppressed_as_duplicate(self):
+        source = pathlib.Path(controller.__file__).read_text(encoding="utf-8")
+        self.assertIn("should_suppress_duplicate_chat_reply(reply,model_requested_no_reply)", source)
+        self.assertIn("CHAT_FALLBACK_REPLY_BYPASS_DUPLICATE_GUARD", source)
+
+    def test_duplicate_guard_is_bypassed_only_for_classifier_fallback(self):
+        key = controller._chat_plain("На связи. Слушаю.")
+        with patch.object(controller, "CHAT_REPLY_SEEN", {key: controller.time.monotonic() + 60}):
+            self.assertFalse(controller.should_suppress_duplicate_chat_reply("На связи. Слушаю.", True))
+            self.assertTrue(controller.should_suppress_duplicate_chat_reply("На связи. Слушаю.", False))
+
     def test_new_owner_gameplay_command_supersedes_stale_goal(self):
         source = pathlib.Path(controller.__file__).read_text(encoding="utf-8")
         self.assertIn('should_replace_active_goal(previous_goal,previous_status,command_text)', source)

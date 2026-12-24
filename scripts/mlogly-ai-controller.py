@@ -1575,7 +1575,7 @@ def is_gameplay_chat(messages):
  valid_messages=[m for m in messages if isinstance(m,dict)]
  if valid_messages and all(is_social_chat_message(m) for m in valid_messages): return False
  text=" ".join(str(m.get("textPlain",m.get("text",""))) for m in valid_messages).casefold()
- patterns=(r"постро|строительств|поставь|установи|размести|заполн|сделай|создай|добавь|убери|удали|отмени|откат|повтори|перемест|передвин|двигай|иди к|езжай|подлет|лети к|следуй за|ко мне|атак|защит|исслед|проскан|найди|добы|бур|скваж|копай|копать|свинец|медь|титан|торий|уголь|графит|бериллий|конвейер|лента|мост|питан|энерг|электр|турел|башн|схем|чертеж|план|запусти|подключ|пролож|почини|исправь|проверь|поставк",r"\b(build|place|put|fill|make|create|add|remove|delete|undo|redo|move|fly|come to me|follow me|go to|attack|defend|explore|scan|find|mine|dig|lead|copper|titanium|thorium|coal|graphite|beryllium|drill|conveyor|belt|bridge|power|turret|schematic|blueprint|plan|connect|route|repair|fix|check)\b",r"почему.{0,30}(не стро|не двига|не работа|не действ)|что с (агент|строительств|баз)|заставь.{0,30}(стро|двиг|добы)")
+ patterns=(r"постро|строительств|поставь|установи|размести|заполн|сделай|создай|добавь|убери|удали|отмени|откат|повтори|перемест|передвин|двигай|иди к|езжай|подлет|лети к|следуй за|ко мне|атак|защит|исслед|проскан|найди|добы|бур|скваж|копай|копать|свинец|медь|титан|торий|уголь|графит|бериллий|конвейер|лента|мост|питан|энерг|электр|турел|башн|схем|чертеж|план|запусти|подключ|пролож|почини|исправь|поставк",r"\b(build|place|put|fill|make|create|add|remove|delete|undo|redo|move|fly|come to me|follow me|go to|attack|defend|explore|scan|find|mine|dig|lead|copper|titanium|thorium|coal|graphite|beryllium|drill|conveyor|belt|bridge|power|turret|schematic|blueprint|plan|connect|route|repair|fix)\b")
  return any(re.search(pattern,text,re.I) for pattern in patterns)
 
 def should_route_owner_chat_to_main(messages, memory):
@@ -1613,8 +1613,12 @@ def filter_chat_turn_actions(actions, incoming_messages=None):
   if explicit_other:
    log("CHAT_EXPLICIT_OTHER_RECIPIENT_NO_SEND")
    return []
-  candidates[0]["payload"]["message"]="На связи. Слушаю."
-  reply="На связи. Слушаю."
+  incoming_text=" ".join(str(item.get("textPlain",item.get("text", ""))) for item in incoming_messages if isinstance(item,dict)) if isinstance(incoming_messages,list) else ""
+  if re.search(r"сначала\s+проверь|ты\s+сначала\s+проверь|проверь\s+сначала",incoming_text,re.I):
+   reply="Понял. Сначала проверю, ничего не удаляя."
+  else:
+   reply="На связи. Слушаю."
+  candidates[0]["payload"]["message"]=reply
   log("CHAT_AMBIGUOUS_OWNER_MESSAGE_DEFAULT_REPLY")
  reply_key=_chat_plain(reply)
  if len(reply_key)<3: return []
@@ -1639,6 +1643,9 @@ def chat_reply_already_sent(message):
 def remember_chat_reply(message):
  key=_chat_plain(message)
  if key: CHAT_REPLY_SEEN[key]=time.monotonic()+600.0
+
+def should_suppress_duplicate_chat_reply(message, model_requested_no_reply=False):
+ return bool(message and not model_requested_no_reply and chat_reply_already_sent(message))
 
 def is_unsupported_session_claim(message):
  if not isinstance(message,str): return False
@@ -2479,10 +2486,14 @@ def main():
      elapsed_ms=round((time.monotonic()-chat_submitted_at)*1000)
      try:
       chat_answer=chat_future.result()
-      chat_actions=filter_chat_turn_actions(chat_answer.get("actions",[]),chat_batch)
+      model_actions=chat_answer.get("actions",[]) if isinstance(chat_answer,dict) else []
+      model_requested_no_reply=any(isinstance(a,dict) and a.get("op")=="chat.send" and isinstance(a.get("payload"),dict) and str(a["payload"].get("message",a["payload"].get("text",a["payload"].get("content","")))).strip()=="__MLONLY_NO_REPLY__" for a in model_actions if isinstance(model_actions,list))
+      chat_actions=filter_chat_turn_actions(model_actions,chat_batch)
       reply=(chat_actions[0].get("payload",{}) or {}).get("message","") if chat_actions else ""
-      if reply and chat_reply_already_sent(reply):
+      if should_suppress_duplicate_chat_reply(reply,model_requested_no_reply):
        chat_actions=[]; log("CHAT_DUPLICATE_REPLY_SUPPRESSED")
+      elif reply and model_requested_no_reply:
+       log("CHAT_FALLBACK_REPLY_BYPASS_DUPLICATE_GUARD")
       chat_results=execute_actions(chat_actions,"single-agent-chat-model",allow_chat=True) if chat_actions else []
       sent=next((x for x in chat_results if x.get("op")=="chat.send" and x.get("status")=="ok"),None)
       log("CHAT_MODEL_DONE elapsed_ms="+str(elapsed_ms)+" actions="+str(len(chat_actions))+" dispatched="+str(bool(sent))+" verified=False pending="+str(len(chat_pending)))
