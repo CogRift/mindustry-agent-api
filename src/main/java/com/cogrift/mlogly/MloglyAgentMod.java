@@ -17,6 +17,7 @@ import mindustry.game.EventType.ClientLoadEvent;
 import mindustry.mod.Mod;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.nio.file.Path;
 
 public final class MloglyAgentMod extends Mod {
@@ -90,10 +91,21 @@ public final class MloglyAgentMod extends Mod {
 
                 private void releaseTabKey() {
                     if (Core.input != null) {
-                        // Clear Arc's processed key state, not only the backend
-                        // keyboard device state. This prevents a stuck hold-binding
-                        // from opening the player list on focus transitions.
-                        Core.input.getKeyboard().keyUp(KeyCode.tab);
+                        // Clear Arc's processed key binding state after a lost Tab key-up.
+                        Core.input.keyRelease(KeyCode.tab);
+                    }
+                    // Mindustry's scoreboard is hold-based; close a stale instance on
+                    // both focus loss and regain so it never opens by itself.
+                    if (mindustry.Vars.ui != null && mindustry.Vars.ui.listfrag != null) {
+                        try {
+                            Field visible = mindustry.ui.fragments.PlayerListFragment.class.getDeclaredField("visible");
+                            visible.setAccessible(true);
+                            if (visible.getBoolean(mindustry.Vars.ui.listfrag)) {
+                                mindustry.Vars.ui.listfrag.toggle();
+                            }
+                        } catch (ReflectiveOperationException failure) {
+                            Log.warn("[Mlogly] Could not close player list after focus change: @", failure.getClass().getSimpleName());
+                        }
                     }
                 }
 

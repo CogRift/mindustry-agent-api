@@ -260,6 +260,19 @@ public final class AgentActivityPanel {
                 continue;
             }
             if (direction.equals("thinking_complete")) continue;
+            if (direction.equals("model_output")) {
+                // The controller records streamed output_delta chunks and then the
+                // completed model_output for the same inference. Keep one card: the
+                // live card, finalized with the authoritative complete response.
+                int generation = activeInference.getOrDefault(channel, 0);
+                Integer liveIndex = liveCards.get(channel + ":" + generation + ":output_delta");
+                if (liveIndex != null) {
+                    Map<String, Object> live = display.get(liveIndex);
+                    live.put("text", String.valueOf(source.getOrDefault("text", "")));
+                    live.put("time", source.getOrDefault("time", live.get("time")));
+                    continue;
+                }
+            }
             display.add(new HashMap<>(source));
         }
         int first = Math.max(0, display.size() - 30);

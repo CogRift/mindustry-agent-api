@@ -123,8 +123,6 @@ public final class AgentApiV1 {
     private final List<Map<String,Object>> blockChangeHistory = new ArrayList<>();
     private final Map<Integer,PendingBlockChange> pendingBlockDestructions = new HashMap<>();
     private final LinkedHashMap<String,Map<String,Object>> recentBlockOwners = new LinkedHashMap<>();
-    private final List<Map<String,Object>> pendingChatFeed = new ArrayList<>();
-    private long chatFeedWindowStarted;
     private final AgentEventFeed eventFeed = new AgentEventFeed(512);
     private final List<Map<String,Object>> attentionHistory = new ArrayList<>();
     private final NamedPlanStore namedPlans;
@@ -192,7 +190,6 @@ public final class AgentApiV1 {
         Events.run(Trigger.update, this::updatePlayerMovement);
         Events.run(Trigger.update, this::scanPlayerPings);
         Events.run(Trigger.update, this::scanCriticalThreats);
-        Events.run(Trigger.update, this::flushChatFeed);
         Events.run(Trigger.update, this::scanUiChatMessages);
         Events.run(Trigger.update, this::maintainBuildQueue);
     }
@@ -1363,22 +1360,24 @@ public final class AgentApiV1 {
     }
 
     private String recordChatMessage(String id, Player player, String message, boolean team, boolean admin) {
+        Map<String,Object> entry;
         synchronized (chatHistory) {
             long sequence = ++chatSequence;
-            Map<String,Object> entry = AgentJson.object("id", id, "time", System.currentTimeMillis(), "sequence", sequence,
+            entry = AgentJson.object("id", id, "time", System.currentTimeMillis(), "sequence", sequence,
                 "playerId", player == null ? null : player.id(),
                 "playerName", player == null ? "Agent API" : player.name(),
                 "team", team, "teamId", player == null ? null : player.team().id,
                 "text", message, "isAdmin", admin);
             chatHistory.add(entry);
-            synchronized(pendingChatFeed){ if(pendingChatFeed.isEmpty())chatFeedWindowStarted=System.currentTimeMillis(); pendingChatFeed.add(new LinkedHashMap<>(entry)); }
         }
+        eventFeed.publish("chat:" + id, AgentEventFeed.Priority.HIGH,
+            AgentJson.object("type", "chatMessage", "message", new LinkedHashMap<>(entry)),
+            System.currentTimeMillis());
         return id;
     }
 
     private Map<String,Object> chatMessages(Map<String,Object>payload){long since=payload.get("since") instanceof Number n?n.longValue():0L;int limit=boundedInt(payload.get("limit"),100,1,500,"limit");boolean teamOnly=Boolean.TRUE.equals(payload.get("team"));int team=Vars.player==null?-1:Vars.player.team().id;List<Map<String,Object>>result=new ArrayList<>();synchronized(chatHistory){for(Map<String,Object>entry:chatHistory){long time=((Number)entry.get("time")).longValue();if(time<since)continue;if(teamOnly&&(!Boolean.TRUE.equals(entry.get("team"))||!Integer.valueOf(team).equals(entry.get("teamId"))))continue;result.add(entry);}}if(result.size()>limit)return AgentJson.object("messages",List.copyOf(result.subList(result.size()-limit,result.size())));return AgentJson.object("messages",result);}
 
-    private void flushChatFeed(){long now=System.currentTimeMillis();List<Map<String,Object>> batch; synchronized(pendingChatFeed){if(pendingChatFeed.isEmpty()||now-chatFeedWindowStarted<150)return;batch=List.copyOf(pendingChatFeed);pendingChatFeed.clear();chatFeedWindowStarted=0;}String first=String.valueOf(batch.get(0).get("id")),last=String.valueOf(batch.get(batch.size()-1).get("id"));Map<String,Object> event=AgentJson.object("type","chatBatch","count",batch.size(),"messages",batch,"time",now);eventFeed.publish("chat-batch:"+first+":"+last,AgentEventFeed.Priority.HIGH,event,now);}
 
     private void scanUiChatMessages() {
         try {
@@ -1857,13 +1856,13 @@ public final class AgentApiV1 {
         for(int y=Math.max(0,fy-range);y<=Math.min(height-1,fy+range);y++)for(int x=Math.max(0,fx-range);x<=Math.min(width-1,fx+range);x++){mindustry.world.Tile tile=Vars.world.tile(x,y);if(tile.build==null&&!reserved.contains(tile.pos())&&Math.hypot(x-fx,y-fy)<=range){int index=y*width+x;parent[index]=-1;queue.add(index);}}
         int end=-1,visited=0;int[][] dirs={{1,0},{-1,0},{0,1},{0,-1}};while(!queue.isEmpty()&&visited++<width*height){int index=queue.removeFirst(),x=index%width,y=index/width;if(Math.hypot(x-tx,y-ty)<=range){end=index;break;}for(int[] d:dirs){int nx=x+d[0],ny=y+d[1];if(nx<0||ny<0||nx>=width||ny>=height)continue;int next=ny*width+nx;if(parent[next]!=Integer.MIN_VALUE)continue;mindustry.world.Tile tile=Vars.world.tile(nx,ny);if(tile.build!=null||reserved.contains(tile.pos()))continue;parent[next]=index;queue.addLast(next);}}
         if(end<0)throw new ApiException("POWER_ROUTE_BLOCKED","No free route through the map between endpoint ranges",409,false);List<Integer> path=new ArrayList<>();for(int at=end;at>=0;at=parent[at])path.add(at);java.util.Collections.reverse(path);
-        List<Map<String,Object>> plans=new ArrayList<>(),route=new ArrayList<>();int previous=-1,step=range;for(int i=0;i<path.size();i+=step){int index=path.get(i),x=index%width,y=index/width;Map<String,Object> plan=AgentJson.object("x",x,"y",y,"type",node.name,"rotation",0);if(previous>=0)plan.put("config",previous);plans.add(plan);route.add(AgentJson.object("x",x,"y",y,"type",node.name,"linksToPrevious",previous>=0));previous=Vars.world.tile(x,y).pos();if(plans.size()>128)throw new ApiException("POWER_ROUTE_TOO_LONG","Power route requires more than 128 nodes",413,false);}
+        List<Map<String,Object>> plans=new ArrayList<>(),route=new ArrayList<>();int previous=-1,step=range;for(int i=0;i<path.size();i+=step){int index=path.get(i),x=index%width,y=index/width;Map<String,Object> plan=AgentJson.object("x",x,"y",y,"type",node.name,"rotation",0);if(previous>=0)plan.put("config",previous);plans.add(plan);route.add(AgentJson.object("x",x,"y",y,"type",node.name,"linksToPrevious",previous>=0));previous=Vars.world.tile(x,y).pos();}
         return AgentJson.object("plans",plans,"route",route);
     }
 
     private Map<String,Object> gameAutodrill(Map<String,Object> payload){
-        int x1=requiredInt(payload.get("x1"),"x1"),y1=requiredInt(payload.get("y1"),"y1"),x2=requiredInt(payload.get("x2"),"x2"),y2=requiredInt(payload.get("y2"),"y2");if(x2<x1||y2<y1||(long)(x2-x1+1)*(y2-y1+1)>10000)throw new ApiException("INVALID_AREA","Autodrill area invalid or exceeds 10000 tiles",400,false);
-        Team team=requireLocalPlayer().team();String ore=optionalText(payload.get("ore"));int limit=boundedInt(payload.get("maxDrills"),16,1,32,"maxDrills");Map<String,Object> output=mapOrEmpty(payload.get("output"));int outputX=output.get("x") instanceof Number n?n.intValue():-1,outputY=output.get("y") instanceof Number n?n.intValue():-1;List<Drill> drills=new ArrayList<>();for(String name:List.of("airblast-drill","laser-drill","pneumatic-drill","mechanical-drill")){mindustry.world.Block block=Vars.content.getByName(ContentType.block,name);if(block instanceof Drill drill)drills.add(drill);}drills.sort((a,b)->Integer.compare(b.tier,a.tier));
+        int x1=requiredInt(payload.get("x1"),"x1"),y1=requiredInt(payload.get("y1"),"y1"),x2=requiredInt(payload.get("x2"),"x2"),y2=requiredInt(payload.get("y2"),"y2");if(x2<x1||y2<y1)throw new ApiException("INVALID_AREA","Area coordinates must be ordered",400,false);
+        Team team=requireLocalPlayer().team();String ore=optionalText(payload.get("ore"));int limit=boundedInt(payload.get("maxDrills"),16,1,Integer.MAX_VALUE,"maxDrills");Map<String,Object> output=mapOrEmpty(payload.get("output"));int outputX=output.get("x") instanceof Number n?n.intValue():-1,outputY=output.get("y") instanceof Number n?n.intValue():-1;List<Drill> drills=new ArrayList<>();for(String name:List.of("airblast-drill","laser-drill","pneumatic-drill","mechanical-drill")){mindustry.world.Block block=Vars.content.getByName(ContentType.block,name);if(block instanceof Drill drill)drills.add(drill);}drills.sort((a,b)->Integer.compare(b.tier,a.tier));
         List<Map<String,Object>> plans=new ArrayList<>(),spots=new ArrayList<>();Set<Integer> covered="replace".equals(payload.get("mode"))?new HashSet<>():new HashSet<>(queuedFootprintPositions(requireLocalPlayer()));for(int y=y1;y<=y2&&plans.size()<limit;y++)for(int x=x1;x<=x2&&plans.size()<limit;x++){mindustry.world.Tile tile=requireTile(x,y);Item drop=tile.drop();if(drop==null||(!ore.isBlank()&&!ore.equals(drop.name))||tile.build!=null||covered.contains(tile.pos()))continue;Drill chosen=null;int rotation=0,outX=x+2,outY=y+1;ApiException resourceFailure=null;for(Drill drill:drills){if(!drill.canPlaceOn(tile,team,0))continue;int size=drill.size,rot=0;if(outputX>=0&&outputY>=0){double dx=outputX-(x+size/2.0),dy=outputY-(y+size/2.0);rot=Math.abs(dx)>=Math.abs(dy)?(dx>=0?0:2):(dy>=0?1:3);}int ox=x+(rot==0?size:rot==2?-1:size/2),oy=y+(rot==1?size:rot==3?-1:size/2);mindustry.world.Tile out=Vars.world.tile(ox,oy);if(out==null||out.build!=null||!drill.canPlaceOn(tile,team,rot))continue;boolean footprintFree=true;for(int dy=0;dy<size;dy++)for(int dx=0;dx<size;dx++){mindustry.world.Tile part=Vars.world.tile(x+dx,y+dy);if(part==null||part.build!=null||covered.contains(part.pos()))footprintFree=false;}if(!footprintFree)continue;List<Map<String,Object>> candidatePlans=new ArrayList<>(plans);candidatePlans.add(AgentJson.object("x",x,"y",y,"type",drill.name,"rotation",rot));try{checkBuildResources(candidatePlans,!"replace".equals(payload.get("mode")));}catch(ApiException failure){if("INSUFFICIENT_RESOURCES".equals(failure.code)){resourceFailure=failure;continue;}throw failure;}chosen=drill;rotation=rot;outX=ox;outY=oy;break;}if(chosen==null){if(resourceFailure!=null&&plans.isEmpty())throw resourceFailure;continue;}plans.add(AgentJson.object("x",x,"y",y,"type",chosen.name,"rotation",rotation));spots.add(AgentJson.object("x",x,"y",y,"ore",drop.name,"drill",chosen.name,"tier",chosen.tier,"rotation",rotation,"outputX",outX,"outputY",outY));for(int dy=0;dy<chosen.size;dy++)for(int dx=0;dx<chosen.size;dx++)covered.add(Vars.world.tile(x+dx,y+dy).pos());}
         if(plans.isEmpty())throw new ApiException("NO_DRILL_SPOTS","No mineable ore tiles with free drill footprints",409,false);Map<String,Object> resources=checkBuildResources(plans,!"replace".equals(payload.get("mode")));Map<String,Object> result=buildQueueAdd(AgentJson.object("plans",plans,"mode",payload.getOrDefault("mode","append")));result.put("drills",spots);result.put("resourceCheck",resources);result.put("logistics",AgentJson.object("status","not-requested","reason","Supply output target with output:{x,y} to auto-route belts and bridges"));if(outputX>=0&&outputY>=0&&!spots.isEmpty()&&!"preview".equals(payload.get("mode"))){
             mindustry.world.Tile target=Vars.world.tile(outputX,outputY);List<int[]> endpoints=new ArrayList<>();
@@ -1877,7 +1876,7 @@ public final class AgentApiV1 {
 
     private Map<String,Object> gameFillArea(Map<String,Object> payload){
         int x1=requiredInt(payload.get("x1"),"x1"),y1=requiredInt(payload.get("y1"),"y1"),x2=requiredInt(payload.get("x2"),"x2"),y2=requiredInt(payload.get("y2"),"y2");
-        if(x2<x1||y2<y1||(long)(x2-x1+1)*(y2-y1+1)>256)throw new ApiException("INVALID_AREA","game.fillArea is limited to 256 tiles per batch",400,false);
+        if(x2<x1||y2<y1)throw new ApiException("INVALID_AREA","Area coordinates must be ordered",400,false);
         String type=requiredText(payload.get("type"),"type");int rotation=boundedInt(payload.get("rotation"),0,0,3,"rotation");
         mindustry.world.Block block=resolveBlock(type);if(block.size!=1)throw new ApiException("FAST_FILL_BLOCK_SIZE","game.fillArea supports size-1 blocks; use a named plan for multi-tile blocks",400,false);
         List<Map<String,Object>> plans=new ArrayList<>();Set<Integer> reserved="replace".equals(payload.get("mode"))?Set.of():queuedFootprintPositions(requireLocalPlayer());for(int y=y1;y<=y2;y++)for(int x=x1;x<=x2;x++){mindustry.world.Tile tile=requireTile(x,y);if(tile.build==null&&!reserved.contains(tile.pos()))plans.add(AgentJson.object("x",x,"y",y,"type",type,"rotation",rotation));}

@@ -621,8 +621,8 @@ public final class AgentOperationSchemaCatalog {
         return result;
     }
 
-    private static Map<String, Object> array(Map<String, Object> items, int maxItems) {
-        return objectWith("type", "array", "items", items, "maxItems", maxItems);
+    private static Map<String, Object> array(Map<String, Object> items, int ignoredLegacyMaximum) {
+        return objectWith("type", "array", "items", items);
     }
 
     private static Map<String, Object> objectWith(Object... values) {
