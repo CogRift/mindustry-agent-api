@@ -352,6 +352,8 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertNotIn('GAMEPLAY_NOOP_BLOCKED', text)
         self.assertIn('"operationSchemas":model_operation_schemas', text)
         self.assertIn('operation_help("world.edit.destroy")', text)
+        self.assertIn('GAMEPLAY_API_ERROR_REPAIR_SCHEDULED', text)
+        self.assertIn('GAMEPLAY_API_ERROR_RECOVERED_FOR_MODEL', text)
 
     def test_routine_worker_execution_is_disabled(self):
         with patch.object(controller, "execute_actions") as execute:
