@@ -2108,7 +2108,7 @@ def main():
  previous_commands=memory.get("lastUserCommand",[]) if isinstance(memory.get("lastUserCommand"),list) else []
  if not memory.get("ownerPlayerName") and previous_commands and isinstance(previous_commands[-1],dict):
   memory["ownerPlayerName"]=str(previous_commands[-1].get("playerName","")).strip()
- if memory.get("ownerPlayerName") and (not memory.get("recentOwnerChat") or any(isinstance(m,dict) and "playerId" not in m for m in memory.get("recentOwnerChat",[]))):
+ if memory.get("ownerPlayerName"):
   try:
    history_rows=tty(['raw chat.messages {"limit":16}'])
    history_payload=history_rows[0].get("payload",{}) if history_rows and isinstance(history_rows[0],dict) and history_rows[0].get("status")=="ok" else {}
@@ -2267,7 +2267,11 @@ def main():
        latest=context["chat"][-1]
        command_text=str(latest.get("textPlain",latest.get("text","")))[:300]
        previous_goal=str(memory.get("activeUserGoal",{}).get("text","")) if isinstance(memory.get("activeUserGoal"),dict) else ""
-       is_new_goal=command_text.casefold()!=previous_goal.casefold()
+       previous_status=str(memory.get("activeUserGoal",{}).get("status","pending")).casefold() if isinstance(memory.get("activeUserGoal"),dict) else "none"
+       # The model interprets the full chronological chat and decides which
+       # actionable instruction is current. A ping/greeting must never replace
+       # an unresolved task merely because it arrived later.
+       is_new_goal=not previous_goal or previous_status in ("completed","done","cancelled")
        if is_new_goal:
         memory["activeUserGoal"]={"text":command_text,"playerName":str(latest.get("playerNamePlain",latest.get("playerName","")))[:80],"status":"pending","receivedAt":int(time.time())}
         memory["summary"]="Owner gameplay command: "+command_text
@@ -2285,9 +2289,10 @@ def main():
          memory.pop("thoriumSchematicSearchAttemptedFor",None)
         log("GAMEPLAY_GOAL_ACCEPTED text="+command_text[:120])
        else:
-        # A replay is the same task, not a new assignment. Preserve retry budget
-        # and terminal state; resetting here caused an infinite no-op/replay loop.
-        log("GAMEPLAY_GOAL_RESUMED attempts="+str(memory.get("activeUserGoalReplayAttempts",0))+" status="+str(memory.get("activeUserGoal",{}).get("status","pending")))
+        # Keep the existing assignment as an anchor. The model receives the
+        # complete chatHistory and decides whether this message is a follow-up,
+        # a ping, or a genuinely newer actionable request.
+        log("GAMEPLAY_CHAT_CONTEXT_APPENDED text="+command_text[:100]+" active_goal="+previous_goal[:100]+" status="+previous_status)
        memory["activeUserGoalReplayPending"]=False
       if answer.get("memory"):
        memory["lastModelNote"]=str(answer["memory"])[:240]
@@ -2472,8 +2477,12 @@ def main():
      model_operation_schemas={op:OPERATION_HELP_CACHE[op] for op in sorted(MODEL_ALLOWED) if op in OPERATION_HELP_CACHE}
      recent_owner_chat=memory.get("recentOwnerChat",[]) if isinstance(memory.get("recentOwnerChat",[]),list) else []
      owner_chat_id=next((m.get("playerId") for m in reversed(recent_owner_chat) if isinstance(m,dict) and isinstance(m.get("playerId"),int)),None)
-     owner_live=next((p for p in last_state_payload.get("player.list",{}).get("players",[]) if isinstance(p,dict) and owner_chat_id is not None and p.get("id")==owner_chat_id),None)
-     owner_player_context={"online":bool(owner_live),"playerId":owner_chat_id,"name":memory.get("ownerPlayerName","")}
+     live_player_rows=last_state_payload.get("player.list",{}).get("players",[]) if isinstance(last_state_payload.get("player.list",{}),dict) else []
+     owner_live=next((p for p in live_player_rows if isinstance(p,dict) and owner_chat_id is not None and p.get("id")==owner_chat_id),None)
+     if owner_live is None and str(memory.get("ownerPlayerName","")).strip():
+      owner_plain=str(memory.get("ownerPlayerName","")).strip().casefold()
+      owner_live=next((p for p in live_player_rows if isinstance(p,dict) and parse_mindustry_text(p.get("name", ""))["plain"].strip().casefold()==owner_plain),None)
+     owner_player_context={"online":bool(owner_live),"playerId":owner_live.get("id") if owner_live else owner_chat_id,"name":memory.get("ownerPlayerName","")}
      if owner_live:
       owner_player_context.update({k:owner_live.get(k) for k in ("x","y","team","dead","health")})
      if main_chat_pending:
