@@ -1,6 +1,7 @@
 package com.cogrift.mlogly.ui;
 
 import arc.Core;
+import arc.graphics.Color;
 import arc.scene.event.ClickListener;
 import arc.scene.event.DragListener;
 import arc.scene.event.InputEvent;
@@ -27,9 +28,12 @@ public final class AgentActivityPanel {
     private final Table entries = new Table();
     private final ScrollPane scroll = new ScrollPane(entries, Styles.smallPane);
     private final TextButton launcher = new TextButton("AI", Styles.defaultt);
-    private enum View { TASKS, WORLD, API, PROBLEMS }
+    private enum View { TASKS, WORLD, AI_TRACE, PROBLEMS }
     private View view = View.TASKS;
     private final Map<View, Float> savedScroll = new EnumMap<>(View.class);
+    // API log is append-only. Preserve the distance from its tail while the
+    // entries table is rebuilt, rather than reusing an absolute pixel offset.
+    private float savedApiDistanceFromBottom;
     private boolean collapsed;
     private long lastRefreshAt;
 
@@ -65,7 +69,7 @@ public final class AgentActivityPanel {
         root.add(header).growX().height(34).row();
         tabs.add(tab("TASKS", View.TASKS)).width(160).height(30);
         tabs.add(tab("WORLD CHANGES", View.WORLD)).width(180).height(30);
-        tabs.add(tab("API LOG", View.API)).width(125).height(30);
+        tabs.add(tab("AI TRACE", View.AI_TRACE)).width(125).height(30);
         tabs.add(tab("PROBLEMS", View.PROBLEMS)).width(125).height(30);
         root.add(tabs).growX().pad(5).row();
         root.add(scroll).grow().pad(5);
@@ -149,22 +153,32 @@ public final class AgentActivityPanel {
 
     private void refreshEntries(boolean switchedTab) {
         float previousScroll = scroll.getScrollY();
-        boolean followApiTail = view == View.API
-            && (switchedTab || previousScroll >= scroll.getMaxY() - 24f);
-        if (!switchedTab) savedScroll.put(view, previousScroll);
+        float previousMax = scroll.getMaxY();
+        float apiDistanceFromBottom = Math.max(0f, previousMax - previousScroll);
+        boolean followApiTail = view == View.AI_TRACE
+            && (switchedTab || apiDistanceFromBottom <= 24f);
+        if (!switchedTab) {
+            savedScroll.put(view, previousScroll);
+            if (view == View.AI_TRACE) savedApiDistanceFromBottom = apiDistanceFromBottom;
+        }
         entries.clearChildren();
         switch (view) {
             case TASKS -> renderTasks();
             case WORLD -> renderWorldChanges();
-            case API -> renderApiLog();
+            case AI_TRACE -> renderAiTrace();
             case PROBLEMS -> renderProblems();
         }
         scroll.layout();
-        float restore = view == View.API
-            ? (followApiTail ? scroll.getMaxY() : previousScroll)
+        // Force the ScrollPane to measure its rebuilt widget before restoring.
+        scroll.invalidateHierarchy();
+        scroll.validate();
+        float newMax = scroll.getMaxY();
+        float restore = view == View.AI_TRACE
+            ? (followApiTail ? newMax : Math.max(0f, newMax - (switchedTab ? savedApiDistanceFromBottom : apiDistanceFromBottom)))
             : (switchedTab ? savedScroll.getOrDefault(view, 0f) : previousScroll);
-        scroll.setScrollY(Math.max(0f, Math.min(restore, scroll.getMaxY())));
+        scroll.setScrollY(Math.max(0f, Math.min(restore, newMax)));
         savedScroll.put(view, scroll.getScrollY());
+        if (view == View.AI_TRACE) savedApiDistanceFromBottom = Math.max(0f, newMax - scroll.getScrollY());
     }
 
     @SuppressWarnings("unchecked")
@@ -207,25 +221,29 @@ public final class AgentActivityPanel {
             "Only confirmed world changes appear here; queued or attempted builds are not counted.");
     }
 
-    private void renderApiLog() {
-        List<Map<String, Object>> log = server.activityLog();
-        section("RECENT API OPERATIONS");
+    private void renderAiTrace() {
+        List<Map<String, Object>> trace = server.agentTraceLog();
+        section("MODEL OUTPUT AND TOOL FEEDBACK · newest at bottom");
         int shown = 0;
-        // Append oldest-to-newest so the bottom of the pane is always the
-        // latest action; follow-tail logic is enabled only on this tab.
-        for (int i = Math.max(0, log.size() - 40); i < log.size() && shown < 40; i++) {
-            Map<String, Object> entry = log.get(i);
-            String op = String.valueOf(entry.get("op"));
-            if (op.equals("event.feed.poll") || op.equals("core.getCapabilities")
-                || op.equals("snapshot.create") || op.equals("player.list")) continue;
-            String state = String.valueOf(entry.getOrDefault("status", "unknown")).toUpperCase();
-            String duration = String.valueOf(entry.getOrDefault("durationMs", "?"));
-            String details=String.valueOf(entry.getOrDefault("responseSummary", ""));
-            if(details.isBlank() || "null".equals(details)) details=String.valueOf(entry.getOrDefault("payloadSummary", ""));
-            card(state + "   " + op + "   ·   " + duration + " ms", details);
-            shown++;
+        for (int i = 0; i < trace.size() && shown < 80; i++) {
+            Map<String, Object> entry = trace.get(i);
+            String direction = String.valueOf(entry.getOrDefault("direction", ""));
+            String channel = String.valueOf(entry.getOrDefault("channel", ""));
+            String body = String.valueOf(entry.getOrDefault("text", ""));
+            String heading;
+            Color color;
+            if (direction.equals("api_result")) { heading = "← API TO " + channel; color = Color.valueOf("#79d98b"); }
+            else if (direction.equals("thinking") || direction.equals("thinking_request")) { heading = "AI THINKING · " + channel; color = Color.valueOf("#78baff"); }
+            else if (direction.equals("model_output")) { heading = "AI OUTPUT · " + channel; color = Color.valueOf("#55c8ff"); }
+            else { heading = direction.toUpperCase() + " · " + channel; color = Color.lightGray; }
+            Table item = new Table(); item.background(Styles.black6);
+            Label headingLabel = new Label(heading, Styles.outlineLabel); headingLabel.setColor(color);
+            item.add(headingLabel).left().growX().pad(6).row();
+            Label bodyLabel = new Label(body, Styles.defaultLabel); bodyLabel.setWrap(true); bodyLabel.setColor(color);
+            item.add(bodyLabel).left().growX().padLeft(8).padRight(8).padBottom(8).row();
+            entries.add(item).growX().pad(4).row(); shown++;
         }
-        if (shown == 0) card("No gameplay operations", "Routine polling and capability checks are hidden.");
+        if (shown == 0) card("No AI trace yet", "Only model thinking/output and responses returned by its tool calls appear here. Background polling is excluded.");
     }
 
     private void renderProblems() {

@@ -89,7 +89,7 @@ class AgentApiV1Test {
         assertEquals(AgentOperationSchemaCatalog.VERSION, payload.get("operationSchemaVersion"));
         assertEquals(AgentOperationSchemaCatalog.revision(), payload.get("operationSchemaRevision"));
         Map<?, ?> schemas = (Map<?, ?>) payload.get("operationSchemas");
-        assertEquals(172, schemas.size());
+        assertEquals(173, schemas.size());
         assertTrue(schemas.containsKey("core.cancelTask"));
         assertTrue(schemas.containsKey("core.getTaskStatus"));
         assertTrue(schemas.containsKey("ui.activityPanel.enable"));
@@ -117,6 +117,7 @@ class AgentApiV1Test {
         assertTrue(schemas.containsKey("world.edit.place"));
         assertTrue(schemas.containsKey("world.edit.selectionSaveToSchematic"));
         assertTrue(schemas.containsKey("world.query.tile"));
+        assertTrue(schemas.containsKey("world.query.radar"));
         assertTrue(schemas.containsKey("display.getPixels"));
         assertTrue(schemas.containsKey("commands.validateCommand"));
         assertTrue(schemas.containsKey("build.patchProgramAst"));

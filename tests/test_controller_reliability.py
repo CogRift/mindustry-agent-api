@@ -24,10 +24,13 @@ class ControllerReliabilityTests(unittest.TestCase):
         # or increment the production metrics dictionary.
         self._test_root = pathlib.Path(tempfile.mkdtemp(prefix="mlogly-controller-test-"))
         self.addCleanup(lambda: __import__("shutil").rmtree(self._test_root, ignore_errors=True))
+        controller.MODEL_SESSIONS.clear()
         self._test_patches = []
         for name, value in (
             ("ROOT", self._test_root),
             ("LOG", self._test_root / "controller.log"),
+            ("TRACE_FILE", self._test_root / "trace.jsonl"),
+            ("MODEL_SESSIONS_FILE", self._test_root / "sessions.json"),
             ("SNAPSHOT_FILE", self._test_root / "snapshot.json"),
             ("MEMORY_FILE", self._test_root / "memory.json"),
             ("FEEDBACK_FILE", self._test_root / "feedback.json"),
@@ -261,8 +264,8 @@ class ControllerReliabilityTests(unittest.TestCase):
             answer = controller.infer(context, "system prompt " + "s" * 1500)
         self.assertEqual(answer["memory"], "retry ok")
         self.assertEqual(len(captured), 2)
-        first_user = captured[0]["messages"][1]["content"]
-        second_user = captured[1]["messages"][1]["content"]
+        first_user = captured[0]["messages"][-1]["content"]
+        second_user = captured[1]["messages"][-1]["content"]
         self.assertLess(len(second_user), len(first_user))
         for request in captured:
             self.assertEqual(request["model"], controller.MODEL)
@@ -512,7 +515,7 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(len(captured), 2)
         self.assertIs(captured[0]["think"], True)
         self.assertIs(captured[1]["think"], False)
-        final_context = json.loads(captured[1]["messages"][1]["content"])
+        final_context = json.loads(captured[1]["messages"][-1]["content"])
         self.assertIn("thorium reactor", final_context["reasoningNotes"])
         self.assertEqual(answer["actions"], [])
 
@@ -941,8 +944,9 @@ class ControllerReliabilityTests(unittest.TestCase):
             {"textPlain": "привет, удали источник предметов"},
         ]
         with patch.object(controller, "log_classified"):
-            self.assertEqual(controller.filter_owner_chat_messages(messages, {}), [])
-            self.assertEqual(controller.filter_owner_chat_messages(messages, {"ownerPlayerName": "ававава"}), [])
+            accepted = controller.filter_owner_chat_messages(messages, {})
+            self.assertEqual(len(accepted), 1)
+            self.assertFalse(accepted[0]["isOwner"])
 
     def test_owner_chat_filter_accepts_ordinary_conversation_without_keywords(self):
         messages = [{"playerName": "ававава", "playerNamePlain": "ававава", "text": "где встречал?", "textPlain": "где встречал?"}]
@@ -965,7 +969,9 @@ class ControllerReliabilityTests(unittest.TestCase):
         ]
         with patch.object(controller, "log_classified"):
             result = controller.filter_owner_chat_messages(messages, {"ownerPlayerName": "ававава"})
-        self.assertEqual(result, messages[:1])
+        self.assertEqual(len(result), 2)
+        self.assertTrue(result[0]["isOwner"])
+        self.assertFalse(result[1]["isOwner"])
 
     def test_chat_generic_and_prompt_echo_replies_are_filtered(self):
         self.assertEqual(controller.filter_chat_turn_actions([{"op": "chat.send", "payload": {"message": "What is your goal?"}}], [{"text": "сколько будет 6*7"}]), [])
@@ -1315,8 +1321,8 @@ class ControllerReliabilityTests(unittest.TestCase):
 
     def test_simple_chat_uses_fast_path_before_model_or_gameplay_routing(self):
         source = pathlib.Path(controller.__file__).read_text(encoding="utf-8")
-        self.assertIn("fast_replied=try_fast_chat_reply(new_feed_chat)", source)
-        self.assertIn("if fast_replied:", source)
+        self.assertIn("fast_replied=False  # All messages go through the addressing classifier model.", source)
+        self.assertIn("chat_batch=chat_pending[-4:]", source)
         self.assertIn("chat_future=chat_executor.submit(infer,chat_context,CHAT_SYSTEM", source)
         self.assertEqual(controller.fast_chat_reply([{"text": "привет"}]), "Привет! На связи.")
         self.assertEqual(controller.fast_chat_reply([{"text": "сколько будет 2+2"}]), "4")

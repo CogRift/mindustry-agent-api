@@ -136,6 +136,15 @@ public final class AgentOperationSchemaCatalog {
             response(List.of("cursor", "blocks", "total", "hasMore"), props(
                 "cursor", nullableString(128), "blocks", array(objectAny(), 200),
                 "total", integer(0, 100000, null), "hasMore", bool())));
+        add("world.query.radar", "http-json", "none", false, true,
+            schema(List.of("origin", "radius"), props("origin", schema(List.of("kind"), props(
+                "kind", enumString("self,player,unit,block"), "id", integer(0, Integer.MAX_VALUE, null),
+                "x", integer(0, 32767, null), "y", integer(0, 32767, null))),
+                "radius", number(0, 128.0, null), "types", array(str(128), 256),
+                "chunkSize", integer(1, 200, 100))),
+            response(List.of("cursor", "blocks", "total", "hasMore", "origin", "center"), props(
+                "cursor", nullableString(128), "blocks", array(objectAny(), 200),
+                "total", integer(0, 100000, null), "hasMore", bool(), "origin", objectAny(), "center", objectAny())));
         add("world.query.teamBlocks","http-json","none",false,true,
             schema(List.of("teamId"),props("teamId",integer(0,255,null),"limit",integer(1,50,50))),
             response(List.of("blocks","teamId","total"),props("blocks",array(objectAny(),50),"teamId",integer(0,255,null),"total",integer(0,100000,null))));
