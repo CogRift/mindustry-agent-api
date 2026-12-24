@@ -139,6 +139,10 @@ public final class AgentActivityPanel {
         boolean visible = server.activityPanelVisible();
         root.visible = visible;
         launcher.visible = !visible;
+        // Other HUD layers can be re-added after ClientLoad. Keep the launcher
+        // above them and anchored to the current viewport on every frame.
+        launcher.setPosition(Math.max(8f, Core.graphics.getWidth() - 72f), 72f);
+        launcher.toFront();
         if (!visible) {
             if (Core.scene.getScrollFocus() == scroll) Core.scene.setScrollFocus(null);
             return;
