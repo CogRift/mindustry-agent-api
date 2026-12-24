@@ -134,9 +134,11 @@ public final class MloglyAgentMod extends Mod {
                 Log.warn("[Mlogly] AI controller autostart unavailable; install scripts/mlogly-ai-controller into ~/.local/bin");
                 return;
             }
+            Path logFile = Path.of(System.getProperty("user.home"), ".local/share/Mindustry/mods/mlogly-agent/ai-autostart.log");
+            java.nio.file.Files.createDirectories(logFile.getParent());
             Process process = new ProcessBuilder(controller.toString(), "start")
                 .redirectErrorStream(true)
-                .redirectOutput(ProcessBuilder.Redirect.appendTo(Path.of(System.getProperty("user.home"), ".local/share/Mindustry/mods/mlogly-agent/ai-autostart.log").toFile()))
+                .redirectOutput(ProcessBuilder.Redirect.appendTo(logFile.toFile()))
                 .start();
             Log.info("[Mlogly] AI controller start requested (launcher pid=@)", process.pid());
         } catch (IOException failure) {

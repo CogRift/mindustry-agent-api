@@ -138,7 +138,16 @@ print("Native command API: complete pinned registry, three-statement validation,
 var_payload = {"processorId": micro_id, "name": "mlogly_probe", "value": 99}
 var_result = request("processors.setVar", var_payload, "world-smoke-set-var-1")
 assert var_result["newValue"] == 99, var_result
-assert request("processors.setVar", var_payload, "world-smoke-set-var-1") == var_result
+operation_before_replay = request("core.getOperationStatus", {"idempotencyKey": "world-smoke-set-var-1"})["operation"]
+assert operation_before_replay["state"] == "COMPLETED", operation_before_replay
+replay_envelope = post("processors.setVar", var_payload, {"timeoutMs": 10000,
+    "idempotencyKey": "world-smoke-set-var-1"})
+assert replay_envelope.get("status") == "ok", replay_envelope
+replay = replay_envelope["payload"]
+assert replay["operationId"] == operation_before_replay["operationId"], replay
+assert replay["state"] == "COMPLETED", replay
+assert replay_envelope.get("meta", {}).get("idempotencyReplay") is True, replay_envelope
+assert replay_envelope.get("meta", {}).get("responseBodyRetained") is False, replay_envelope
 rejects("processors.setVar", {"processorId": micro_id, "name": "@counter", "value": 0},
         "READ_ONLY_SYMBOL", "world-smoke-readonly-symbol-1")
 
@@ -146,7 +155,12 @@ rejects("processors.setVar", {"processorId": micro_id, "name": "@counter", "valu
 cell_payload = {"processorId": micro_id, "memoryId": cell_id, "address": 7, "value": 42.5}
 cell_write = request("memory.writeCell", cell_payload, "world-smoke-cell-write-1")
 assert cell_write["written"] and cell_write["newValue"] == 42.5, cell_write
-assert request("memory.writeCell", cell_payload, "world-smoke-cell-write-1") == cell_write
+cell_operation = request("core.getOperationStatus", {"idempotencyKey": "world-smoke-cell-write-1"})["operation"]
+cell_replay = post("memory.writeCell", cell_payload, {"timeoutMs": 10000,
+    "idempotencyKey": "world-smoke-cell-write-1"})
+assert cell_replay.get("status") == "ok", cell_replay
+assert cell_replay["payload"]["operationId"] == cell_operation["operationId"], cell_replay
+assert cell_replay.get("meta", {}).get("idempotencyReplay") is True, cell_replay
 cell_read = request("memory.readCell", {
     "processorId": micro_id, "linkName": cell_link_name, "address": 7
 })
