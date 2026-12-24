@@ -2291,8 +2291,8 @@ def main():
         actions=[a for a in actions if not (isinstance(a,dict) and a.get("op")=="chat.send")]
        actions=reject_model_telemetry_actions(actions,"main")
        actions=prevent_readonly_loop(actions,context,memory)
-       actions=reject_goal_misaligned_builds(actions,memory,"main",context.get("chat",[]))
-       actions=reject_goal_misaligned_actions(actions,memory,"main",context.get("chat",[]))
+       # Do not second-guess the model's gameplay intent using goal keyword filters.
+       # The selected operation is executed and judged by the API result/readback.
        actions=reject_malformed_build_queue_actions(actions,"main",memory)
        actions=reject_unrequested_plan_restore_actions(actions,memory,"main",context.get("chat",[]))
        actions=reject_invalid_plan_delete_actions(actions,context,memory,"main")

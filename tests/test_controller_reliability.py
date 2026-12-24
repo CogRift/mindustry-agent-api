@@ -337,6 +337,13 @@ class ControllerReliabilityTests(unittest.TestCase):
             result = controller.run_worker({"id": "unknown", "task": "audit"}, {"players": {"players": []}})
         self.assertEqual(result["status"], "disabled")
         execute.assert_not_called()
+    def test_main_pipeline_does_not_apply_goal_intent_filters(self):
+        source = controller.__file__
+        from pathlib import Path
+        text = Path(source).read_text(encoding="utf-8")
+        self.assertNotIn('actions=reject_goal_misaligned_builds(actions,memory,"main"', text)
+        self.assertNotIn('actions=reject_goal_misaligned_actions(actions,memory,"main"', text)
+
     def test_routine_worker_execution_is_disabled(self):
         with patch.object(controller, "execute_actions") as execute:
             result = controller.run_worker({"id": "surge-production", "task": "produce"}, {"players": {"players": []}})
