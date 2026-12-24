@@ -839,6 +839,10 @@ class ControllerReliabilityTests(unittest.TestCase):
             ],
         }
         self.assertTrue(controller.owner_relative_goal_requires_live_player(memory))
+        memory["recentOwnerChat"] = []
+        memory["ownerRelativeTaskConfirmed"] = True
+        self.assertTrue(controller.owner_relative_goal_requires_live_player(memory))
+        memory.pop("ownerRelativeTaskConfirmed")
         memory["recentOwnerChat"] = [{"textPlain": "удали источник предметов"}]
         self.assertFalse(controller.owner_relative_goal_requires_live_player(memory))
         memory["activeUserGoal"]["text"] = "построй турель у ядра"

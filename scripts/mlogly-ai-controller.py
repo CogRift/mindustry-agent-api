@@ -1403,6 +1403,7 @@ def owner_relative_goal_requires_live_player(memory):
  if not isinstance(memory,dict): return False
  goal=memory.get("activeUserGoal") if isinstance(memory.get("activeUserGoal"),dict) else {}
  if not is_destructive_goal(goal): return False
+ if memory.get("ownerRelativeTaskConfirmed") is True: return True
  history=memory.get("recentOwnerChat",[])
  if not isinstance(history,list): return False
  location_pattern=r"(?:рядом\s+(?:со\s+)?(?:мной|мне|мней)|near\s+me|next\s+to\s+me|by\s+me)"
