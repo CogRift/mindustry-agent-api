@@ -15,6 +15,7 @@ import arc.util.Time;
 import mindustry.ui.Styles;
 import com.cogrift.mlogly.agent.AgentHttpServer;
 
+import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.List;
@@ -223,10 +224,43 @@ public final class AgentActivityPanel {
 
     private void renderAiTrace() {
         List<Map<String, Object>> trace = server.agentTraceLog();
-        section("MODEL OUTPUT AND TOOL FEEDBACK · newest at bottom");
-        int shown = 0;
-        for (int i = 0; i < trace.size() && shown < 30; i++) {
-            Map<String, Object> entry = trace.get(i);
+        section("MODEL THINKING, OUTPUT AND TOOL FEEDBACK · newest at bottom");
+        List<Map<String, Object>> display = new ArrayList<>();
+        Map<String, Integer> activeInference = new HashMap<>();
+        Map<String, Integer> liveCards = new HashMap<>();
+        int inferenceSequence = 0;
+        for (Map<String, Object> source : trace) {
+            String direction = String.valueOf(source.getOrDefault("direction", ""));
+            String channel = String.valueOf(source.getOrDefault("channel", ""));
+            if (direction.equals("inference_start")) {
+                activeInference.put(channel, ++inferenceSequence);
+                Map<String, Object> start = new HashMap<>(source);
+                start.put("text", "Model inference started · " + source.getOrDefault("text", ""));
+                display.add(start);
+                continue;
+            }
+            if (direction.equals("thinking_delta") || direction.equals("output_delta")) {
+                int generation = activeInference.getOrDefault(channel, 0);
+                String key = channel + ":" + generation + ":" + direction;
+                Integer index = liveCards.get(key);
+                if (index == null) {
+                    Map<String, Object> live = new HashMap<>(source);
+                    live.put("text", String.valueOf(source.getOrDefault("text", "")));
+                    liveCards.put(key, display.size());
+                    display.add(live);
+                } else {
+                    Map<String, Object> live = display.get(index);
+                    live.put("text", String.valueOf(live.getOrDefault("text", "")) + source.getOrDefault("text", ""));
+                    live.put("time", source.getOrDefault("time", live.get("time")));
+                }
+                continue;
+            }
+            if (direction.equals("thinking_complete")) continue;
+            display.add(new HashMap<>(source));
+        }
+        int first = Math.max(0, display.size() - 30);
+        for (int i = first; i < display.size(); i++) {
+            Map<String, Object> entry = display.get(i);
             String direction = String.valueOf(entry.getOrDefault("direction", ""));
             String channel = String.valueOf(entry.getOrDefault("channel", ""));
             String body = String.valueOf(entry.getOrDefault("text", ""));
@@ -235,19 +269,18 @@ public final class AgentActivityPanel {
             if (direction.equals("api_result")) { heading = "API RESULT · " + channel; color = Color.valueOf("#79d98b"); }
             else if (direction.equals("thinking_delta")) { heading = "THINKING · LIVE · " + channel; color = Color.valueOf("#78baff"); }
             else if (direction.equals("output_delta")) { heading = "MODEL OUTPUT · LIVE · " + channel; color = Color.valueOf("#55c8ff"); }
-            else if (direction.equals("thinking_complete")) { heading = "THINKING COMPLETE · " + channel; color = Color.valueOf("#78baff"); }
             else if (direction.equals("inference_start")) { heading = "INFERENCE START · " + channel; color = Color.valueOf("#e5c07b"); }
             else if (direction.equals("model_output")) { heading = "MODEL OUTPUT · " + channel; color = Color.valueOf("#55c8ff"); }
             else { heading = direction.toUpperCase() + " · " + channel; color = Color.lightGray; }
-            if (body.length() > 1800) body = body.substring(0, 1797) + "...";
+            if (body.length() > 12000) body = body.substring(0, 11997) + "...";
             Table item = new Table(); item.background(Styles.black6);
             Label headingLabel = new Label(heading, Styles.outlineLabel); headingLabel.setColor(color);
             item.add(headingLabel).left().growX().pad(6).row();
             Label bodyLabel = new Label(body, Styles.defaultLabel); bodyLabel.setWrap(true); bodyLabel.setColor(color);
             item.add(bodyLabel).left().growX().padLeft(8).padRight(8).padBottom(8).row();
-            entries.add(item).growX().pad(4).row(); shown++;
+            entries.add(item).growX().pad(4).row();
         }
-        if (shown == 0) card("No AI trace yet", "Only model thinking/output and responses returned by its tool calls appear here. Background polling is excluded.");
+        if (display.isEmpty()) card("No AI trace yet", "Only model thinking/output and responses returned by its tool calls appear here. Background polling is excluded.");
     }
 
     private void renderProblems() {
