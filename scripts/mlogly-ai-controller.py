@@ -630,6 +630,11 @@ def execute_actions(actions, label, allow_chat=False, allow_build=False, allow_p
    executed.append({"op":op,"status":"error","error":error}); log("REJECT "+label+" test-labelled mutation disabled op="+str(op)); continue
   source_payload=action.get("payload",{}) if isinstance(action.get("payload",{}),dict) else {}
   data=normalize_action_payload(op,source_payload,chat_recipient_id)
+  if op in ("worker.pause","worker.resume","worker.stop","worker.remove") and (not isinstance(data,dict) or not isinstance(data.get("id"),str) or not data["id"].strip()):
+   error={"code":"WORKER_ID_REQUIRED","message":"Worker lifecycle operations require the exact worker id in payload.id; coordinates and inferred ids are not accepted."}
+   executed.append({"op":op,"payload":data,"status":"error","verified":False,"dispatched":False,"error":error})
+   log("WORKER_CONTROL_REJECTED op="+str(op)+" reason=missing_exact_worker_id")
+   continue
   if op=="plan.activate" and isinstance(data,dict) and isinstance(data.get("name"),str):
    plans=tty(['raw plan.list {}']); current=plans[0].get("payload",{}).get("plans",[]) if plans and plans[0].get("status")=="ok" else []
    active=next((x for x in current if x.get("name")==data["name"] and x.get("active") is True),None)
@@ -1851,13 +1856,13 @@ def reject_goal_misaligned_builds(actions, memory, label="single-agent", incomin
   if not bad:
    kept.append(action); continue
   failed_types=sorted({str(plan.get("type")) for plan in bad if plan.get("type")})
-  reason="WORKER_GOAL_MISMATCH: incoming thorium-reactor goal rejects unrelated builds and schematics; autodrill must explicitly target thorium."
+  reason="WORKER_GOAL_MISMATCH: a drill is not a thorium reactor; the requested build requires a matching schematic or a validated reactor footprint."
   existing=memory.get("blockedGoal",{}) if isinstance(memory.get("blockedGoal"),dict) else {}
   if existing.get("reason")!=reason or existing.get("failedTypes")!=failed_types:
    remember_action_error(op,payload,{"error":{"code":"WORKER_GOAL_MISMATCH","message":reason,"retryable":False}},label,reason,{"type":failed_types,"ore":payload.get("ore") or payload.get("oreItem"),"goal":goal[:180]})
   memory["blockedGoal"]={"status":"BLOCKED","goal":goal[:180],"reason":reason,"failedTypes":failed_types,"at":int(time.time())}
   memory["lastReason"]=reason
-  memory["nextStep"]="Find a thorium-reactor schematic or a verified thorium build footprint; do not substitute a drill."
+  memory["nextStep"]="Use a matching thorium-reactor schematic or a placement-validated reactor footprint; never substitute a drill."
   metric_add("blocked")
   log("GOAL_BUILD_REJECTED label="+str(label)+" goal=thorium-reactor types="+",".join(failed_types)+" ore="+str(payload.get("ore") or payload.get("oreItem") or "unspecified")+" wrapped="+str(target is not action))
  return kept
@@ -1898,6 +1903,44 @@ def reject_goal_misaligned_actions(actions, memory, label="single-agent", incomi
   remember_action_error(op,payload,{"error":{"code":"WORKER_GOAL_MISMATCH","message":reason,"retryable":False}},label,reason,{"goal":goal[:180]})
   log("GOAL_ACTION_REJECTED op="+str(op)+" reason=unrelated_to_thorium_reactor_goal wrapped="+str(target is not action))
  return kept
+
+def apply_thorium_schematic_search_report(memory, reports):
+ if not isinstance(memory,dict) or not isinstance(reports,list): return False
+ goal_obj=memory.get("activeUserGoal",{})
+ if not isinstance(goal_obj,dict) or str(goal_obj.get("status","pending")).casefold() not in ("pending","in_progress"): return False
+ goal=str(goal_obj.get("text", "")).strip()
+ if not re.search(r"thorium|reactor|торий|реактор",goal,re.I): return False
+ last_seen=int(memory.get("lastThoriumSearchReportAt",0) or 0)
+ for report in reversed(reports):
+  if not isinstance(report,dict): continue
+  at=int(report.get("time",0) or 0)
+  if at<=last_seen: continue
+  try: detail=json.loads(str(report.get("detail", "{}")))
+  except (TypeError,ValueError): continue
+  if not isinstance(detail,dict) or detail.get("op")!="game.schematicSearch" or detail.get("status")!="ok": continue
+  response=detail.get("response",{}) if isinstance(detail.get("response"),dict) else {}
+  matches=response.get("matches",[]) if isinstance(response.get("matches"),list) else []
+  total=response.get("total",len(matches))
+  memory["lastThoriumSearchReportAt"]=at
+  if matches:
+   memory["thoriumSchematicMatches"]=matches[:10]
+   memory["nextStep"]="Place one of the returned thorium-reactor schematics after checking its footprint and resources."
+   log("THORIUM_SCHEMATIC_SEARCH_MATCHES count="+str(len(matches)))
+   return False
+  if total==0 or not matches:
+   reason="SCHEMATIC_NOT_FOUND: the in-game schematic library returned zero thorium-reactor matches; no safe placement plan is available."
+   goal_obj["status"]="blocked"
+   memory["activeUserGoalReplayPending"]=False
+   memory["activeUserGoalReplayAttempts"]=0
+   memory["blockedGoal"]={"status":"BLOCKED","goal":goal[:180],"reason":reason,"at":int(time.time())}
+   memory["lastReason"]=reason
+   memory["nextStep"]="Wait for a thorium-reactor schematic or an explicit alternative build location; do not retry empty actions."
+   memory["thoriumSchematicSearchAttemptedFor"]=goal
+   execute_actions([{"op":"chat.send","payload":{"message":"Не выполнено: библиотека схем Mindustry вернула 0 схем ториевого реактора. Бур вместо реактора больше не подставляю; повторные пустые попытки остановлены."}}],"thorium-schematic-search-blocked",allow_chat=True)
+   log("THORIUM_GOAL_BLOCKED reason=schematic_library_empty total="+str(total))
+   return True
+ return False
+
 
 def clear_recovered_bounds_block(memory, width, height):
  if not isinstance(memory,dict): return False
@@ -2403,6 +2446,14 @@ def main():
       workers=worker_payload.get("workers",[]) if isinstance(worker_payload,dict) else []
       reports=worker_payload.get("reports",[]) if isinstance(worker_payload,dict) else []
       worker_status_cache={"workers":workers[-8:] if isinstance(workers,list) else [],"reports":reports[-8:] if isinstance(reports,list) else []}
+      if apply_thorium_schematic_search_report(memory,reports):
+       main_chat_pending.clear()
+       context["chat"]=[]
+       context["chatMode"]=None
+       context["memory"]["activeUserGoal"]=compact_value(memory.get("activeUserGoal",{}),180)
+       context["memory"]["blockedGoal"]=compact_value(memory.get("blockedGoal",{}),240)
+       context["memory"]["nextStep"]=str(memory.get("nextStep", ""))[:160]
+       force_main=False
       worker_poll_requested=False
       state_by_id={str(w.get("id")):w for w in workers if isinstance(w,dict)}
       for worker_id,event in list(worker_cancel_events.items()):

@@ -399,6 +399,25 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual((result["x1"], result["y1"], result["x2"], result["y2"]), (256, 453, 256, 453))
         self.assertTrue(all(isinstance(result[k], int) for k in ("x1", "y1", "x2", "y2")))
 
+    def test_empty_thorium_schematic_search_blocks_goal_and_sends_one_reply(self):
+        memory = {"activeUserGoal": {"text": "построй ториевый реактор", "status": "pending"}}
+        reports = [{"time": 1234, "detail": json.dumps({"op": "game.schematicSearch", "status": "ok", "response": {"matches": [], "total": 0}})}]
+        with patch.object(controller, "log"), patch.object(controller, "execute_actions") as execute:
+            blocked = controller.apply_thorium_schematic_search_report(memory, reports)
+        self.assertTrue(blocked)
+        self.assertEqual(memory["activeUserGoal"]["status"], "blocked")
+        self.assertFalse(memory["activeUserGoalReplayPending"])
+        self.assertEqual(memory["blockedGoal"]["status"], "BLOCKED")
+        execute.assert_called_once()
+
+    def test_worker_lifecycle_rejects_missing_exact_id_without_api_dispatch(self):
+        action = {"op": "worker.remove", "payload": {"x": 2052, "y": 3626}}
+        with patch.dict(controller.ACTIVE_POSSESSIONS, {}, clear=True), patch.object(controller, "tty") as tty, patch.object(controller, "log"):
+            result = controller.execute_actions([action], "single-agent")
+        tty.assert_not_called()
+        self.assertEqual(result[0]["error"]["code"], "WORKER_ID_REQUIRED")
+        self.assertFalse(result[0]["dispatched"])
+
     def test_thorium_schematic_search_repairs_missing_query(self):
         memory = {"activeUserGoal": {"text": "построй ториевый реактор"}}
         action = {"op": "game.schematicSearch", "payload": {"code": "PLAN_1"}}
@@ -872,7 +891,7 @@ class ControllerReliabilityTests(unittest.TestCase):
             result = controller.reject_goal_misaligned_builds([wrapped], memory, incoming_messages=incoming)
         self.assertEqual(result, [])
         self.assertEqual(memory["blockedGoal"]["status"], "BLOCKED")
-        self.assertIn("thorium-reactor", memory["blockedGoal"]["reason"])
+        self.assertIn("thorium reactor", memory["blockedGoal"]["reason"])
 
     def test_thorium_goal_rejects_wrapped_unrelated_player_movement(self):
         memory = {}
