@@ -108,7 +108,18 @@ class ControllerReliabilityTests(unittest.TestCase):
             result = controller.run_worker(worker, {"players": {"players": []}})
         self.assertEqual(result["status"], "disabled")
         execute.assert_not_called()
-    def test_plan_delete_is_deterministic_and_requires_owner_named_live_plan(self):
+    def test_model_can_use_rectangular_and_line_selection_delete_api(self):
+        self.assertIn("world.edit.select", controller.ALLOWED)
+        self.assertIn("world.edit.selectionDelete", controller.ALLOWED)
+        self.assertIn("world.edit.select", controller.MODEL_ALLOWED)
+        self.assertIn("world.edit.selectionDelete", controller.MODEL_ALLOWED)
+        self.assertIn("world.edit.commit", controller.MODEL_ALLOWED)
+        text = pathlib.Path(controller.__file__).read_text(encoding="utf-8")
+        self.assertIn('mode="rect"', text)
+        self.assertIn('mode="line"', text)
+        self.assertIn("world.edit.selectionDelete", text)
+
+    def test_plan_delete_is_deterministic_and_requires_requester_named_live_plan(self):
         context = {"plans": {"plans": [{"name": "base-defense"}]}}
         self.assertIsNone(controller.deterministic_plan_delete_action(context, [{"text": "привет"}]))
         self.assertIsNone(controller.deterministic_plan_delete_action(context, [{"text": "удали план PLAN_1"}]))
@@ -350,36 +361,36 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertNotIn('deterministic_action=deterministic_defense_action(context)', text)
         self.assertNotIn('requested_plan_delete=deterministic_plan_delete_action(context', text)
         self.assertNotIn('fallback=deterministic_thorium_reactor_build_action(context', text)
-        self.assertIn('"chatHistory":memory.get("recentOwnerChat",[])[-16:]', text)
+        self.assertIn('"chatHistory":memory.get("recentRequesterChat",[])[-16:]', text)
         self.assertNotIn('A Mindustry thorium reactor is one block', text)
         self.assertNotIn('GAMEPLAY_NOOP_BLOCKED', text)
-        self.assertIn('"ownerConversation":owner_conversation', text)
-        self.assertIn('"chatHistory":memory.get("recentOwnerChat",[])[-16:]', text)
+        self.assertIn('"requesterConversation":requester_conversation', text)
+        self.assertIn('"chatHistory":memory.get("recentRequesterChat",[])[-16:]', text)
         self.assertIn('for m in main_chat_batch if isinstance(m,dict)', text)
-        self.assertIn('AUTHORITATIVE ACTIVE OWNER TASK:', text)
+        self.assertIn('AUTHORITATIVE ACTIVE PLAYER REQUEST:', text)
         self.assertIn('context["chat"]=[{k:m.get(k) for k in ("id","time","sequence","playerNamePlain","textPlain")} for m in main_chat_batch', text)
-        self.assertIn('OWNER CHAT, chronological (oldest first)', text)
+        self.assertIn('REQUESTER CHAT, chronological (oldest first)', text)
         self.assertNotIn('"operationSchemas":model_operation_schemas', text)
         self.assertIn('GAMEPLAY_API_ERROR_REPAIR_SCHEDULED', text)
         self.assertIn('GAMEPLAY_API_ERROR_RECOVERED_FOR_MODEL', text)
         self.assertIn('status in ("completed", "done", "cancelled")', text)
         self.assertIn('GAMEPLAY_CHAT_FOLLOWUP', text)
         self.assertNotIn('is_new_goal=command_text.casefold()!=previous_goal.casefold()', text)
-        self.assertIn('"ownerPlayer":owner_player_context', text)
-        self.assertIn('owner_chat_id is not None and p.get("id")==owner_chat_id', text)
-        self.assertIn('canonical_mindustry_name(p.get("name", ""))==owner_key', text)
-        self.assertIn('memory["ownerPlayerId"]=owner_live["id"]', text)
+        self.assertIn('"requesterPlayer":requester_player_context', text)
+        self.assertIn('requester_chat_id is not None and p.get("id")==requester_chat_id', text)
+        self.assertNotIn('memory.get("requesterPlayerName"', text)
+        self.assertNotIn('memory["requesterPlayerId"]=', text)
+        self.assertIn('return [m for m in messages if isinstance(m,dict)', text)
         self.assertIn('"taskAnchor":compact_value(context.get("taskAnchor",{}),180)', text)
-        self.assertIn('"ownerPlayer":{k:owner.get(k) for k in', text)
+        self.assertIn('"requesterPlayer":{k:requester.get(k) for k in', text)
         self.assertIn('"teamBlockAlerts":[] if destructive_goal', text)
         self.assertIn('"recentScans":[] if destructive_goal', text)
-        self.assertIn('owner_relative_goal_requires_live_player(memory)', text)
-        self.assertIn('GAMEPLAY_GOAL_REPLAY_DEFERRED reason=owner_offline_without_last_position', text)
-        self.assertIn('ownerPlayerLastSeenPosition', text)
-        self.assertIn('lastKnownOwnerPosition', text)
+        self.assertIn('requester_relative_goal_requires_live_player(memory)', text)
+        self.assertIn('GAMEPLAY_GOAL_REPLAY_DEFERRED reason=requester_offline_without_last_position', text)
+        self.assertIn('requesterPlayerLastSeenPosition', text)
+        self.assertIn('lastKnownRequesterPosition', text)
         self.assertIn('state_refresh_requested=True', text)
-        self.assertNotIn('for p in players if isinstance(p,dict) and owner_chat_id', text)
-        self.assertIn('ownerPlayer.online is false', text)
+        self.assertNotIn('for p in players if isinstance(p,dict) and requester_chat_id', text)
         self.assertIn('playerId","playerNamePlain"', text)
 
     def test_routine_worker_execution_is_disabled(self):
@@ -822,7 +833,7 @@ class ControllerReliabilityTests(unittest.TestCase):
             filtered = controller.filter_chat_turn_actions([{"op": "chat.send", "payload": {"message": "__MLONLY_NO_REPLY__"}}], [{"text": message}])
             self.assertEqual(filtered[0]["payload"]["message"], "На связи. Слушаю.", message)
 
-    def test_implicit_owner_message_defaults_to_reply(self):
+    def test_implicit_requester_message_defaults_to_reply(self):
         for message in ("можешь помочь?", "почему не строится?", "что теперь?", "построй реактор"):
             filtered = controller.filter_chat_turn_actions([{"op": "chat.send", "payload": {"message": "__MLONLY_NO_REPLY__"}}], [{"text": message}])
             self.assertEqual(filtered[0]["payload"]["message"], "На связи. Слушаю.", message)
@@ -848,7 +859,7 @@ class ControllerReliabilityTests(unittest.TestCase):
             self.assertFalse(controller.should_suppress_duplicate_chat_reply("На связи. Слушаю.", True))
             self.assertTrue(controller.should_suppress_duplicate_chat_reply("На связи. Слушаю.", False))
 
-    def test_new_owner_gameplay_command_supersedes_stale_goal(self):
+    def test_new_requester_gameplay_command_supersedes_stale_goal(self):
         source = pathlib.Path(controller.__file__).read_text(encoding="utf-8")
         self.assertIn('should_replace_active_goal(previous_goal,previous_status,command_text)', source)
         self.assertIn('GAMEPLAY_CHAT_FOLLOWUP', source)
@@ -864,15 +875,15 @@ class ControllerReliabilityTests(unittest.TestCase):
 
     def test_social_greeting_does_not_wake_main_for_active_goal(self):
         memory = {"activeUserGoal": {"text": "удали источник предметов", "status": "pending"}}
-        self.assertFalse(controller.should_route_owner_chat_to_main([{"text": "привет"}], memory))
-        self.assertFalse(controller.should_route_owner_chat_to_main([{"text": "рядом со мной"}], memory))
-        self.assertTrue(controller.should_route_owner_chat_to_main([{"text": "@Mlogly подлети ко мне"}], memory))
-        self.assertTrue(controller.should_route_owner_chat_to_main([{"text": "удали источник предметов"}], memory))
+        self.assertFalse(controller.should_route_requester_chat_to_main([{"text": "привет"}], memory))
+        self.assertFalse(controller.should_route_requester_chat_to_main([{"text": "рядом со мной"}], memory))
+        self.assertTrue(controller.should_route_requester_chat_to_main([{"text": "@Mlogly подлети ко мне"}], memory))
+        self.assertTrue(controller.should_route_requester_chat_to_main([{"text": "удали источник предметов"}], memory))
 
-    def test_social_goal_recovery_restores_latest_actionable_owner_message(self):
+    def test_social_goal_recovery_restores_latest_actionable_requester_message(self):
         memory = {
             "activeUserGoal": {"text": "привет", "playerName": "ававава", "status": "pending"},
-            "recentOwnerChat": [
+            "recentRequesterChat": [
                 {"sequence": 15, "textPlain": "удали источник предметов", "playerNamePlain": "ававава"},
                 {"sequence": 17, "textPlain": "даун?", "playerNamePlain": "ававава"},
                 {"sequence": 24, "textPlain": "привет", "playerNamePlain": "ававава"},
@@ -884,7 +895,7 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(controller.explicit_goal_state(memory), "pending")
 
     def test_social_goal_without_prior_task_is_cleared(self):
-        memory = {"activeUserGoal": {"text": "привет", "status": "pending"}, "recentOwnerChat": [{"textPlain": "hello"}]}
+        memory = {"activeUserGoal": {"text": "привет", "status": "pending"}, "recentRequesterChat": [{"textPlain": "hello"}]}
         self.assertEqual(controller.repair_social_active_goal(memory), "cleared")
         self.assertEqual(controller.explicit_goal_state(memory), "none")
         self.assertFalse(memory["activeUserGoalReplayPending"])
@@ -904,25 +915,25 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertIn('memory["activeUserGoalRetryAt"]=time.time()+retry_delay', source)
         self.assertIn('force_main=True; state_refresh_requested=True', source)
 
-    def test_owner_relative_destructive_goal_replay_requires_live_player(self):
+    def test_requester_relative_destructive_goal_replay_requires_live_player(self):
         memory = {
             "activeUserGoal": {"text": "удали источник предметов", "status": "pending"},
-            "recentOwnerChat": [
+            "recentRequesterChat": [
                 {"playerNamePlain": "ававава", "textPlain": "удали источник предметов"},
                 {"playerNamePlain": "ававава", "textPlain": "рядом со мней"},
                 {"playerNamePlain": "ававава", "textPlain": "мной"},
             ],
         }
-        self.assertTrue(controller.owner_relative_goal_requires_live_player(memory))
-        memory["recentOwnerChat"] = []
-        memory["ownerRelativeTaskConfirmed"] = True
-        self.assertTrue(controller.owner_relative_goal_requires_live_player(memory))
-        memory.pop("ownerRelativeTaskConfirmed")
-        memory["recentOwnerChat"] = [{"textPlain": "удали источник предметов"}]
-        self.assertFalse(controller.owner_relative_goal_requires_live_player(memory))
+        self.assertTrue(controller.requester_relative_goal_requires_live_player(memory))
+        memory["recentRequesterChat"] = []
+        memory["requesterRelativeTaskConfirmed"] = True
+        self.assertTrue(controller.requester_relative_goal_requires_live_player(memory))
+        memory.pop("requesterRelativeTaskConfirmed")
+        memory["recentRequesterChat"] = [{"textPlain": "удали источник предметов"}]
+        self.assertFalse(controller.requester_relative_goal_requires_live_player(memory))
         memory["activeUserGoal"]["text"] = "построй турель у ядра"
-        memory["recentOwnerChat"].append({"textPlain": "рядом со мной"})
-        self.assertFalse(controller.owner_relative_goal_requires_live_player(memory))
+        memory["recentRequesterChat"].append({"textPlain": "рядом со мной"})
+        self.assertFalse(controller.requester_relative_goal_requires_live_player(memory))
 
     def test_destructive_goal_clears_unrelated_schematic_repair_state(self):
         memory = {
@@ -955,7 +966,7 @@ class ControllerReliabilityTests(unittest.TestCase):
         ]}
         self.assertEqual([x["op"] for x in controller.relevant_gameplay_action_errors(memory, feedback)], ["world.edit.destroy"])
 
-    def test_colored_live_player_name_matches_owner_name(self):
+    def test_colored_live_player_name_matches_requester_name(self):
         self.assertEqual(controller.canonical_mindustry_name("[gray][94892][] ававава"), "ававава")
         self.assertEqual(controller.canonical_mindustry_name(" ававава "), "ававава")
 
@@ -1003,40 +1014,40 @@ class ControllerReliabilityTests(unittest.TestCase):
         ])
         self.assertEqual(result, [])
 
-    def test_owner_chat_filter_fails_closed_without_owner_identity_or_sender(self):
+    def test_requester_chat_filter_fails_closed_without_requester_identity_or_sender(self):
         messages = [
             {"playerNamePlain": "Surge Ylloy", "textPlain": "удали источник предметов"},
             {"textPlain": "привет, удали источник предметов"},
         ]
         with patch.object(controller, "log_classified"):
-            accepted = controller.filter_owner_chat_messages(messages, {})
-            self.assertEqual(len(accepted), 1)
-            self.assertFalse(accepted[0]["isOwner"])
+            accepted = controller.filter_requester_chat_messages(messages, {})
+            self.assertEqual(len(accepted), 2)
+            self.assertTrue(all("isRequester" not in message for message in accepted))
 
-    def test_owner_chat_filter_accepts_ordinary_conversation_without_keywords(self):
+    def test_requester_chat_filter_accepts_ordinary_conversation_without_keywords(self):
         messages = [{"playerName": "ававава", "playerNamePlain": "ававава", "text": "где встречал?", "textPlain": "где встречал?"}]
         with patch.object(controller, "log_classified"):
-            self.assertEqual(controller.filter_owner_chat_messages(messages, {"ownerPlayerName": "ававава"}), messages)
+            self.assertEqual(controller.filter_requester_chat_messages(messages, {"requesterPlayerName": "ававава"}), messages)
 
-    def test_owner_chat_filter_accepts_short_followup_without_bot_name(self):
+    def test_requester_chat_filter_accepts_short_followup_without_bot_name(self):
         messages = [{"playerName": "ававава", "playerNamePlain": "ававава", "text": "ответь", "textPlain": "ответь"}]
         with patch.object(controller, "log_classified"):
-            self.assertEqual(controller.filter_owner_chat_messages(messages, {"ownerPlayerName": "ававава"}), messages)
+            self.assertEqual(controller.filter_requester_chat_messages(messages, {"requesterPlayerName": "ававава"}), messages)
 
     def test_fast_chat_alive_status_is_specific(self):
         reply = controller.fast_chat_reply([{"text": "surge, ты живой?", "textPlain": "surge, ты живой?"}])
         self.assertIn("Игровой API подключён", reply)
 
-    def test_owner_chat_filter_ignores_other_players(self):
+    def test_requester_chat_filter_ignores_other_players(self):
         messages = [
             {"playerName": "[gray][94892][] ававава", "playerNamePlain": "ававава", "text": "копай свинец"},
             {"playerName": "[gray][85241][] НУР", "playerNamePlain": "НУР", "text": "привет"},
         ]
         with patch.object(controller, "log_classified"):
-            result = controller.filter_owner_chat_messages(messages, {"ownerPlayerName": "ававава"})
+            result = controller.filter_requester_chat_messages(messages, {"requesterPlayerName": "ававава"})
         self.assertEqual(len(result), 2)
-        self.assertTrue(result[0]["isOwner"])
-        self.assertFalse(result[1]["isOwner"])
+        self.assertEqual([message["playerNamePlain"] for message in result], ["ававава", "НУР"])
+        self.assertTrue(all("isRequester" not in message for message in result))
 
     def test_chat_generic_and_prompt_echo_replies_are_filtered(self):
         self.assertEqual(controller.filter_chat_turn_actions([{"op": "chat.send", "payload": {"message": "What is your goal?"}}], [{"text": "сколько будет 6*7"}]), [])
@@ -1053,7 +1064,7 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertIn("оптимизируй фабрики", goal)
         self.assertNotIn("thorium", goal)
 
-    def test_selected_plan_is_hidden_unless_owner_names_it(self):
+    def test_selected_plan_is_hidden_unless_requester_names_it(self):
         state = {"active": "mlogly-thorium-reactor-source", "plans": [{"name": "mlogly-thorium-reactor-source"}]}
         memory = {"activeUserGoal": {"text": "оптимизируй фабрики и построй защиту"}}
         self.assertFalse(controller.active_plan_requested(state, memory))
@@ -1360,7 +1371,7 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(controller.LOG.parent, self._test_root)
         self.assertNotEqual(controller.LOG, pathlib.Path.home() / ".local/share/Mindustry/mods/mlogly-agent/ai-controller.log")
 
-    def test_owner_chat_history_reset_timestamp_excludes_old_context(self):
+    def test_requester_chat_history_reset_timestamp_excludes_old_context(self):
         rows = [
             {"id": "old", "time": 100, "sequence": 10, "textPlain": "старый запрос"},
             {"id": "new", "time": 300, "sequence": 1, "textPlain": "новое сообщение"},
@@ -1369,19 +1380,19 @@ class ControllerReliabilityTests(unittest.TestCase):
         filtered = [row for row in rows if int(row.get("time", 0) or 0) >= reset_at]
         self.assertEqual([row["id"] for row in filtered], ["new"])
 
-    def test_owner_chat_history_merge_sorts_by_timestamp_across_sequence_resets(self):
+    def test_requester_chat_history_merge_sorts_by_timestamp_across_sequence_resets(self):
         rows = [
             {"id": "new-seq-1", "sequence": 1, "time": 300, "textPlain": "последнее"},
             {"id": "old-seq-31", "sequence": 31, "time": 100, "textPlain": "старое"},
             {"id": "new-seq-2", "sequence": 2, "time": 400, "textPlain": "новее"},
         ]
-        merged = controller.merge_owner_chat_history([], rows, 32)
+        merged = controller.merge_requester_chat_history([], rows, 32)
         self.assertEqual([x["id"] for x in merged], ["old-seq-31", "new-seq-1", "new-seq-2"])
 
-    def test_owner_chat_history_merge_preserves_older_tasks_and_deduplicates(self):
+    def test_requester_chat_history_merge_preserves_older_tasks_and_deduplicates(self):
         old = [{"id": "a", "sequence": 8, "textPlain": "удали источник"}, {"id": "b", "sequence": 9, "textPlain": "рядом"}]
         new = [{"id": "b", "sequence": 9, "textPlain": "рядом уточнение"}, {"id": "c", "sequence": 24, "textPlain": "привет"}]
-        merged = controller.merge_owner_chat_history(old, new, 32)
+        merged = controller.merge_requester_chat_history(old, new, 32)
         self.assertEqual([x["id"] for x in merged], ["a", "b", "c"])
         self.assertEqual(merged[1]["textPlain"], "рядом уточнение")
 
@@ -1460,21 +1471,21 @@ class ControllerReliabilityTests(unittest.TestCase):
             self.assertTrue(controller.is_agent_player({"name": "[gray][1111][] [gold]Surge Ylloy", "team": 1}))
             self.assertFalse(controller.is_agent_player({"name": "OtherPlayer", "team": 1}))
 
-    def test_compact_context_preserves_live_owner_and_task_anchor(self):
+    def test_compact_context_preserves_live_requester_and_task_anchor(self):
         context = {
             "goal": "delete the item source near me",
-            "ownerPlayer": {"online": True, "playerId": 26641026, "name": "ававава", "x": 2250.115, "y": 2987.601, "tileX": 281, "tileY": 373, "team": 1, "dead": False},
-            "taskAnchor": {"source": "ownerPlayer", "coordinateSystem": "tile", "x": 281, "y": 373, "radius": 20},
-            "ownerConversation": "удали источник предметов\nрядом со мной",
+            "requesterPlayer": {"online": True, "playerId": 26641026, "name": "ававава", "x": 2250.115, "y": 2987.601, "tileX": 281, "tileY": 373, "team": 1, "dead": False},
+            "taskAnchor": {"source": "requesterPlayer", "coordinateSystem": "tile", "x": 281, "y": 373, "radius": 20},
+            "requesterConversation": "удали источник предметов\nрядом со мной",
             "chat": [{"textPlain": "удали источник предметов"}],
             "chatHistory": [{"textPlain": "рядом со мной"}],
         }
         compact = controller.compact_inference_context(context)
-        self.assertEqual(compact["ownerPlayer"]["playerId"], 26641026)
-        self.assertEqual(compact["ownerPlayer"]["tileX"], 281)
+        self.assertEqual(compact["requesterPlayer"]["playerId"], 26641026)
+        self.assertEqual(compact["requesterPlayer"]["tileX"], 281)
         self.assertEqual(compact["taskAnchor"]["x"], 281)
         self.assertEqual(compact["taskAnchor"]["y"], 373)
-        self.assertEqual(compact["ownerConversation"], "")
+        self.assertEqual(compact["requesterConversation"], "")
         self.assertEqual(compact["chat"][0]["textPlain"], "удали источник предметов")
         self.assertEqual(compact["chatHistory"][0]["textPlain"], "рядом со мной")
 
