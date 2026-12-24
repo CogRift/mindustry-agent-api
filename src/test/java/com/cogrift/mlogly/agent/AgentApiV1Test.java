@@ -463,7 +463,7 @@ class AgentApiV1Test {
         Map<?,?> destroyPayload=(Map<?,?>)destroy.get("payloadSchema");
         Map<?,?> destroyProperties=(Map<?,?>)destroyPayload.get("properties");
         Map<?,?> blocks=(Map<?,?>)destroyProperties.get("blocks");
-        assertEquals(Integer.MAX_VALUE,blocks.get("maxItems"));
+        assertNull(blocks.get("maxItems"));
     }
 
     @Test
