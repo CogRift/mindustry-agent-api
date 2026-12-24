@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Persistent local Mlogly controller. Agent API traffic is exclusively through agent-tty batch files."""
-import json, os, pathlib, subprocess, time, threading, urllib.request, urllib.error, uuid, sys, re, difflib, concurrent.futures, math
+import json, os, pathlib, subprocess, time, threading, urllib.request, urllib.error, uuid, sys, re, difflib, concurrent.futures, math, secrets
 ROOT=pathlib.Path.home()/".local/share/Mindustry/mods/mlogly-agent"
 LOG=ROOT/"ai-controller.log"; TRACE_FILE=ROOT/"ai-agent-trace.jsonl"; MODEL_SESSIONS_FILE=ROOT/"model-chat-sessions.json"; MODEL_SESSIONS_LOCK=threading.RLock(); MODEL_SESSIONS={}; STOP=ROOT/"ai-controller.stop"; PID=ROOT/"ai-controller.pid"; MEMORY_FILE=ROOT/"ai-memory.json"; SNAPSHOT_FILE=ROOT/"snapshot-cursor.json"; FEEDBACK_FILE=ROOT/"action-feedback.json"; FEEDBACK_LOCK=threading.RLock()
 MODEL=os.getenv("MLOGLY_MODEL","lfm2.5:latest"); CHAT_MODEL=os.getenv("MLOGLY_CHAT_MODEL","LiquidAI/lfm2.5-2.6b:latest"); MAIN_THINK=os.getenv("MLOGLY_MAIN_THINK","false").casefold() not in ("0","false","no","off"); CHAT_THINK=False; OLLAMA=os.getenv("OLLAMA_HOST","http://127.0.0.1:11435")
 WORKERS_ENABLED=False  # Gameplay is a single direct-action loop; worker task orchestration is disabled.
 MAIN_NUM_PREDICT=max(256,int(os.getenv("MLOGLY_MAIN_NUM_PREDICT","384")))  # Keep enough output budget for concise reasoning and one action JSON.
 MODEL_NUM_CTX=max(1024,int(os.getenv("MLOGLY_NUM_CTX","2048")))
-CHAT_NUM_CTX=max(512,int(os.getenv("MLOGLY_CHAT_NUM_CTX","1024")))
+CHAT_NUM_CTX=max(512,int(os.getenv("MLOGLY_CHAT_NUM_CTX","4096")))
 MAIN_CONTEXT_CHARS=max(1800,int(os.getenv("MLOGLY_CONTEXT_CHARS","2400")))
 CHAT_CONTEXT_CHARS=max(1600,int(os.getenv("MLOGLY_CHAT_CONTEXT_CHARS","2000")))
 WORKER_CAPABILITIES={"fast-command":"one-shot command selected by Main", "surge-production":"deterministic common-ore production", "explore":"player exploration movement", "defense-perimeter":"player defense patrol"}
@@ -24,11 +24,13 @@ CHAT_REPLY_SEEN={}
 EVENT_SEEN={}
 CHAT_DEDUPE_WINDOW=300.0
 CHAT_ID_DEDUPE_WINDOW=1800.0
+MINDUSTRY_CHAT_MAX_UNITS=150
+MINDUSTRY_CHAT_CHUNK_DELAY_SECONDS=1.1
 WORLD_WIDTH=0; WORLD_HEIGHT=0
-SYSTEM='''Mindustry agent. Act on the user's latest request and current live game state. You have access to every operation listed in the API contract. Choose the operations, sequence, and amount of work needed to complete the request. Do not silently omit, rewrite, delay, or suppress a valid requested action. Use live API results as evidence; report actual errors and continue with another valid approach when possible. Keep the user informed with concise Russian responses when appropriate. For every chat.send message, write plain text only: never use Markdown syntax (bold, italic, headings, fenced/inline code, blockquotes, Markdown links, or Markdown list markers). Mindustry color tags are allowed and should be used when helpful: [red], [scarlet], [orange], [yellow], [lime], [green], [cyan], [blue], [purple], [pink], [accent], etc.; reset with [] after the colored segment. Mindustry emoji shortcodes are allowed in the exact form :(emoji_name), such as :(smile), :(wave), :(heart); use valid emoji names. Preserve these game formatting codes literally.'''
+SYSTEM='''Mindustry agent. Act on the user's latest request and current live game state. You have access to every operation listed in the API contract. Choose the operations, sequence, and amount of work needed to complete the request. Do not silently omit, rewrite, delay, or suppress a valid requested action. Use live API results as evidence; report actual errors and continue with another valid approach when possible. Keep the user informed with concise Russian responses when appropriate. For every chat.send message, write plain text only: never use Markdown syntax (bold, italic, headings, fenced/inline code, blockquotes, Markdown links, or Markdown list markers). Mindustry colors must be written as literal bracketed English color names or hex RGB: [sky], [gold], [scarlet], [cyan], [#RRGGBB], etc.; reset with [] after the colored segment. Emoji must use the exact shortcode syntax with an English ASCII name only: :(smile), :(wave), :(heart). Never transliterate or translate color names or emoji names into Russian. Preserve these codes literally.'''
 
 WORKER_SYSTEM = SYSTEM  # fast workers execute commands only; all reasoning stays in Main
-CHAT_SYSTEM = "You are Mali, the conversational chat model for a Mindustry agent. Every incoming message is addressed to you by default, regardless of sender name. Read the newest message and answer its actual question or request briefly and naturally in Russian. No prior chat transcript is supplied; answer from the newest message only. If a reference cannot be resolved from that message, ask one concise clarification. Never echo or translate the message. Never invent gameplay actions, API operations, tool calls, or status reports. Format chat as plain text only: NEVER use Markdown (no **bold**, *italic*, headings, code fences, blockquotes, Markdown links, or Markdown list markers). Mindustry color tags ARE allowed: use [red], [scarlet], [orange], [yellow], [lime], [green], [cyan], [blue], [purple], [pink], [accent], etc. before the colored text and [] to reset to the normal color, e.g. [cyan]Привет![] Как дела? Keep color tags balanced and do not escape or remove their square brackets. Mindustry emoji shortcodes ARE allowed in the exact form :(emoji_name), e.g. :(smile), :(wave), :(heart); use valid Mindustry emoji names, not literal placeholder text. Do not use Markdown emoji syntax. Silence only when the message explicitly @mentions another player as its sole recipient and contains no request to Mali/Mlogly; in that case output exactly __MLONLY_NO_REPLY__. Otherwise output only the reply text, with no JSON and no analysis."
+CHAT_SYSTEM = "You are Mali, the conversational chat model for a Mindustry agent. Every incoming message is addressed to you by default, regardless of sender name. Read the newest message and answer its actual question or request briefly and naturally in Russian. No prior chat transcript is supplied; answer from the newest message only. If a reference cannot be resolved from that message, ask one concise clarification. Never echo or translate the message. Never invent gameplay actions, API operations, tool calls, or status reports. Format chat as plain text only: NEVER use Markdown (no **bold**, *italic*, headings, code fences, blockquotes, Markdown links, or Markdown list markers). Mindustry colors must be literal bracketed English color names or hex RGB: [sky], [gold], [red], [cyan], [#RRGGBB], etc.; reset with [] after the colored segment, e.g. [sky]Привет![] Как дела? Keep tags balanced. Emoji must use the exact shortcode syntax with an English ASCII name only: :(smile), :(wave), :(heart). NEVER write color names or emoji names in Russian, never transliterate them, and never output explanatory text instead of the code. Do not use Markdown emoji syntax. Silence only when the message explicitly @mentions another player as its sole recipient and contains no request to Mali/Mlogly; in that case output exactly __MLONLY_NO_REPLY__. Do not repeat a generic greeting if the conversation has already started; greet once, then answer the actual content directly. Otherwise output only the reply text, with no JSON and no analysis."
 SYSTEM += "\nExact operations: " + ", ".join(sorted(MODEL_ALLOWED))
 API_PAYLOAD_CONTRACTS = """
 Exact API payload contracts (strict):
@@ -405,14 +407,91 @@ def remember_model_session(channel,user,assistant):
  # Never persist chat transcripts or feed prior assistant replies into future inference.
  return None
 
+def mindustry_chat_units(value):
+ return sum(2 if ord(char)>0xFFFF else 1 for char in str(value or ""))
+
+def split_mindustry_chat(value, max_units=MINDUSTRY_CHAT_MAX_UNITS):
+ text=str(value or "").strip()
+ if not text: return []
+ # Keep Mindustry color tags and emoji shortcodes intact at chunk boundaries.
+ tokens=re.findall(r"\[[^]\r\n]{1,24}\]|:\([A-Za-z0-9_+-]{1,32}\)|\s+|[^\s\[:]+|.",text)
+ chunks=[]; current=""; used=0
+ for token in tokens:
+  token_units=mindustry_chat_units(token)
+  if current and used+token_units>max_units:
+   chunks.append(current)
+   current=""; used=0
+   token_units=mindustry_chat_units(token)
+  while token and token_units>max_units:
+   piece=""; piece_units=0; consumed=0
+   for char in token:
+    units=2 if ord(char)>0xFFFF else 1
+    if piece_units+units>max_units: break
+    piece+=char; piece_units+=units; consumed+=1
+   if current:
+    chunks.append(current); current=""; used=0
+   chunks.append(piece)
+   token=token[consumed:]; token_units=mindustry_chat_units(token)
+  current+=token; used+=token_units
+ if current: chunks.append(current)
+ return [chunk for chunk in chunks if chunk.strip()]
+
 def mindustry_chat_prefix(value, max_units=150):
  text=str(value or "")
- used=0; end=0
- for index,char in enumerate(text):
-  units=2 if ord(char)>0xFFFF else 1
-  if used+units>max_units: break
-  used+=units; end=index+1
- return text[:end]
+ chunks=split_mindustry_chat(text,max_units)
+ return chunks[0] if len(chunks)<=1 and chunks else text
+
+CHAT_REPLY_COLORS=("#DCE8F2","#E7E0D4","#DCE9DF","#E5DFF0","#DDE8E9","#EADFD9","#E3E7D7","#DDE3F0")
+
+def chat_reply_color():
+ return secrets.choice(CHAT_REPLY_COLORS)
+
+def chat_reply_quote(context):
+ rows=context.get("chat",[]) if isinstance(context,dict) and isinstance(context.get("chat"),list) else []
+ latest=next((m for m in reversed(rows) if isinstance(m,dict) and str(m.get("textPlain",m.get("text",m.get("message","")))).strip()),None)
+ if not latest: return ""
+ quote=strip_markdown_chat(str(latest.get("textPlain",latest.get("text",latest.get("message","")))))
+ quote=re.sub(r"\[[^]\r\n]{1,24}\]", "", quote)
+ quote=re.sub(r"\s+", " ", quote).strip()
+ return quote[:61].rstrip()+"…" if len(quote)>64 else quote
+
+def chat_response_body_chunks(value, max_units):
+ text=strip_markdown_chat(value)
+ paragraphs=[x.strip() for x in re.split(r"\n\s*\n+",text) if x.strip()]
+ chunks=[]; current=""
+ def add(piece, separator):
+  nonlocal current
+  piece=piece.strip()
+  if not piece: return
+  candidate=(current+separator+piece).strip() if current else piece
+  if mindustry_chat_units(candidate)<=max_units: current=candidate; return
+  if current: chunks.append(current); current=""
+  if mindustry_chat_units(piece)<=max_units: current=piece
+  else: chunks.extend(split_mindustry_chat(piece,max_units))
+ for paragraph in paragraphs:
+  if mindustry_chat_units(paragraph)<=max_units:
+   add(paragraph,"\n\n"); continue
+  sentences=[x.strip() for x in re.split(r"(?<=[.!?…])\s+",paragraph) if x.strip()]
+  if len(sentences)<=1: sentences=split_mindustry_chat(paragraph,max_units)
+  for sentence in sentences: add(sentence," ")
+ if current: chunks.append(current)
+ return chunks
+
+def format_chat_response_chunks(value, reply_to="", color=None):
+ color=color or chat_reply_color()
+ tag=f"[{color}]"
+ quote=strip_markdown_chat(reply_to)
+ reply=(f"[gray]reply: «{quote}»[]\n\n" if quote else "")
+ first=max(24,MINDUSTRY_CHAT_MAX_UNITS-mindustry_chat_units(tag+reply))
+ later=max(24,MINDUSTRY_CHAT_MAX_UNITS-mindustry_chat_units(tag))
+ bodies=chat_response_body_chunks(value,first)
+ result=[]
+ for i,body in enumerate(bodies):
+  prefix=reply if i==0 and not result else ""
+  budget=first if i==0 else later
+  parts=[body] if mindustry_chat_units(body)<=budget else split_mindustry_chat(body,budget)
+  for part in parts: result.append(tag+prefix+part); prefix=""
+ return result
 
 def strip_markdown_chat(value):
  text=str(value or "")
@@ -447,7 +526,7 @@ def plain_chat_response_actions(content, fallback_message=None):
  if not text: return []
  text=strip_markdown_chat(text)
  if not text: return []
- return [{"op":"chat.send","payload":{"message":mindustry_chat_prefix(text,150)}}]
+ return [{"op":"chat.send","payload":{"message":text}}]
 
 
 def chat_fallback_for_context(context):
@@ -495,7 +574,7 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
    if compact.get("chatMode")!="gameplay": compact["chat"]=[]
    else: compact["chat"]=compact.get("chat",[])[-1:]
   return compact
- def request_chat(request_context, request_system, schema, use_think=None, predict_override=None, allow_reasoning_finalize=True):
+ def request_chat(request_context, request_system, schema, use_think=None, predict_override=None, allow_reasoning_finalize=True, continuation_prefix="", continuation_depth=0, shared_stream_state=None):
   effective_think=bool(think) if use_think is None else bool(use_think)
   effective_predict=num_predict if predict_override is None else int(predict_override)
   lane=str(request_context.get("modelChannel") or ("conversation" if request_context.get("chatMode")=="conversation" else "gameplay"))
@@ -506,8 +585,12 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
   else:
    user_content=json.dumps(request_context,ensure_ascii=False)
   messages=[{"role":"system","content":request_system},{"role":"user","content":user_content}]
+  if continuation_prefix:
+   messages.extend([{"role":"assistant","content":continuation_prefix},
+                    {"role":"user","content":"Continue the same answer from the exact point where it stopped. Do not repeat previous text. Finish the current sentence and all remaining paragraphs."}])
   log("MODEL_INPUT_BUDGET lane="+lane+" chars="+str(len(user_content))+" messages="+str(len(messages)))
-  trace_agent("inference_start",lane,json.dumps({"input_chars":len(user_content),"messages":len(messages),"num_predict":effective_predict,"thinking":effective_think},ensure_ascii=False))
+  if continuation_depth==0:
+   trace_agent("inference_start",lane,json.dumps({"input_chars":len(user_content),"messages":len(messages),"num_predict":effective_predict,"thinking":effective_think},ensure_ascii=False))
   options={"num_predict":effective_predict,"num_ctx":(CHAT_NUM_CTX if lane=="conversation" else MODEL_NUM_CTX),"num_gpu":999,"num_batch":64 if lane=="conversation" else 128,"temperature":0.1}
   if lane=="conversation": options["num_thread"]=4
   else: options["num_thread"]=1
@@ -524,6 +607,8 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
   try:
    with urllib.request.urlopen(req,timeout=180) as r:
     message={"content":"","thinking":""}; data={}; emitted={"thinking":0,"content":0}; pending={"thinking":"","content":""}; last_emit=time.monotonic()
+    stream_state=shared_stream_state if isinstance(shared_stream_state,dict) else {"buffer":"","pending":"","pendingAt":0.0,"sent":0,"color":chat_reply_color(),"reply":chat_reply_quote(request_context),"first":True,"disabled":False}
+    chat_stream_enabled=lane=="conversation" and bool(request_context.get("chat"))
     def consume_chunk(chunk):
      nonlocal data,last_emit
      part=chunk.get("message",{}) if isinstance(chunk.get("message"),dict) else {}
@@ -531,6 +616,7 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
       fragment=str(part.get(source,"") or "")
       if fragment:
        message[target]+=fragment; pending[target]+=fragment
+       if source=="content" and chat_stream_enabled: feed_chat_stream(stream_state,fragment)
      now=time.monotonic()
      if sum(len(v) for v in pending.values())>=768 or now-last_emit>=2.5:
       for key,direction in (("thinking","thinking_delta"),("content","output_delta")):
@@ -552,6 +638,16 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
     for key,direction in (("thinking","thinking_delta"),("content","output_delta")):
      if pending[key]: trace_agent(direction,lane,pending[key])
      elif len(message[key])>emitted[key]: trace_agent(direction,lane,message[key][emitted[key]:])
+    if chat_stream_enabled and data.get("done_reason")=="length" and continuation_depth<3:
+     prefix=continuation_prefix+message["content"]
+     log("CHAT_OUTPUT_CONTINUATION depth="+str(continuation_depth+1)+" chars="+str(len(prefix)))
+     return request_chat(request_context,request_system,schema,use_think=False,
+       predict_override=effective_predict,allow_reasoning_finalize=False,
+       continuation_prefix=prefix,continuation_depth=continuation_depth+1,
+       shared_stream_state=stream_state)
+    if chat_stream_enabled:
+     feed_chat_stream(stream_state,"",final=True)
+     if stream_state["sent"]: request_context["_chatStreamed"]=True
     data["message"]=message
   except urllib.error.HTTPError as e:
    detail=e.read().decode("utf-8","replace")[:800]
@@ -559,7 +655,7 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
   elapsed=time.monotonic()-started
   log("OLLAMA_TIMING elapsed_s="+str(round(elapsed,3))+" total_s="+str(round(data.get("total_duration",0)/1e9,3))+" prompt_eval_s="+str(round(data.get("prompt_eval_duration",0)/1e9,3))+" eval_s="+str(round(data.get("eval_duration",0)/1e9,3))+" prompt_tokens="+str(data.get("prompt_eval_count"))+" output_tokens="+str(data.get("eval_count")))
   message=data.get("message",{}) if isinstance(data.get("message",{}),dict) else {}
-  content=str(message.get("content","") or "")
+  content=continuation_prefix+str(message.get("content","") or "")
   thinking=str(message.get("thinking","") or "")
   if thinking.strip(): trace_agent("thinking_complete",lane,json.dumps({"chars":len(thinking)},ensure_ascii=False))
   if effective_think and allow_reasoning_finalize and (not content.strip() or "{" not in content):
@@ -594,9 +690,10 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
   if is_narrative_about_other_player(latest_incoming):
    trace_agent("model_output","conversation","__MLONLY_NO_REPLY__")
    return {"memory":"Message is a statement about another player, not a request to Mlogly; no reply sent.","actions":[]}
-  content=request_chat(safe_context,system,None,use_think=False,predict_override=min(int(num_predict),192),allow_reasoning_finalize=False)
+  content=request_chat(safe_context,system,None,use_think=False,predict_override=max(768,min(int(num_predict),2048)),allow_reasoning_finalize=False)
   reply=str(content or "").strip()
-  actions=plain_chat_response_actions(reply,chat_fallback_for_context(safe_context))
+  streamed=bool(safe_context.get("_chatStreamed"))
+  actions=[] if streamed else plain_chat_response_actions(reply,chat_fallback_for_context(safe_context))
   if not actions and reply=="__MLONLY_NO_REPLY__":
    actions=[{"op":"chat.send","payload":{"message":"__MLONLY_NO_REPLY__"}}]
   trace_agent("model_output","conversation",reply)
@@ -620,7 +717,7 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
   active=context.get("activeWorker",{}) if isinstance(context,dict) else {}
   worker_id=str(active.get("id","")) if isinstance(active,dict) else ""
   if context.get("chatMode")=="conversation":
-   compact_system=("Incoming chat interrupt. Include one chat.send reply using payload.message, never payload.text. Write plain text only, never Markdown. Mindustry [color] tags are allowed and reset with []; emoji shortcodes use :(emoji_name), e.g. :(smile). Preserve both literally. If an explicit movement request exists, include player.moveTo with agentPlayer.id and observed target only. Never invent coordinates. Return compact JSON: memory <=80 chars, actions <=2. Exact operations: chat.send, player.moveTo.")
+   compact_system=("Incoming chat interrupt. Include one chat.send reply using payload.message, never payload.text. Write plain text only, never Markdown. Mindustry colors are bracketed English names or hex RGB, e.g. [sky], [gold], [#RRGGBB], reset with []. Emoji shortcode names must be English ASCII, e.g. :(wave), never Russian or transliterated. Preserve codes literally. If an explicit movement request exists, include player.moveTo with agentPlayer.id and observed target only. Never invent coordinates. Return compact JSON: memory <=80 chars, actions <=2. Exact operations: chat.send, player.moveTo.")
   else:
    compact_system=("Return one compact valid JSON object. Use any supported API operation needed for the latest request. "
     "Exact operation IDs: "+", ".join(sorted(MODEL_ALLOWED))+". Never invent aliases or coordinates. Use live API results as evidence; never claim an unverified result.")
@@ -857,7 +954,7 @@ def normalize_action_payload(op, payload, chat_recipient_id=None):
   if message is None: return {}
   # This API runs in the multiplayer client. Private/team sends require server context;
   # omit those fields so the client RPC Call.sendChatMessage is used.
-  return {"message":strip_markdown_chat(message)[:2048]}
+  return {"message":strip_markdown_chat(message)}
  if op=="unit.list":
   if "team" not in data and isinstance(data.get("teamId"),int): data["team"]=data["teamId"]
   return {k:data[k] for k in ("team","radius","x","y") if k in data}
@@ -880,6 +977,14 @@ def normalize_action_payload(op, payload, chat_recipient_id=None):
    if not isinstance(item,dict): continue
    row=dict(item)
    if "type" not in row and isinstance(row.get("block"),str): row["type"]=row.pop("block")
+   converted=[]
+   for axis,limit in (("x",WORLD_WIDTH),("y",WORLD_HEIGHT)):
+    value=row.get(axis)
+    if isinstance(value,(int,float)) and not isinstance(value,bool) and limit>0 and value>=limit and value<limit*8:
+     row[axis]=int(float(value)//8)
+     converted.append(axis)
+   if converted:
+    log("BUILD_PLAN_COORDINATES_NORMALIZED axes="+",".join(converted)+" tile=("+str(row.get("x"))+","+str(row.get("y"))+")")
    plans.append({k:row[k] for k in ("x","y","type","rotation","config") if k in row})
   normalized={"plans":plans}
   if data.get("mode") in ("append","replace","preview"): normalized["mode"]=data["mode"]
@@ -966,11 +1071,28 @@ def restore_active_goal_after_restart(memory, max_age_seconds=900):
  return False
 
 
-def execute_actions(actions, label, allow_chat=False, allow_build=False, allow_player=False, core_locations=None, chat_recipient_id=None, goal_text=None):
+def execute_actions(actions, label, allow_chat=False, allow_build=False, allow_player=False, core_locations=None, chat_recipient_id=None, goal_text=None, task_anchor=None):
  global BUILD_RETRY_AFTER, BUILD_BLOCK_REASON, WORLD_WIDTH, WORLD_HEIGHT
  executed=[]
  batch_actions=actions if isinstance(actions,list) else []
+ expanded_actions=[]
+ for candidate in batch_actions:
+  if isinstance(candidate,dict) and candidate.get("op")=="chat.send":
+   candidate_payload=candidate.get("payload",{}) if isinstance(candidate.get("payload"),dict) else {}
+   candidate_message=next((v for v in (candidate_payload.get("message"),candidate_payload.get("text"),candidate_payload.get("content")) if isinstance(v,str) and v.strip()),"")
+   if candidate_payload.get("_chatFormatted") is True:
+    chunks=split_mindustry_chat(candidate_message)
+   else:
+    chunks=format_chat_response_chunks(candidate_message,str(candidate_payload.get("_replyTo","")),candidate_payload.get("_chatColor"))
+   if len(chunks)>1:
+    log("CHAT_REPLY_SPLIT chunks="+str(len(chunks))+" original_units="+str(mindustry_chat_units(candidate_message))+" max_units="+str(MINDUSTRY_CHAT_MAX_UNITS))
+   for index,chunk in enumerate(chunks):
+    expanded_actions.append({**candidate,"payload":{**candidate_payload,"message":chunk,"_chatFormatted":True},"_chatChunkIndex":index,"_chatChunkCount":len(chunks)})
+  else:
+   expanded_actions.append(candidate)
+ batch_actions=expanded_actions
  batch_has_read_only_action=any(isinstance(row,dict) and row.get("op") in READ_ONLY_OPERATIONS for row in batch_actions)
+ previous_chat_chunk=False
  for action in batch_actions:
   if not isinstance(action,dict): continue
   op=action.get("op")
@@ -982,6 +1104,8 @@ def execute_actions(actions, label, allow_chat=False, allow_build=False, allow_p
    executed.append({"op":op,"payload":action.get("payload",{}),"status":"error","verified":False,"dispatched":False,"error":error})
    log("REJECT "+label+" worker task operation disabled op="+str(op))
    continue
+  if op=="chat.send" and action.get("_chatChunkIndex",0)>0:
+   time.sleep(MINDUSTRY_CHAT_CHUNK_DELAY_SECONDS)
   source_payload=action.get("payload",{}) if isinstance(action.get("payload",{}),dict) else {}
   if batch_has_read_only_action and op not in READ_ONLY_OPERATIONS:
    error={"code":"QUERY_RESULTS_NOT_AVAILABLE","message":"This action batch contains a world query. Its result was not available when this action was generated. Use the returned live data in the next inference before sending chat replies or mutating the world."}
@@ -995,6 +1119,12 @@ def execute_actions(actions, label, allow_chat=False, allow_build=False, allow_p
    log("ACTION_REJECTED op=game.powerRoute reason=generator_goal_requires_build_queue; not dispatched")
    continue
   data=normalize_action_payload(op,source_payload,chat_recipient_id)
+  if op in ("world.query.blocksInRadius","world.query.blocksInRect","build.queue.add") and not requester_relative_action_within_anchor(op,data,task_anchor,goal_text):
+   error={"code":"REQUESTER_ANCHOR_MISMATCH","message":"This request is relative to the requester position. Use fresh requester tile coordinates; query bounds and build plans must stay within the task anchor radius. Stale or missing positions are not accepted."}
+   executed.append({"op":op,"payload":data,"status":"error","verified":False,"dispatched":False,"error":error})
+   remember_action_error(op,data,{"error":error},label,error["message"])
+   log("ACTION_REJECTED op="+str(op)+" reason=requester_anchor_mismatch anchor="+str(task_anchor))
+   continue
   if op=="world.query.blocksInRect" and not data:
    error={"code":"QUERY_RECT_INVALID","message":"world.query.blocksInRect requires ordered in-bounds tile coordinates and an area no larger than 4096 tiles; use blocksInRadius radius<=32 for local scans."}
    executed.append({"op":op,"payload":data,"status":"error","verified":False,"dispatched":False,"error":error})
@@ -1038,7 +1168,7 @@ def execute_actions(actions, label, allow_chat=False, allow_build=False, allow_p
   if op=="chat.send" and isinstance(data,dict):
    data=dict(data)
    message=next((v for v in (data.get("message"),data.get("text"),data.get("content")) if isinstance(v,str) and v.strip()),None)
-   data={"message":strip_markdown_chat(message)[:2048]} if isinstance(message,str) and message.strip() else {}
+   data={"message":strip_markdown_chat(message)} if isinstance(message,str) and message.strip() else {}
    if allow_chat and message is None:
     log("CHAT_INVALID_MODEL_PAYLOAD rejected_without_service_reply")
   if op=="unit.list" and isinstance(data,dict):
@@ -1119,7 +1249,11 @@ def execute_actions(actions, label, allow_chat=False, allow_build=False, allow_p
   if before_queue is not None: entry["beforeQueue"]=before_queue
   if status=="ok":
    clear_action_error(op)
-   if op=="chat.send" and isinstance(data,dict) and isinstance(data.get("message"),str): remember_chat_reply(data["message"])
+   if op=="chat.send" and isinstance(data,dict) and isinstance(data.get("message"),str):
+    remember_chat_reply(data["message"])
+    live_text=re.sub(r"\[(?:#[0-9A-Fa-f]{6}|[A-Za-z]+)\]","",data["message"]).replace("[]","")
+    if action.get("_chatChunkIndex",0)>0: live_text="\n\n"+live_text
+    trace_agent("chat_output_delta","conversation",live_text)
    if op in ("build.queue.add","game.fillArea"):
     agent_rows=tty(["raw player.list {}"]); agent_players=agent_rows[0].get("payload",{}).get("players",[]) if agent_rows and agent_rows[0].get("status")=="ok" else []
     agent_player=next((p for p in agent_players if is_agent_player(p)),None); agent_team=agent_player.get("team") if isinstance(agent_player,dict) else None
@@ -1710,6 +1844,15 @@ def is_destructive_goal(value):
  text=parse_mindustry_text(value)["plain"].casefold()
  return bool(re.search(r"удал|убери|снес|разруш|сломай|уничтож|\b(delete|remove|destroy|demolish|break)\b",text,re.I))
 
+def active_goal_requester_id(memory, latest_message=None):
+ if isinstance(latest_message,dict):
+  value=latest_message.get("playerId")
+  if isinstance(value,int) and not isinstance(value,bool): return value
+ goal=memory.get("activeUserGoal",{}) if isinstance(memory,dict) and isinstance(memory.get("activeUserGoal"),dict) else {}
+ value=goal.get("playerId")
+ return value if isinstance(value,int) and not isinstance(value,bool) else None
+
+
 def current_gameplay_message(memory, pending_messages=None):
  pending=pending_messages if isinstance(pending_messages,list) else []
  if pending: return pending[0] if isinstance(pending[0],dict) else {}
@@ -1772,6 +1915,59 @@ def relevant_gameplay_action_errors(memory, feedback):
    return [row]
  return []
 
+def send_stream_chat_piece(state, value):
+ piece=strip_markdown_chat(value)
+ if state.get("first"):
+  piece=re.sub(r"^(?:привет[!,. ]+)?(?:я\s+)?mali\s*[—-][^.!?]{0,180}[.!?]\s*", "", piece, flags=re.I)
+  piece=re.sub(r"^(?:привет|здравствуй(?:те)?)[!,. ]+", "", piece, flags=re.I)
+ piece=piece.strip()
+ if not piece: return
+ reply=(f"[gray]reply: «{state['reply']}»[]\n\n" if state.get("first") and state.get("reply") else "")
+ tag=f"[{state['color']}]"
+ budget=max(24,MINDUSTRY_CHAT_MAX_UNITS-mindustry_chat_units(reply+tag))
+ for body in chat_response_body_chunks(piece,budget):
+  if state["sent"]: time.sleep(MINDUSTRY_CHAT_CHUNK_DELAY_SECONDS)
+  message=tag+reply+body
+  result=execute_actions([{"op":"chat.send","payload":{"message":message,"_chatFormatted":True},"_chatChunkIndex":state["sent"]}],"single-agent-chat-stream",allow_chat=True)
+  if any(row.get("op")=="chat.send" and row.get("status")=="ok" for row in result):
+   state["sent"]+=1; state["first"]=False
+  else: log("CHAT_STREAM_SEND_FAILED")
+
+def feed_chat_stream(state, fragment="", final=False):
+ if state.get("disabled"): return
+ state["buffer"]+=fragment
+ if state["buffer"].lstrip().startswith("__MLONLY_NO_REPLY__"):
+  state.update(disabled=True,buffer="",pending=""); return
+ if state.get("pending") and time.monotonic()-state.get("pendingAt",time.monotonic())>=0.65:
+  send_stream_chat_piece(state,state["pending"]); state["pending"]=""; state["pendingAt"]=0.0
+ def queue(segment, separator):
+  segment=segment.strip()
+  if not segment: return
+  reply=(f"[gray]reply: «{state['reply']}»[]\n\n" if state["first"] and state["reply"] else "")
+  budget=max(24,MINDUSTRY_CHAT_MAX_UNITS-mindustry_chat_units(reply+f"[{state['color']}]"))
+  candidate=(state["pending"]+separator+segment).strip() if state["pending"] else segment
+  if mindustry_chat_units(candidate)<=budget:
+   if not state["pending"]: state["pendingAt"]=time.monotonic()
+   state["pending"]=candidate
+  else:
+   if state["pending"]: send_stream_chat_piece(state,state["pending"])
+   state["pending"]=segment; state["pendingAt"]=time.monotonic()
+   if mindustry_chat_units(segment)>budget:
+    state["pending"]=""; state["pendingAt"]=0.0; send_stream_chat_piece(state,segment)
+ while "\n\n" in state["buffer"]:
+  paragraph,state["buffer"]=state["buffer"].split("\n\n",1)
+  queue(paragraph,"\n\n")
+ if mindustry_chat_units(state["buffer"])>MINDUSTRY_CHAT_MAX_UNITS//2:
+  sentences=re.split(r"(?<=[.!?…])\s+",state["buffer"])
+  if len(sentences)>1:
+   for sentence in sentences[:-1]: queue(sentence," ")
+   state["buffer"]=sentences[-1]
+ if final:
+  if state["buffer"].strip(): queue(state["buffer"],"\n\n" if state["pending"] else " ")
+  state["buffer"]=""
+  if state["pending"]:
+   send_stream_chat_piece(state,state["pending"]); state["pending"]=""; state["pendingAt"]=0.0
+
 def fast_chat_reply(messages, memory=None):
  if not isinstance(messages,list) or len(messages)!=1: return None
  value=str(messages[0].get("textPlain", parse_mindustry_text(messages[0].get("text", ""))["plain"])).strip().casefold()
@@ -1787,6 +1983,8 @@ def fast_chat_reply(messages, memory=None):
  if value.strip("@ ,!:;.?") in {"mali","mlogly","мали","млогли"}: return "На связи. Что нужно?"
  if re.fullmatch(r"[\W_]*(ало|алло)[\W_]*",value,re.I): return "На связи."
  if re.fullmatch(r"[\W_]*(привет|прив|здравствуй(?:те)?|доброе утро|добрый день|добрый вечер|hello|hi|hey|ку|здарова)[\W_]*", value, re.I):
+  memory=memory if isinstance(memory,dict) else {}
+  if memory.get("chatGreetingReplied") is True: return None
   return "Привет! На связи."
  if re.search(r"(ты живой|ты здесь|ты работаешь|surge.{0,20}живой|are you alive|are you there)",value,re.I):
   return "Да, на связи. Игровой API подключён, команды из чата обрабатываются."
@@ -1964,10 +2162,16 @@ def filter_chat_turn_actions(actions, incoming_messages=None):
   payload=action.get("payload",{}) if isinstance(action.get("payload"),dict) else {}
   message=str(payload.get("message",payload.get("text", ""))).strip()
   if not message: continue
+  # Once the agent has spoken in this controller session, strip boilerplate self-introductions.
+  if not (incoming and all(is_social_chat_message(m) for m in incoming)):
+   message=re.sub(r"^(?:привет[!,. ]+)?(?:я\s+)?mali\s*[—-][^.!?]{0,180}[.!?]\s*", "", message, flags=re.I)
+   message=re.sub(r"^(?:привет|здравствуй(?:те)?)[!,. ]+", "", message, flags=re.I)
+   if not message: continue
+   action={**action,"payload":{**payload,"message":message}}
   if message=="__MLONLY_NO_REPLY__":
    if explicit_other or (incoming and all(is_narrative_about_other_player(m) for m in incoming)): continue
    message=("Понял. Сначала проверю, ничего не удаляя." if re.search(r"проверь|сначала проверь|check first",text,re.I) else (fast_chat_reply(incoming) or "На связи. Слушаю."))
-   action={**action,"payload":{**payload,"message":mindustry_chat_prefix(message,150)}}
+   action={**action,"payload":{**payload,"message":message}}
   normalized=_chat_plain(message)
   if text and any(difflib.SequenceMatcher(None,normalized,_chat_plain(m.get("textPlain",m.get("text", "")))).ratio()>=0.92 for m in incoming): continue
   kept.append(action)
@@ -1996,9 +2200,12 @@ def is_unsupported_session_claim(message):
 def try_fast_chat_reply(messages, memory=None):
  reply=fast_chat_reply(messages,memory)
  if not reply: return False
- results=execute_actions([{"op":"chat.send","payload":{"message":reply}}],"single-agent-chat-fast-reply",allow_chat=True)
+ results=execute_actions([{"op":"chat.send","payload":{"message":reply,"_replyTo":chat_reply_quote({"chat":messages}),"_chatColor":chat_reply_color()}}],"single-agent-chat-fast-reply",allow_chat=True)
  sent=next((x for x in results if x.get("op")=="chat.send" and x.get("status")=="ok"),None)
  verified=bool(sent and readback_action(sent).get("verified"))
+ if verified and len(messages)==1 and is_social_chat_message(messages[0]):
+  memory=memory if isinstance(memory,dict) else {}
+  memory["chatGreetingReplied"]=True
  log("SINGLE_AGENT_CHAT_FASTPATH verified="+str(verified)+" messages="+str(len(messages) if isinstance(messages,list) else 0))
  return verified
 
@@ -2226,6 +2433,42 @@ def deterministic_defense_action(context):
  log("GAMEPLAY_DETERMINISTIC_DEFENSE plans="+json.dumps(selected,separators=(",",":")))
  return {"op":"build.queue.add","payload":{"plans":selected}}
 
+def blocking_model_action(action_results):
+ if not isinstance(action_results,list): return None
+ successful_query=any(isinstance(row,dict) and row.get("status")=="ok" and row.get("op") in READ_ONLY_OPERATIONS for row in action_results)
+ for row in action_results:
+  if not isinstance(row,dict) or row.get("status")!="error": continue
+  error=row.get("error",{}) if isinstance(row.get("error"),dict) else {}
+  if error.get("code")=="REQUESTER_ANCHOR_MISMATCH" and successful_query: continue
+  return row
+ return None
+
+
+def requester_relative_build_goal(goal_text):
+ text=str(goal_text or "").casefold()
+ return any(phrase in text for phrase in ("где нахожусь я","где стою я","на моем месте","на моём месте","where i am","at my position"))
+
+
+def requester_relative_action_within_anchor(op, payload, task_anchor, goal_text):
+ if not requester_relative_build_goal(goal_text): return True
+ if not isinstance(task_anchor,dict) or task_anchor.get("stale") is True: return False
+ ax=task_anchor.get("x"); ay=task_anchor.get("y")
+ if not isinstance(ax,int) or not isinstance(ay,int): return False
+ radius=task_anchor.get("radius",20)
+ if not isinstance(radius,int) or radius<1: radius=20
+ def near(x,y):
+  return isinstance(x,int) and isinstance(y,int) and abs(x-ax)<=radius and abs(y-ay)<=radius
+ if op=="world.query.blocksInRadius":
+  return near(payload.get("x"),payload.get("y")) and isinstance(payload.get("radius"),int) and 1<=payload["radius"]<=min(32,radius)
+ if op=="world.query.blocksInRect":
+  start=payload.get("start",{}); end=payload.get("end",{})
+  return isinstance(start,dict) and isinstance(end,dict) and near(start.get("x"),start.get("y")) and near(end.get("x"),end.get("y"))
+ if op=="build.queue.add":
+  plans=payload.get("plans",[])
+  return isinstance(plans,list) and bool(plans) and all(isinstance(row,dict) and near(row.get("x"),row.get("y")) for row in plans)
+ return True
+
+
 def gameplay_action_is_progress(action):
  target=unwrap_fast_worker_action(action)
  if not isinstance(target,dict): return False
@@ -2244,7 +2487,7 @@ def gameplay_action_is_progress(action):
   return op in FAST_WORKER_DELEGATED_OPS
  if op in ("worker.list","worker.status","player.list","resources.core","resources.all","world.info","plan.list","build.queue.status","build.queue.list"):
   return False
- return op in ("world.query.tile","world.query.blocksInRadius","build.queue.add","game.fillArea","game.autodrill","game.powerRoute","game.conveyorRoute","game.schematicSearch","game.schematicPlace","game.undo","game.redo","world.edit.destroy","world.edit.select","world.edit.selectionDelete","world.edit.commit","build.queue.remove","build.queue.clear","player.moveTo")
+ return op in ("world.query.tile","world.query.blocksInRadius","world.query.blocksInRect","build.queue.add","game.fillArea","game.autodrill","game.powerRoute","game.conveyorRoute","game.schematicSearch","game.schematicPlace","game.undo","game.redo","world.edit.destroy","world.edit.select","world.edit.selectionDelete","world.edit.commit","build.queue.remove","build.queue.clear","player.moveTo")
 
 def suppress_repeated_read_only_action(actions, previous_actions, has_fresh_input=False, previous_query_failed=False, previous_query_succeeded=False):
  if not isinstance(actions,list) or not actions or has_fresh_input or not isinstance(previous_actions,list) or not previous_actions: return actions
@@ -2802,6 +3045,10 @@ def main():
        chat_actions=[]; log("CHAT_DUPLICATE_REPLY_SUPPRESSED")
       elif reply and model_requested_no_reply:
        log("CHAT_FALLBACK_REPLY_BYPASS_DUPLICATE_GUARD")
+      for action in chat_actions:
+       if isinstance(action,dict) and isinstance(action.get("payload"),dict):
+        action["payload"].setdefault("_replyTo",chat_reply_quote({"chat":chat_batch}))
+        action["payload"].setdefault("_chatColor",chat_reply_color())
       chat_results=execute_actions(chat_actions,"single-agent-chat-model",allow_chat=True) if chat_actions else []
       sent=next((x for x in chat_results if x.get("op")=="chat.send" and x.get("status")=="ok"),None)
       log("CHAT_MODEL_DONE elapsed_ms="+str(elapsed_ms)+" actions="+str(len(chat_actions))+" dispatched="+str(bool(sent))+" verified=False pending="+str(len(chat_pending)))
@@ -2862,6 +3109,10 @@ def main():
       memory["lastModelActions"]=[{"op":x.get("op"),"payload":x.get("payload",{})} for x in unsuppressed_actions[:4] if isinstance(x,dict)]
       if context.get("chatMode")=="conversation":
        actions=filter_chat_turn_actions(actions,context.get("chat",[]))
+       for action in actions:
+        if isinstance(action,dict) and action.get("op")=="chat.send" and isinstance(action.get("payload"),dict):
+         action["payload"].setdefault("_replyTo",chat_reply_quote(context))
+         action["payload"].setdefault("_chatColor",chat_reply_color())
       else:
        gameplay_chat_replies=[]
        # Model chooses follow-up from fresh scan results.
@@ -2896,8 +3147,8 @@ def main():
        if actions:
         log("MAIN_DIRECT_ACTION op="+str(actions[0].get("op")))
       agent_present=any(is_agent_player(p) for p in context["players"].get("players",[]))
-      action_results=execute_actions(actions,"main-control",allow_chat=context.get("chatMode")=="conversation",allow_build=agent_present,allow_player=agent_present,core_locations=context.get("coreLocations",[]),goal_text=gameplay_goal_text(memory,context.get("chat")))
-      failed_model_action=next((x for x in action_results if isinstance(x,dict) and x.get("status")=="error"),None)
+      action_results=execute_actions(actions,"main-control",allow_chat=context.get("chatMode")=="conversation",allow_build=agent_present,allow_player=agent_present,core_locations=context.get("coreLocations",[]),goal_text=gameplay_goal_text(memory,context.get("chat")),task_anchor=context.get("taskAnchor"))
+      failed_model_action=blocking_model_action(action_results)
       if context.get("chatMode")=="gameplay" and failed_model_action:
        repair_attempts=int(memory.get("gameplayActionRepairAttempts",0) or 0)
        error=failed_model_action.get("error",{}) if isinstance(failed_model_action.get("error"),dict) else {}
@@ -3041,7 +3292,7 @@ def main():
      pending_for_context=[e for e in memory.get("pendingEvents",[]) if actionable_event(e) and e.get("type")!="teamBlockHealthAudit"][-4:]
      recent_requester_chat=memory.get("recentRequesterChat",[]) if isinstance(memory.get("recentRequesterChat",[]),list) else []
      latest_gameplay_message=current_gameplay_message(memory,main_chat_pending)
-     requester_chat_id=latest_gameplay_message.get("playerId") if isinstance(latest_gameplay_message,dict) else None
+     requester_chat_id=active_goal_requester_id(memory,latest_gameplay_message)
      live_player_rows=last_state_payload.get("player.list",{}).get("players",[]) if isinstance(last_state_payload.get("player.list",{}),dict) else []
      requester_live=next((p for p in live_player_rows if isinstance(p,dict) and requester_chat_id is not None and p.get("id")==requester_chat_id),None)
 
@@ -3066,7 +3317,7 @@ def main():
      destructive_goal=is_destructive_goal(active_goal_text)
      if requester_player_context.get("online") and isinstance(requester_player_context.get("tileX"),int) and isinstance(requester_player_context.get("tileY"),int):
       task_anchor={"source":"requesterPlayer","coordinateSystem":"tile","x":requester_player_context.get("tileX"),"y":requester_player_context.get("tileY"),"radius":20,"playerId":requester_player_context.get("playerId"),"stale":False}
-     elif requester_relative_goal_requires_live_player(memory,main_chat_pending[:1]) and isinstance(requester_last_seen_position(memory,requester_chat_id),dict):
+     elif (requester_relative_goal_requires_live_player(memory,main_chat_pending[:1]) or requester_relative_build_goal(active_goal_text)) and isinstance(requester_last_seen_position(memory,requester_chat_id),dict):
       last_position=requester_last_seen_position(memory,requester_chat_id)
       task_anchor={"source":"lastKnownRequesterPosition","coordinateSystem":"tile","x":last_position.get("tileX"),"y":last_position.get("tileY"),"radius":20,"playerId":last_position.get("playerId"),"stale":True,"seenAt":last_position.get("seenAt"),"mapName":last_position.get("mapName")}
      else: task_anchor={}

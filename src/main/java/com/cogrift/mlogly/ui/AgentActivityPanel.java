@@ -238,14 +238,16 @@ public final class AgentActivityPanel {
             String channel = String.valueOf(source.getOrDefault("channel", ""));
             if (direction.equals("inference_start")) {
                 activeInference.put(channel, ++inferenceSequence);
+                liveCards.remove(channel + ":chat_output_delta");
                 Map<String, Object> start = new HashMap<>(source);
                 start.put("text", "Model inference started · " + source.getOrDefault("text", ""));
                 display.add(start);
                 continue;
             }
-            if (direction.equals("thinking_delta") || direction.equals("output_delta")) {
+            if (direction.equals("thinking_delta") || direction.equals("output_delta") || direction.equals("chat_output_delta")) {
                 int generation = activeInference.getOrDefault(channel, 0);
-                String key = channel + ":" + generation + ":" + direction;
+                String key = direction.equals("chat_output_delta")
+                    ? channel + ":chat_output_delta" : channel + ":" + generation + ":" + direction;
                 Integer index = liveCards.get(key);
                 if (index == null) {
                     Map<String, Object> live = new HashMap<>(source);
@@ -286,6 +288,7 @@ public final class AgentActivityPanel {
             if (direction.equals("api_result")) { heading = "API RESULT · " + channel; color = Color.valueOf("#79d98b"); }
             else if (direction.equals("thinking_delta")) { heading = "THINKING · LIVE · " + channel; color = Color.valueOf("#78baff"); }
             else if (direction.equals("output_delta")) { heading = "MODEL OUTPUT · LIVE · " + channel; color = Color.valueOf("#55c8ff"); }
+            else if (direction.equals("chat_output_delta")) { heading = "CHAT OUTPUT · LIVE · " + channel; color = Color.valueOf("#DCE8F2"); }
             else if (direction.equals("inference_start")) { heading = "INFERENCE START · " + channel; color = Color.valueOf("#e5c07b"); }
             else if (direction.equals("model_output")) { heading = "MODEL OUTPUT · " + channel; color = Color.valueOf("#55c8ff"); }
             else { heading = direction.toUpperCase() + " · " + channel; color = Color.lightGray; }

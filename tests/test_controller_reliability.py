@@ -1776,16 +1776,149 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertFalse(captured[0]["think"])
         self.assertFalse(captured[1]["think"])
 
+    def test_chat_greeting_is_sent_only_once_per_persisted_session(self):
+        memory = {}
+        self.assertEqual(controller.fast_chat_reply([{"text": "привет"}], memory), "Привет! На связи.")
+        memory["chatGreetingReplied"] = True
+        self.assertIsNone(controller.fast_chat_reply([{"text": "привет"}], memory))
+        self.assertIsNone(controller.fast_chat_reply([{"text": "как дела?"}], memory))
+
+    def test_active_goal_retains_requester_id_after_chat_history_is_pruned(self):
+        memory = {"activeUserGoal": {"text": "построй генерацию энергии где нахожусь я", "playerId": 3378464}}
+        self.assertEqual(controller.active_goal_requester_id(memory, {}), 3378464)
+        self.assertEqual(controller.active_goal_requester_id(memory, {"playerId": 2230746}), 2230746)
+        self.assertIsNone(controller.active_goal_requester_id({}, {}))
+
+    def test_build_queue_normalizes_world_pixel_plan_coordinates_per_axis(self):
+        old = (controller.WORLD_WIDTH, controller.WORLD_HEIGHT)
+        controller.WORLD_WIDTH, controller.WORLD_HEIGHT = 506, 706
+        try:
+            result = controller.normalize_action_payload("build.queue.add", {"plans": [
+                {"x": 2047, "y": 3627, "type": "combustion-generator"},
+                {"x": 256, "y": 453, "type": "solar-panel"}]})
+            self.assertEqual(result["plans"][0]["x"], 255)
+            self.assertEqual(result["plans"][0]["y"], 453)
+            self.assertEqual(result["plans"][1]["x"], 256)
+            self.assertEqual(result["plans"][1]["y"], 453)
+        finally:
+            controller.WORLD_WIDTH, controller.WORLD_HEIGHT = old
+
+    def test_successful_read_only_query_prevents_anchor_rejection_from_blocking_whole_batch(self):
+        rejected = {"op": "world.query.blocksInRect", "status": "error", "error": {"code": "REQUESTER_ANCHOR_MISMATCH"}}
+        successful = {"op": "world.query.blocksInRadius", "status": "ok"}
+        build_error = {"op": "build.queue.add", "status": "error", "error": {"code": "QUERY_RESULTS_NOT_AVAILABLE"}}
+        self.assertIsNone(controller.blocking_model_action([rejected, successful]))
+        self.assertEqual(controller.blocking_model_action([rejected]), rejected)
+        self.assertEqual(controller.blocking_model_action([rejected, successful, build_error]), build_error)
+
+    def test_requester_relative_queries_and_builds_must_stay_near_fresh_player_anchor(self):
+        goal = "хорошо, построй генерацию энергии где нахожусь я"
+        anchor = {"x": 255, "y": 453, "stale": False}
+        near_rect = {"start": {"x": 250, "y": 448}, "end": {"x": 260, "y": 458}}
+        far_rect = {"start": {"x": 255, "y": 565}, "end": {"x": 258, "y": 578}}
+        self.assertTrue(controller.requester_relative_action_within_anchor("world.query.blocksInRect", near_rect, anchor, goal))
+        self.assertFalse(controller.requester_relative_action_within_anchor("world.query.blocksInRect", far_rect, anchor, goal))
+        agent_rect = {"start": {"x": 270, "y": 420}, "end": {"x": 286, "y": 435}}
+        self.assertFalse(controller.requester_relative_action_within_anchor("world.query.blocksInRect", agent_rect, anchor, goal))
+        self.assertTrue(controller.requester_relative_action_within_anchor("world.query.blocksInRadius", {"x": 255, "y": 453, "radius": 16}, anchor, goal))
+        self.assertFalse(controller.requester_relative_action_within_anchor("world.query.blocksInRadius", {"x": 255, "y": 453, "radius": 32}, anchor, goal))
+        self.assertFalse(controller.requester_relative_action_within_anchor("world.query.blocksInRadius", {"x": 255, "y": 565, "radius": 16}, anchor, goal))
+        self.assertFalse(controller.requester_relative_action_within_anchor("world.query.blocksInRadius", {"x": 278, "y": 423, "radius": 16}, anchor, goal))
+        self.assertTrue(controller.requester_relative_action_within_anchor("build.queue.add", {"plans": [{"x": 255, "y": 453, "type": "combustion-generator"}]}, anchor, goal))
+        self.assertFalse(controller.requester_relative_action_within_anchor("build.queue.add", {"plans": [{"x": 255, "y": 565, "type": "combustion-generator"}]}, anchor, goal))
+        self.assertFalse(controller.requester_relative_action_within_anchor("build.queue.add", {"plans": [{"x": 255, "y": 453, "type": "combustion-generator"}]}, {**anchor, "stale": True}, goal))
+        self.assertTrue(controller.requester_relative_action_within_anchor("world.query.blocksInRect", far_rect, anchor, "построй генераторы возле ядра"))
+
+    def test_chat_turn_strips_repeated_greeting_and_self_introduction(self):
+        controller.CHAT_REPLY_SEEN.clear()
+        controller.remember_chat_reply("Привет! На связи.")
+        actions = [{"op": "chat.send", "payload": {"message": "Привет! Я Mali — ваша модель для Mindustry. Могу помочь со строительством."}}]
+        filtered = controller.filter_chat_turn_actions(actions, [{"text": "построй генератор"}])
+        self.assertEqual(filtered[0]["payload"]["message"], "Могу помочь со строительством.")
+        controller.CHAT_REPLY_SEEN.clear()
+        actions = [{"op": "chat.send", "payload": {"message": "Привет! Я Mali — ваша модель. Сейчас проверю постройку."}}]
+        filtered = controller.filter_chat_turn_actions(actions, [{"text": "построй генератор"}])
+        self.assertEqual(filtered[0]["payload"]["message"], "Сейчас проверю постройку.")
+
+    def test_chat_reply_format_keeps_paragraphs_color_and_first_reply_quote(self):
+        chunks = controller.format_chat_response_chunks("Первый абзац.\\n\\nВторой абзац.", "Исходное сообщение", "#DCE8F2")
+        self.assertEqual(len(chunks), 1)
+        self.assertTrue(chunks[0].startswith("[#DCE8F2][gray]reply: «Исходное сообщение»[]"))
+        self.assertIn("Первый абзац.\\n\\nВторой абзац.", chunks[0])
+        long_text = ("Первое предложение. " * 9) + ("Второе предложение. " * 9)
+        split = controller.format_chat_response_chunks(long_text, "Вопрос", "#DCE8F2")
+        self.assertGreater(len(split), 1)
+        self.assertTrue(all(row.startswith("[#DCE8F2]") for row in split))
+        self.assertEqual(sum("reply:" in row for row in split), 1)
+        self.assertTrue(all(controller.mindustry_chat_units(row) <= controller.MINDUSTRY_CHAT_MAX_UNITS for row in split))
+
+    def test_chat_stream_emits_completed_oversized_sentences_incrementally(self):
+        state = {"buffer": "", "pending": "", "pendingAt": 0.0, "sent": 0,
+                 "color": "#DCE8F2", "reply": "Исходное сообщение", "first": True, "disabled": False}
+        sent_messages = []
+        def fake_execute(actions, label, **kwargs):
+            sent_messages.append(actions[0]["payload"]["message"])
+            return [{"op": "chat.send", "status": "ok"}]
+        with patch.object(controller, "execute_actions", side_effect=fake_execute), patch.object(controller, "trace_agent"), patch.object(controller.time, "sleep"):
+            controller.feed_chat_stream(state, ("Первое предложение содержит достаточно текста для отдельной отправки. " * 3)
+                                         + ("Второе предложение также содержит достаточно текста для отправки. " * 3))
+        self.assertTrue(sent_messages)
+        self.assertIn("reply:", sent_messages[0])
+        self.assertTrue(all("[#DCE8F2]" in message for message in sent_messages))
+        self.assertEqual(state["sent"], len(sent_messages))
+
+    def test_long_chat_response_continues_after_model_token_limit_without_losing_tail(self):
+        requests = []
+        responses = [
+            {"message": {"content": "Первый абзац заканчивается здесь.", "thinking": ""}, "done_reason": "length", "done": True},
+            {"message": {"content": "Второй абзац завершает ответ полностью.", "thinking": ""}, "done_reason": "stop", "done": True},
+        ]
+        class FakeResponse:
+            def __init__(self, value): self.value = value
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self): return json.dumps(self.value, ensure_ascii=False).encode()
+            def __iter__(self): yield json.dumps(self.value, ensure_ascii=False).encode() + bytes([10])
+        def fake_urlopen(request, timeout):
+            requests.append(json.loads(request.data.decode()))
+            return FakeResponse(responses.pop(0))
+        sent = []
+        def fake_execute(actions, label, **kwargs):
+            sent.extend(action["payload"]["message"] for action in actions)
+            return [{"op": "chat.send", "status": "ok"} for _ in actions]
+        context = {"chatMode": "conversation", "modelChannel": "conversation",
+                   "chat": [{"playerName": "User", "textPlain": "расскажи подробно"}]}
+        with patch.object(controller.urllib.request, "urlopen", side_effect=fake_urlopen), patch.object(controller, "execute_actions", side_effect=fake_execute), patch.object(controller, "trace_agent"), patch.object(controller, "log"), patch.object(controller, "metric_add"), patch.object(controller.time, "sleep"):
+            answer = controller.infer(context, "chat system", 128, False, "LiquidAI/test:latest")
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[0]["options"]["num_predict"], 768)
+        self.assertEqual([row["role"] for row in requests[1]["messages"]], ["system", "user", "assistant", "user"])
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(answer["actions"], [])
+        self.assertIn("Первый абзац заканчивается здесь.", sent[0])
+        self.assertIn("Второй абзац завершает ответ полностью.", sent[0])
+        self.assertEqual(sent[0].count("reply:"), 1)
+        self.assertEqual(sent[0].count("[#"), 1)
+
+    def test_live_chat_trace_is_aggregated_and_has_a_distinct_direction(self):
+        source = pathlib.Path(controller.__file__).parents[1] / "src/main/java/com/cogrift/mlogly/ui/AgentActivityPanel.java"
+        text = source.read_text(encoding="utf-8")
+        self.assertIn('direction.equals("chat_output_delta")', text)
+        self.assertIn('channel + ":chat_output_delta"', text)
+        self.assertIn('liveCards.remove(channel + ":chat_output_delta")', text)
+
     def test_plain_chat_response_never_turns_text_into_gameplay_actions(self):
         self.assertEqual(controller.plain_chat_response_actions("Привет! Чем помочь?"), [{"op": "chat.send", "payload": {"message": "Привет! Чем помочь?"}}])
         self.assertEqual(controller.plain_chat_response_actions("__MLONLY_NO_REPLY__"), [])
         long_reply = "я" * 200
         capped = controller.plain_chat_response_actions(long_reply)
-        self.assertEqual(len(capped[0]["payload"]["message"]), 150)
-        self.assertEqual(capped[0]["payload"]["message"], long_reply[:150])
+        self.assertEqual(capped[0]["payload"]["message"], long_reply)
+        self.assertGreater(len(controller.format_chat_response_chunks(long_reply, "Вопрос")), 1)
         emoji_reply = "😀" * 100
         emoji_capped = controller.plain_chat_response_actions(emoji_reply)[0]["payload"]["message"]
-        self.assertEqual(len(emoji_capped.encode("utf-16-le")) // 2, 150)
+        self.assertEqual(emoji_capped, emoji_reply)
+        self.assertTrue(all(controller.mindustry_chat_units(row) <= controller.MINDUSTRY_CHAT_MAX_UNITS
+                            for row in controller.format_chat_response_chunks(emoji_reply, "Вопрос")))
         self.assertEqual(controller.plain_chat_response_actions('{"memory":"x","actions":[{"op":"player.moveTo","payload":{}}]}'), [{"op": "chat.send", "payload": {"message": "Не разобрал сообщение. Уточни, что именно нужно."}}])
         self.assertEqual(controller.plain_chat_response_actions("<think>private reasoning</think>{}", "Проверяю состояние."), [{"op": "chat.send", "payload": {"message": "Проверяю состояние."}}])
 
@@ -1799,7 +1932,7 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertIn('MLOGLY_MAIN_NUM_PREDICT","384"', source)
         self.assertIn('CHAT_MODEL=os.getenv("MLOGLY_CHAT_MODEL","LiquidAI/lfm2.5-2.6b:latest")', source)
         self.assertIn('MODEL_NUM_CTX=max(1024,int(os.getenv("MLOGLY_NUM_CTX","2048")))', source)
-        self.assertIn('CHAT_NUM_CTX=max(512,int(os.getenv("MLOGLY_CHAT_NUM_CTX","1024")))', source)
+        self.assertIn('CHAT_NUM_CTX=max(512,int(os.getenv("MLOGLY_CHAT_NUM_CTX","4096")))', source)
 
     def test_controller_start_clears_stale_stop_marker(self):
         launcher = (pathlib.Path(controller.__file__).resolve().parents[1] / "scripts" / "mlogly-ai-controller").read_text(encoding="utf-8")
