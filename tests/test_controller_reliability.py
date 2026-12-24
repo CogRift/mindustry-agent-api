@@ -385,6 +385,39 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertFalse(controller.actionable_event({"type": "processorNotifications", "data": {"status": "NOT_COLLECTED"}}))
         self.assertTrue(controller.actionable_event({"type": "processorNotifications", "data": {"status": "collected"}}))
 
+    def test_thorium_goal_rejects_thorium_drill_as_reactor_substitute(self):
+        memory = {"activeUserGoal": {"text": "построй ториевый реактор"}}
+        action = {"op": "game.autodrill", "payload": {"x1": 10, "y1": 10, "x2": 12, "y2": 12, "ore": "thorium"}}
+        with patch.object(controller, "log"), patch.object(controller, "metric_add"):
+            result = controller.reject_goal_misaligned_builds([action], memory)
+        self.assertEqual(result, [])
+        self.assertEqual(memory["blockedGoal"]["status"], "BLOCKED")
+
+    def test_autodrill_world_unit_coordinates_are_converted_to_integer_tiles(self):
+        with patch.object(controller, "WORLD_WIDTH", 506), patch.object(controller, "WORLD_HEIGHT", 706), patch.object(controller, "log"):
+            result = controller.normalize_action_payload("game.autodrill", {"x1": 2052.0, "y1": 3626.4158, "x2": 2053.0, "y2": 3627.0, "ore": "thorium"})
+        self.assertEqual((result["x1"], result["y1"], result["x2"], result["y2"]), (256, 453, 256, 453))
+        self.assertTrue(all(isinstance(result[k], int) for k in ("x1", "y1", "x2", "y2")))
+
+    def test_thorium_schematic_search_repairs_missing_query(self):
+        memory = {"activeUserGoal": {"text": "построй ториевый реактор"}}
+        action = {"op": "game.schematicSearch", "payload": {"code": "PLAN_1"}}
+        with patch.object(controller, "log"):
+            result = controller.reject_goal_misaligned_builds([action], memory)
+        self.assertEqual(result, [action])
+        self.assertEqual(action["payload"]["query"], "thorium reactor")
+        self.assertEqual(action["payload"]["limit"], 20)
+
+    def test_thorium_goal_gets_one_deterministic_schematic_search_when_model_noops(self):
+        memory = {"activeUserGoal": {"text": "построй ториевый реактор"}}
+        with patch.object(controller, "log"):
+            action = controller.deterministic_thorium_schematic_search_action(memory, [])
+            repeated = controller.deterministic_thorium_schematic_search_action(memory, [])
+        self.assertEqual(action["op"], "worker.register")
+        task = json.loads(action["payload"]["task"])
+        self.assertEqual(task, {"op": "game.schematicSearch", "payload": {"query": "thorium reactor", "limit": 20}})
+        self.assertIsNone(repeated)
+
     def test_gameplay_events_are_actionable(self):
         for kind in ("messages", "attention", "chat"):
             with self.subTest(kind=kind):
@@ -552,6 +585,8 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertIn("Surge Alloy", controller.fast_chat_reply([{"text": "привет, что такое сердж аллой"}]))
         self.assertIn("Бериллий", controller.fast_chat_reply([{"text": "что такое бериллий"}]))
         self.assertIsNone(controller.fast_chat_reply([{"text": "построй турели"}]))
+        self.assertEqual(controller.fast_chat_reply([{"text": "сколько будет 6*7"}]), "42")
+        self.assertEqual(controller.fast_chat_reply([{"text": "посчитай 12 / 3"}]), "4")
         self.assertIsNone(controller.fast_chat_reply([{"text": "привет"}, {"text": "ку"}]))
 
     def test_chat_handoff_is_volatile_and_each_message_is_distinct(self):
@@ -751,6 +786,7 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(result, messages[:1])
 
     def test_chat_generic_and_prompt_echo_replies_are_filtered(self):
+        self.assertEqual(controller.filter_chat_turn_actions([{"op": "chat.send", "payload": {"message": "What is your goal?"}}], [{"text": "сколько будет 6*7"}]), [])
         generic = {"op": "chat.send", "payload": {"message": "What would you like to do?"}}
         leaked = {"op": "chat.send", "payload": {"message": "You have received a new chat message. Please respond appropriately."}}
         with patch.object(controller, "log"):
@@ -871,7 +907,7 @@ class ControllerReliabilityTests(unittest.TestCase):
         thorium = {"op": "game.autodrill", "payload": {"ore": "thorium", "x": 365, "y": 483}}
         with patch.object(controller, "remember_action_error"), patch.object(controller, "log"):
             self.assertEqual(controller.reject_goal_misaligned_builds([titanium], memory), [])
-        self.assertEqual(controller.reject_goal_misaligned_builds([thorium], memory), [thorium])
+        self.assertEqual(controller.reject_goal_misaligned_builds([thorium], memory), [])
 
     def test_active_goal_outside_world_bounds_is_marked_blocked_by_live_tile_error(self):
         memory = {"summary": "Verify plan mlogly-thorium-reactor-source at (365,483)", "nextStep": "build"}

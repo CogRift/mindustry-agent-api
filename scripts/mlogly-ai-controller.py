@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Persistent local Mlogly controller. Agent API traffic is exclusively through agent-tty batch files."""
-import json, os, pathlib, subprocess, time, threading, urllib.request, urllib.error, uuid, sys, re, difflib, concurrent.futures
+import json, os, pathlib, subprocess, time, threading, urllib.request, urllib.error, uuid, sys, re, difflib, concurrent.futures, math
 ROOT=pathlib.Path.home()/".local/share/Mindustry/mods/mlogly-agent"
 LOG=ROOT/"ai-controller.log"; STOP=ROOT/"ai-controller.stop"; PID=ROOT/"ai-controller.pid"; MEMORY_FILE=ROOT/"ai-memory.json"; SNAPSHOT_FILE=ROOT/"snapshot-cursor.json"; FEEDBACK_FILE=ROOT/"action-feedback.json"; FEEDBACK_LOCK=threading.RLock()
 MODEL=os.getenv("MLOGLY_MODEL","lfm2.5:latest"); CHAT_MODEL=os.getenv("MLOGLY_CHAT_MODEL","lfm2.5:latest"); MAIN_THINK=os.getenv("MLOGLY_MAIN_THINK","true").casefold() not in ("0","false","no","off"); CHAT_THINK=False; OLLAMA=os.getenv("OLLAMA_HOST","http://127.0.0.1:11435")
 WORKERS_ENABLED=True
-MAIN_NUM_PREDICT=768  # LFM2.5 needs room to finish reasoning and emit the structured action JSON.
-MODEL_NUM_CTX=max(2048,int(os.getenv("MLOGLY_NUM_CTX","2048")))
+MAIN_NUM_PREDICT=max(1024,int(os.getenv("MLOGLY_MAIN_NUM_PREDICT","1536")))  # Reserve enough output budget for reasoning plus the final action JSON.
+MODEL_NUM_CTX=max(2048,int(os.getenv("MLOGLY_NUM_CTX","3072")))
 CHAT_NUM_CTX=max(2048,int(os.getenv("MLOGLY_CHAT_NUM_CTX","2048")))
 MAIN_CONTEXT_CHARS=max(1800,int(os.getenv("MLOGLY_CONTEXT_CHARS","2400")))
 CHAT_CONTEXT_CHARS=max(1600,int(os.getenv("MLOGLY_CHAT_CONTEXT_CHARS","2000")))
@@ -29,7 +29,7 @@ CHAT_ID_DEDUPE_WINDOW=1800.0
 WORLD_WIDTH=0; WORLD_HEIGHT=0
 SYSTEM='''Mindustry Main coordinator. You are the ONLY model that reasons about gameplay. Choose one useful task per turn, then delegate its execution to fast workers that perform no inference. Delegate one-shot actions using worker.register id=fast-command, persistent=false, task as compact JSON {"op":"exactOperationId","payload":{...}}. fast-command executes exactly one action, verifies it with independent readback, then stops. For recurring tasks use only surge-production, explore, or defense-perimeter. Workers never call a model. Worker status and reports are supplied by the controller; never call worker.list. Use worker.pause/resume/stop/remove only when explicitly needed. Never issue gameplay mutations directly when they can be delegated. If plans.plans is empty and plans.active is null, NEVER emit plan.delete, plan.restore, plan.activate, or any plan operation; do not infer a phantom PLAN_1 from memory or old errors. Never claim success until worker readback confirms it. Never issue raw tile/radius scans; use the bounded spatial context and server-side actions. When chatMode is gameplay, the newest incoming chat text is the authoritative user command: preserve its requested object/action, never substitute an unrelated drill, resource task, or movement. If it cannot be executed safely, return no mutation and report the exact blocker. For player.moveTo, use only the live configured agent player id in players.players; never invent a guessed id. Prefer game.fillArea for rectangular batch placement {x1,y1,x2,y2,type}; game.autodrill for ore-driven drill placement {x1,y1,x2,y2,ore?,output?,maxDrills?}; its result includes drill outputX/outputY; then route output to an empty tile beside a core with game.conveyorRoute and allowBridges:true. game.powerRoute for node routes {from:{x,y},to:{x,y},nodeType?}; game.conveyorRoute for belt/bridge routes {start:{x,y},end:{x,y},type,allowBridges?}; game.schematicSearch {query?} then game.schematicPlace {name,x,y}. These are server-side batch actions with resource preflight. game.undo/game.redo revert the last build-queue edit (not already completed world construction). Use supplied resources and queue; never assume unlimited materials. Named plans are disposable snapshots. The controller handles plan deletion deterministically only when the owner explicitly requests deletion of an exact name present in live plans.plans. The model must NEVER emit plan.save, plan.delete, plan.restore, or plan.activate. If plans.plans is empty, do not emit any plan operation. Never restore or activate a named plan; any world mutation invalidates the selected plan automatically. Queue remove/clear only after inspecting supplied queue. Movement uses player.moveTo ONLY with payload {playerId: agentPlayer.id, mode:"to", target:{x:<world-unit-number>,y:<world-unit-number>}}. Use the live player id (not unitId); target coordinates are world units from live player/event context (not tile indices). Never send top-level x/y, unitId, or a guessed coordinate. Do not issue unit-level control operations. Chat reply only to incoming chat, payload {message}. No unsolicited messages. Never claim success without readback; return short memory and only one worker-control action now. Exact op IDs only; no aliases.'''
 WORKER_SYSTEM = SYSTEM  # fast workers execute commands only; all reasoning stays in Main
-CHAT_SYSTEM = "Reply briefly in Russian to ONLY the newest incoming Mindustry chat message. Use exactly one chat.send action with payload.message. Never copy, quote, repeat, translate, or echo any incoming message, even partially; respond to its intent instead. Never issue gameplay or worker operations. No unsolicited messages. Do not claim the session ended, the player disconnected, or request a world/game restart; chat context is not authoritative live session state."
+CHAT_SYSTEM = "Reply briefly and naturally in Russian to ONLY the newest incoming Mindustry chat message, regardless of the input language. Answer the actual question directly; do not ask generic follow-up questions such as what the user wants or what their goal is. Use exactly one chat.send action with payload.message. Never copy, quote, repeat, translate, or echo any incoming message, even partially; respond to its intent instead. Never issue gameplay or worker operations. No unsolicited messages. Do not claim the session ended, the player disconnected, or request a world/game restart; chat context is not authoritative live session state."
 SYSTEM += "\nExact operations: " + ", ".join(sorted(MODEL_ALLOWED))
 
 OUTPUT_SCHEMA={
@@ -346,7 +346,7 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
   metric_add("inference")
   started=time.monotonic()
   try:
-   with urllib.request.urlopen(req,timeout=45) as r: data=json.loads(r.read())
+   with urllib.request.urlopen(req,timeout=90) as r: data=json.loads(r.read())
   except urllib.error.HTTPError as e:
    detail=e.read().decode("utf-8","replace")[:800]
    raise RuntimeError("Ollama HTTP "+str(e.code)+": "+detail)
@@ -370,7 +370,7 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
     "Execute the exact user command in goal/chat; choose one concrete relevant action or actions=[] with the exact blocker. "
     "Never output analysis, a generic acknowledgement, worker.list, or an unrelated action. Use exact operation IDs only.")
    log("INFERENCE_THINKING_FINALIZE thinking_chars="+str(len(thinking))+" content_chars="+str(len(content)))
-   return request_chat(final_context,final_system,schema,use_think=False,predict_override=min(effective_predict,384),allow_reasoning_finalize=False)
+   return request_chat(final_context,final_system,schema,use_think=False,predict_override=min(effective_predict,512),allow_reasoning_finalize=False)
   return content if content.strip() else "{}"
  context_budget=CHAT_CONTEXT_CHARS if context.get("chatMode")=="conversation" else MAIN_CONTEXT_CHARS
  safe_budget=max(4000, context_budget-len(system))
@@ -551,6 +551,14 @@ def normalize_action_payload(op, payload, chat_recipient_id=None):
   if isinstance(x,(int,float)) and isinstance(y,(int,float)) and (x>=WORLD_WIDTH or y>=WORLD_HEIGHT) and x<WORLD_WIDTH*8 and y<WORLD_HEIGHT*8:
    data["x"]=int(x//8); data["y"]=int(y//8)
    log("WORLD_COORDINATE_UNITS_NORMALIZED from_world_units=True x="+str(x)+" y="+str(y)+" tileX="+str(data["x"])+" tileY="+str(data["y"]))
+ if op in ("game.autodrill","game.fillArea") and WORLD_WIDTH>0 and WORLD_HEIGHT>0:
+  for key,limit in (("x1",WORLD_WIDTH),("x2",WORLD_WIDTH),("y1",WORLD_HEIGHT),("y2",WORLD_HEIGHT)):
+   value=data.get(key)
+   if isinstance(value,(int,float)) and not isinstance(value,bool) and math.isfinite(float(value)):
+    normalized=int(float(value)//8) if value>=limit and value<limit*8 else int(value)
+    if normalized!=value:
+     data[key]=normalized
+     log("BUILD_COORDINATES_NORMALIZED op="+op+" field="+key+" from="+str(value)+" to_tile="+str(normalized))
  if op=="chat.send":
   message=next((v for v in (data.get("message"),data.get("text"),data.get("content")) if isinstance(v,str) and v.strip()),None)
   if message is None and isinstance(data.get("message"),dict):
@@ -1324,6 +1332,18 @@ def fast_chat_reply(messages):
   return "Surge Alloy (сердж-сплав) — продвинутый материал Mindustry для мощных турелей, построек и высокоуровневых юнитов. Его производят в Surge Smelter; для этого нужны несколько базовых и редких ресурсов."
  if re.search(r"(что такое|что значит|объясни).*?(бериллий|beryllium)", value, re.I):
   return "Бериллий — ресурс планеты Erekir. Он нужен для многих построек и производственных цепочек; его добывают буром на месторождениях бериллия. Могу просканировать сектор и найти ближайшее месторождение."
+ arithmetic=re.search(r"(?:сколько(?: будет)?|посчитай|calculate|what is)\s*(-?\d+(?:[.,]\d+)?)\s*([+*/×хx-])\s*(-?\d+(?:[.,]\d+)?)",value,re.I)
+ if arithmetic:
+  left=float(arithmetic.group(1).replace(",",".")); right=float(arithmetic.group(3).replace(",",".")); op=arithmetic.group(2)
+  if op in ("x","х","×"): result=left*right
+  elif op=="+": result=left+right
+  elif op=="-": result=left-right
+  elif op=="/":
+   if right==0: return "На ноль делить нельзя."
+   result=left/right
+  else: result=left*right
+  rendered=str(int(result)) if math.isfinite(result) and result.is_integer() else format(result,".8g")
+  return rendered
  return None
 
 def is_gameplay_chat(messages):
@@ -1341,7 +1361,7 @@ def filter_chat_turn_actions(actions, incoming_messages=None):
  payload=candidates[0].get("payload",{}); reply=payload.get("message",payload.get("text",payload.get("content",""))) if isinstance(payload,dict) else ""
  reply_key=_chat_plain(reply)
  if len(reply_key)<3: return []
- if re.search(r"what would you like to do|how can i help|you have received (?:a )?(?:new )?chat message|reply only to the latest|please respond appropriately|you said you are not english|you dug copper ore|ready for your|принял сообщение|сообщение принято",str(reply),re.I):
+ if re.search(r"what would you like to do|what is your goal|what do you need|how can i help|please clarify|you have received (?:a )?(?:new )?chat message|reply only to the latest|please respond appropriately|you said you are not english|you dug copper ore|ready for your|принял сообщение|сообщение принято",str(reply),re.I):
   log("CHAT_GENERIC_OR_PROMPT_REPLY_REJECTED")
   return []
  if isinstance(incoming_messages,list):
@@ -1812,9 +1832,16 @@ def reject_goal_misaligned_builds(actions, memory, label="single-agent", incomin
   plans=payload.get("plans",[]) if isinstance(payload.get("plans"),list) else []
   if op=="game.autodrill":
    ore=payload.get("ore") or payload.get("oreItem")
-   bad=[{"type":"game.autodrill"}] if ore!="thorium" else []
+   # A drill is never the requested reactor. Mining thorium is a separate task;
+   # do not silently substitute it for construction of the reactor itself.
+   bad=[{"type":"game.autodrill","ore":ore,"reason":"drill is not a thorium reactor"}]
   elif op=="game.schematicSearch":
-   query=str(payload.get("query",""))
+   query=str(payload.get("query","")).strip()
+   if not query:
+    payload["query"]="thorium reactor"
+    payload.setdefault("limit",20)
+    log("THORIUM_SCHEMATIC_QUERY_REPAIRED label="+str(label)+" reason=missing_query")
+    query=payload["query"]
    bad=[{"type":"schematic-search","query":query}] if not re.search(r"thorium|reactor|торий|реактор",query,re.I) else []
   elif op=="game.schematicPlace":
    name=str(payload.get("name",""))
@@ -1834,6 +1861,25 @@ def reject_goal_misaligned_builds(actions, memory, label="single-agent", incomin
   metric_add("blocked")
   log("GOAL_BUILD_REJECTED label="+str(label)+" goal=thorium-reactor types="+",".join(failed_types)+" ore="+str(payload.get("ore") or payload.get("oreItem") or "unspecified")+" wrapped="+str(target is not action))
  return kept
+
+def deterministic_thorium_schematic_search_action(memory, actions=None):
+ if not isinstance(memory,dict): return None
+ goal=gameplay_goal_text(memory,[])
+ if not re.search(r"thorium|reactor|торий|реактор",goal,re.I): return None
+ attempted=str(memory.get("thoriumSchematicSearchAttemptedFor", ""))
+ if attempted.casefold()==goal.casefold(): return None
+ for action in actions if isinstance(actions,list) else []:
+  target=unwrap_fast_worker_action(action)
+  if not isinstance(target,dict): continue
+  op=target.get("op"); payload=target.get("payload",{}) if isinstance(target.get("payload"),dict) else {}
+  if op=="game.schematicSearch" and re.search(r"thorium|reactor|торий|реактор",str(payload.get("query", "")),re.I): return None
+  if op in ("game.schematicPlace", "build.queue.add") and gameplay_action_is_progress(action): return None
+ task=json.dumps({"op":"game.schematicSearch","payload":{"query":"thorium reactor","limit":20}},separators=(",",":"))
+ memory["thoriumSchematicSearchAttemptedFor"]=goal
+ memory["nextStep"]="Search the in-game schematic library for a thorium reactor; inspect returned matches before placement."
+ log("THORIUM_SCHEMATIC_SEARCH_FALLBACK dispatched=true")
+ return {"op":"worker.register","payload":{"id":"fast-command","task":task,"priority":100,"persistent":False}}
+
 
 def reject_goal_misaligned_actions(actions, memory, label="single-agent", incoming_messages=None):
  if not isinstance(actions,list) or not isinstance(memory,dict): return actions
@@ -2138,6 +2184,8 @@ def main():
         memory["actionErrors"]=[]
         memory["defenseDuoBuilt"]=False
         memory["activeUserGoalReplayAttempts"]=0
+        if str(memory.get("thoriumSchematicSearchAttemptedFor", "")).casefold()!=command_text.casefold():
+         memory.pop("thoriumSchematicSearchAttemptedFor",None)
         log("GAMEPLAY_GOAL_ACCEPTED text="+command_text[:120])
        else:
         # A replay is the same task, not a new assignment. Preserve retry budget
@@ -2181,6 +2229,10 @@ def main():
        actions=reject_unrequested_plan_restore_actions(actions,memory,"main",context.get("chat",[]))
        actions=reject_invalid_plan_delete_actions(actions,context,memory,"main")
        actions=reject_out_of_bounds_actions(actions,"main")
+       if context.get("chatMode")=="gameplay" and not gameplay_chat_replies and not any(gameplay_action_is_progress(a) for a in actions):
+        fallback=deterministic_thorium_schematic_search_action(memory,actions)
+        if fallback:
+         actions=[fallback]
        if context.get("chatMode")=="gameplay" and not gameplay_chat_replies and not any(gameplay_action_is_progress(a) for a in actions):
         attempts=int(memory.get("activeUserGoalReplayAttempts",0) or 0)
         if attempts<1:
