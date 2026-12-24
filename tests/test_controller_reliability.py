@@ -354,6 +354,9 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertIn('operation_help("world.edit.destroy")', text)
         self.assertIn('GAMEPLAY_API_ERROR_REPAIR_SCHEDULED', text)
         self.assertIn('GAMEPLAY_API_ERROR_RECOVERED_FOR_MODEL', text)
+        self.assertIn('"ownerPlayer":owner_player_context', text)
+        self.assertIn('ownerPlayer.online is false', text)
+        self.assertIn('playerId","playerNamePlain"', text)
 
     def test_routine_worker_execution_is_disabled(self):
         with patch.object(controller, "execute_actions") as execute:
