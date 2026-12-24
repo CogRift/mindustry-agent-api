@@ -1284,6 +1284,15 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(controller.LOG.parent, self._test_root)
         self.assertNotEqual(controller.LOG, pathlib.Path.home() / ".local/share/Mindustry/mods/mlogly-agent/ai-controller.log")
 
+    def test_owner_chat_history_reset_timestamp_excludes_old_context(self):
+        rows = [
+            {"id": "old", "time": 100, "sequence": 10, "textPlain": "старый запрос"},
+            {"id": "new", "time": 300, "sequence": 1, "textPlain": "новое сообщение"},
+        ]
+        reset_at = 200
+        filtered = [row for row in rows if int(row.get("time", 0) or 0) >= reset_at]
+        self.assertEqual([row["id"] for row in filtered], ["new"])
+
     def test_owner_chat_history_merge_sorts_by_timestamp_across_sequence_resets(self):
         rows = [
             {"id": "new-seq-1", "sequence": 1, "time": 300, "textPlain": "последнее"},
