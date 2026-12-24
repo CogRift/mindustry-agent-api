@@ -355,6 +355,8 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertIn('GAMEPLAY_API_ERROR_REPAIR_SCHEDULED', text)
         self.assertIn('GAMEPLAY_API_ERROR_RECOVERED_FOR_MODEL', text)
         self.assertIn('"ownerPlayer":owner_player_context', text)
+        self.assertIn('owner_chat_id is not None and p.get("id")==owner_chat_id', text)
+        self.assertNotIn('for p in players if isinstance(p,dict) and owner_chat_id', text)
         self.assertIn('ownerPlayer.online is false', text)
         self.assertIn('playerId","playerNamePlain"', text)
 

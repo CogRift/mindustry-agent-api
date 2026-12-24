@@ -2472,12 +2472,12 @@ def main():
      model_operation_schemas={op:OPERATION_HELP_CACHE[op] for op in sorted(MODEL_ALLOWED) if op in OPERATION_HELP_CACHE}
      recent_owner_chat=memory.get("recentOwnerChat",[]) if isinstance(memory.get("recentOwnerChat",[]),list) else []
      owner_chat_id=next((m.get("playerId") for m in reversed(recent_owner_chat) if isinstance(m,dict) and isinstance(m.get("playerId"),int)),None)
-     owner_live=next((p for p in players if isinstance(p,dict) and owner_chat_id is not None and p.get("id")==owner_chat_id),None)
+     owner_live=next((p for p in last_state_payload.get("player.list",{}).get("players",[]) if isinstance(p,dict) and owner_chat_id is not None and p.get("id")==owner_chat_id),None)
      owner_player_context={"online":bool(owner_live),"playerId":owner_chat_id,"name":memory.get("ownerPlayerName","")}
      if owner_live:
       owner_player_context.update({k:owner_live.get(k) for k in ("x","y","team","dead","health")})
      if main_chat_pending:
-      log("MODEL_GAMEPLAY_CONTEXT chat_history="+str(len(memory.get("recentOwnerChat",[])))+" operation_schemas="+str(len(model_operation_schemas))+" destroy_schema="+str("world.edit.destroy" in model_operation_schemas)+" commit_schema="+str("world.edit.commit" in model_operation_schemas)+" history="+json.dumps([{"sequence":m.get("sequence"),"text":str(m.get("textPlain", ""))[:64]} for m in memory.get("recentOwnerChat",[])[-10:] if isinstance(m,dict)],ensure_ascii=False,separators=(",",":")))
+      log("MODEL_GAMEPLAY_CONTEXT chat_history="+str(len(memory.get("recentOwnerChat",[])))+" operation_schemas="+str(len(model_operation_schemas))+" destroy_schema="+str("world.edit.destroy" in model_operation_schemas)+" commit_schema="+str("world.edit.commit" in model_operation_schemas)+" owner_online="+str(owner_player_context.get("online"))+" owner_pos="+str((owner_player_context.get("x"),owner_player_context.get("y")))+" history="+json.dumps([{"sequence":m.get("sequence"),"text":str(m.get("textPlain", ""))[:64]} for m in memory.get("recentOwnerChat",[])[-10:] if isinstance(m,dict)],ensure_ascii=False,separators=(",",":")))
      context={
       "operationSchemas":model_operation_schemas,
       "ownerPlayer":owner_player_context,
