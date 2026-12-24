@@ -1567,9 +1567,48 @@ public final class AgentApiV1 {
     private SelectionState requireSelection(Map<String,Object> payload){String id=requiredText(payload.get("selectionId"),"selectionId");SelectionState state=worldSelections.get(id);if(state==null)throw new ApiException("SELECTION_NOT_FOUND","Selection id is unknown",404,false);return state;}
     private static final class SelectionState{final List<Map<String,Object>> blocks;final int minX,minY,maxX,maxY;SelectionState(List<Map<String,Object>> blocks){this.blocks=List.copyOf(blocks);int x1=Integer.MAX_VALUE,y1=Integer.MAX_VALUE,x2=Integer.MIN_VALUE,y2=Integer.MIN_VALUE;for(Map<String,Object>b:blocks){int x=((Number)b.get("x")).intValue(),y=((Number)b.get("y")).intValue();x1=Math.min(x1,x);y1=Math.min(y1,y);x2=Math.max(x2,x);y2=Math.max(y2,y);}minX=blocks.isEmpty()?0:x1;minY=blocks.isEmpty()?0:y1;maxX=blocks.isEmpty()?0:x2;maxY=blocks.isEmpty()?0:y2;}}
 
+    private List<Map<String,Object>> destroySelectionPoints(Map<String,Object> payload) {
+        boolean hasRect=payload.get("rect") instanceof Map<?,?>;
+        boolean hasLine=payload.get("line") instanceof Map<?,?>;
+        if(hasRect==hasLine) throw new ApiException("INVALID_ARGUMENT","Provide exactly one of blocks, rect, or line",400,false);
+        Map<String,Object> shape=mapOrEmpty(hasRect?payload.get("rect"):payload.get("line"));
+        int x1=requiredInt(shape.get("x1"),hasRect?"rect.x1":"line.x1");
+        int y1=requiredInt(shape.get("y1"),hasRect?"rect.y1":"line.y1");
+        int x2=requiredInt(shape.get("x2"),hasRect?"rect.x2":"line.x2");
+        int y2=requiredInt(shape.get("y2"),hasRect?"rect.y2":"line.y2");
+        List<Map<String,Object>> points=new ArrayList<>();
+        if(hasRect) {
+            int minX=Math.min(x1,x2),maxX=Math.max(x1,x2),minY=Math.min(y1,y2),maxY=Math.max(y1,y2);
+            long area=((long)maxX-minX+1L)*((long)maxY-minY+1L);
+            if(area>4096L) throw new ApiException("SELECTION_TOO_LARGE","Destroy rectangles are limited to 4096 tiles",400,false);
+            for(int y=minY;y<=maxY;y++) for(int x=minX;x<=maxX;x++) points.add(AgentJson.object("x",x,"y",y));
+        } else {
+            long dx=Math.abs((long)x2-x1),dy=Math.abs((long)y2-y1);
+            if(Math.max(dx,dy)+1L>4096L) throw new ApiException("SELECTION_TOO_LARGE","Destroy lines are limited to 4096 tiles",400,false);
+            int sx=x1<x2?1:-1,sy=y1<y2?1:-1;
+            long err=dx-dy; int x=x1,y=y1;
+            while(true) {
+                points.add(AgentJson.object("x",x,"y",y));
+                if(x==x2&&y==y2) break;
+                long twice=2L*err;
+                if(twice>-dy){err-=dy;x+=sx;}
+                if(twice<dx){err+=dx;y+=sy;}
+            }
+        }
+        for(Map<String,Object> point:points) requireTile(((Number)point.get("x")).intValue(),((Number)point.get("y")).intValue());
+        return points;
+    }
+
     private Map<String,Object> editBlocks(String action,Map<String,Object> payload) {
-        Object raw=payload.get("blocks"); if(!(raw instanceof List<?> list) || list.isEmpty())throw new ApiException("INVALID_ARGUMENT","blocks must be a non-empty array",400,false);
-        List<Map<String,Object>> blocks=new ArrayList<>(); for(Object item:list){if(!(item instanceof Map<?,?>))throw new ApiException("INVALID_ARGUMENT","each block entry must be an object",400,false);blocks.add(mapOrEmpty(item));}
+        Object raw=payload.get("blocks");
+        List<Map<String,Object>> blocks=new ArrayList<>();
+        if("destroy".equals(action) && raw==null) blocks=destroySelectionPoints(payload);
+        else {
+            if(!(raw instanceof List<?> list) || list.isEmpty())throw new ApiException("INVALID_ARGUMENT","blocks must be a non-empty array",400,false);
+            if(payload.containsKey("rect")||payload.containsKey("line")) throw new ApiException("INVALID_ARGUMENT","Use blocks or one area selector, not both",400,false);
+            if(list.size()>4096) throw new ApiException("SELECTION_TOO_LARGE","Destroy selections are limited to 4096 tiles",400,false);
+            for(Object item:list){if(!(item instanceof Map<?,?>))throw new ApiException("INVALID_ARGUMENT","each block entry must be an object",400,false);blocks.add(mapOrEmpty(item));}
+        }
         boolean preview=Boolean.TRUE.equals(payload.get("preview")); boolean needsPreview=blocks.size()>1 || "batch".equals(payload.get("mode"));
         for(Map<String,Object> item:blocks){int x=requiredInt(item.get("x"),"blocks.x"),y=requiredInt(item.get("y"),"blocks.y");mindustry.world.Tile tile=requireTile(x,y);
             if("place".equals(action)){mindustry.world.Block block=resolveBlock(requiredText(item.get("type"),"blocks.type"));if(block.size>1)needsPreview=true;}
