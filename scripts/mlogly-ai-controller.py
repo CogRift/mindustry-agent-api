@@ -421,8 +421,8 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
   lane=str(request_context.get("modelChannel") or ("conversation" if request_context.get("chatMode")=="conversation" else "gameplay")); user_content=json.dumps(request_context,ensure_ascii=False)
   messages=[{"role":"system","content":request_system}]+(model_session_messages(lane) if lane=="conversation" else [])+[{"role":"user","content":user_content}]
   log("MODEL_INPUT_BUDGET lane="+lane+" chars="+str(len(user_content))+" messages="+str(len(messages)))
-  trace_agent("thinking_request",lane,user_content[:5000])
-  body=json.dumps({"model":request_model,"stream":False,"format":schema,"think":effective_think,"keep_alive":-1,"options":{"num_predict":effective_predict,"num_ctx":(CHAT_NUM_CTX if lane=="conversation" else MODEL_NUM_CTX),"num_gpu":999,"num_batch":128,"temperature":0.1},"messages":messages},ensure_ascii=False).encode()
+  trace_agent("inference_start",lane,json.dumps({"input_chars":len(user_content),"messages":len(messages),"num_predict":effective_predict,"thinking":effective_think},ensure_ascii=False))
+  body=json.dumps({"model":request_model,"stream":True,"format":schema,"think":effective_think,"keep_alive":-1,"options":{"num_predict":effective_predict,"num_ctx":(CHAT_NUM_CTX if lane=="conversation" else MODEL_NUM_CTX),"num_gpu":999,"num_batch":128,"temperature":0.1},"messages":messages},ensure_ascii=False).encode()
   req=urllib.request.Request(OLLAMA+"/api/chat",data=body,headers={"Content-Type":"application/json"})
   if request_context.get("chat"):
    received=[float(m.get("_controllerReceivedMonotonic",time.monotonic())) for m in request_context.get("chat",[]) if isinstance(m,dict)]
@@ -431,7 +431,25 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
   metric_add("inference")
   started=time.monotonic()
   try:
-   with urllib.request.urlopen(req,timeout=90) as r: data=json.loads(r.read())
+   with urllib.request.urlopen(req,timeout=180) as r:
+    message={"content":"","thinking":""}; data={}; last_trace={"thinking":"","content":""}
+    for raw_line in r:
+     if not raw_line.strip(): continue
+     chunk=json.loads(raw_line.decode("utf-8","replace")); part=chunk.get("message",{}) if isinstance(chunk.get("message"),dict) else {}
+     think_part=str(part.get("thinking","") or ""); content_part=str(part.get("content","") or "")
+     if think_part:
+      message["thinking"]+=think_part
+      if len(message["thinking"])-len(last_trace["thinking"])>=96:
+       trace_agent("thinking_delta",lane,think_part); last_trace["thinking"]=message["thinking"]
+     if content_part:
+      message["content"]+=content_part
+      if len(message["content"])-len(last_trace["content"])>=96:
+       trace_agent("output_delta",lane,content_part); last_trace["content"]=message["content"]
+     if chunk.get("done"):
+      data=chunk; break
+    data["message"]=message
+    if len(message["thinking"])>len(last_trace["thinking"]): trace_agent("thinking_delta",lane,message["thinking"][len(last_trace["thinking"]):])
+    if len(message["content"])>len(last_trace["content"]): trace_agent("output_delta",lane,message["content"][len(last_trace["content"]):])
   except urllib.error.HTTPError as e:
    detail=e.read().decode("utf-8","replace")[:800]
    raise RuntimeError("Ollama HTTP "+str(e.code)+": "+detail)
@@ -440,7 +458,7 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
   message=data.get("message",{}) if isinstance(data.get("message",{}),dict) else {}
   content=str(message.get("content","") or "")
   thinking=str(message.get("thinking","") or "")
-  if thinking.strip(): trace_agent("thinking",lane,thinking)
+  if thinking.strip(): trace_agent("thinking_complete",lane,json.dumps({"chars":len(thinking)},ensure_ascii=False))
   if effective_think and allow_reasoning_finalize and (not content.strip() or "{" not in content):
    final_context={}
    for key in ("goal","chatMode","agentPlayer","ownerPlayer","taskAnchor","ownerConversation","coreLocations","resources","buildCapability","buildQueue","building","plans","chat","chatHistory","memory","actionErrors"):
@@ -865,7 +883,10 @@ def execute_actions(actions, label, allow_chat=False, allow_build=False, allow_p
   row=result[0] if result else {}
   status=row.get("status","missing") if isinstance(row,dict) else "missing"
   if label in ("main-control","single-agent-chat-model","gameplay-chat-reply"):
-   trace_agent("api_result",label,json.dumps({"op":op,"payload":data,"result":row},ensure_ascii=False)[:12000])
+   api_payload={k:v for k,v in (data.items() if isinstance(data,dict) else []) if k not in ("blocks","tiles","players","items","units","buildings","plans")}
+   api_response=row.get("payload",{}) if isinstance(row,dict) else {}
+   if isinstance(api_response,dict): api_response={k:(f"<{len(v)} items>" if isinstance(v,list) else v) for k,v in api_response.items()}
+   trace_agent("api_result",label,json.dumps({"op":op,"status":status,"request":api_payload,"response":api_response,"error":row.get("error") if isinstance(row,dict) else None},ensure_ascii=False)[:1800])
   entry={"op":op,"payload":data,"status":status,"response":compact_value(row.get("payload",{}),700) if isinstance(row,dict) else {},"dispatched":True}
   if op not in READ_ONLY_OPERATIONS: entry["verified"]=False
   if before_queue is not None: entry["beforeQueue"]=before_queue

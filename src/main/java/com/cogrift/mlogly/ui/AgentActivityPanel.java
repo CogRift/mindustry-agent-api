@@ -232,10 +232,14 @@ public final class AgentActivityPanel {
             String body = String.valueOf(entry.getOrDefault("text", ""));
             String heading;
             Color color;
-            if (direction.equals("api_result")) { heading = "← API TO " + channel; color = Color.valueOf("#79d98b"); }
-            else if (direction.equals("thinking") || direction.equals("thinking_request")) { heading = "AI THINKING · " + channel; color = Color.valueOf("#78baff"); }
-            else if (direction.equals("model_output")) { heading = "AI OUTPUT · " + channel; color = Color.valueOf("#55c8ff"); }
+            if (direction.equals("api_result")) { heading = "API RESULT · " + channel; color = Color.valueOf("#79d98b"); }
+            else if (direction.equals("thinking_delta")) { heading = "THINKING · LIVE · " + channel; color = Color.valueOf("#78baff"); }
+            else if (direction.equals("output_delta")) { heading = "MODEL OUTPUT · LIVE · " + channel; color = Color.valueOf("#55c8ff"); }
+            else if (direction.equals("thinking_complete")) { heading = "THINKING COMPLETE · " + channel; color = Color.valueOf("#78baff"); }
+            else if (direction.equals("inference_start")) { heading = "INFERENCE START · " + channel; color = Color.valueOf("#e5c07b"); }
+            else if (direction.equals("model_output")) { heading = "MODEL OUTPUT · " + channel; color = Color.valueOf("#55c8ff"); }
             else { heading = direction.toUpperCase() + " · " + channel; color = Color.lightGray; }
+            if (body.length() > 1800) body = body.substring(0, 1797) + "...";
             Table item = new Table(); item.background(Styles.black6);
             Label headingLabel = new Label(heading, Styles.outlineLabel); headingLabel.setColor(color);
             item.add(headingLabel).left().growX().pad(6).row();
