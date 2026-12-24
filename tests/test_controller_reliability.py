@@ -370,6 +370,9 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertIn('"ownerPlayer":{k:context.get("ownerPlayer",{}).get(k)', text)
         self.assertIn('"teamBlockAlerts":[] if destructive_goal', text)
         self.assertIn('"recentScans":[] if destructive_goal', text)
+        self.assertIn('owner_relative_goal_requires_live_player(memory)', text)
+        self.assertIn('GAMEPLAY_GOAL_REPLAY_DEFERRED reason=owner_player_offline', text)
+        self.assertIn('state_refresh_requested=True', text)
         self.assertNotIn('for p in players if isinstance(p,dict) and owner_chat_id', text)
         self.assertIn('ownerPlayer.online is false', text)
         self.assertIn('playerId","playerNamePlain"', text)
@@ -808,6 +811,22 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(controller.repair_social_active_goal(memory), "cleared")
         self.assertEqual(controller.explicit_goal_state(memory), "none")
         self.assertFalse(memory["activeUserGoalReplayPending"])
+
+    def test_owner_relative_destructive_goal_replay_requires_live_player(self):
+        memory = {
+            "activeUserGoal": {"text": "удали источник предметов", "status": "pending"},
+            "recentOwnerChat": [
+                {"playerNamePlain": "ававава", "textPlain": "удали источник предметов"},
+                {"playerNamePlain": "ававава", "textPlain": "рядом со мней"},
+                {"playerNamePlain": "ававава", "textPlain": "мной"},
+            ],
+        }
+        self.assertTrue(controller.owner_relative_goal_requires_live_player(memory))
+        memory["recentOwnerChat"] = [{"textPlain": "удали источник предметов"}]
+        self.assertFalse(controller.owner_relative_goal_requires_live_player(memory))
+        memory["activeUserGoal"]["text"] = "построй турель у ядра"
+        memory["recentOwnerChat"].append({"textPlain": "рядом со мной"})
+        self.assertFalse(controller.owner_relative_goal_requires_live_player(memory))
 
     def test_destructive_goal_clears_unrelated_schematic_repair_state(self):
         memory = {

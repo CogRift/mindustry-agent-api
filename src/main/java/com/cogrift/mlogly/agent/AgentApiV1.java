@@ -1951,7 +1951,21 @@ public final class AgentApiV1 {
         throw new ApiException("INVALID_CONFIG","Configuration value is not accepted by block "+block.name,400,false);
     }
 
-    private Map<String,Object> worldInfo(){requireWorld();return AgentJson.object("width",Vars.world.width(),"height",Vars.world.height(),"tileSize",8);}
+    private Map<String,Object> worldInfo(){
+        requireWorld();
+        mindustry.game.Rules rules=Vars.state!=null?Vars.state.rules:null;
+        mindustry.game.Gamemode mode=rules!=null?rules.mode():null;
+        String mapName=Vars.state!=null&&Vars.state.map!=null?Vars.state.map.name():null;
+        String modeName=rules!=null?rules.modeName:null;
+        if(mapName!=null&&mapName.isBlank())mapName=null;
+        if(modeName!=null&&modeName.isBlank())modeName=null;
+        return AgentJson.object(
+            "width",Vars.world.width(),"height",Vars.world.height(),"tileSize",8,
+            "mapName",mapName,"mode",mode!=null?mode.name():"unknown","modeName",modeName,
+            "sandbox",mode==mindustry.game.Gamemode.sandbox,
+            "attackMode",rules!=null&&rules.attackMode,"pvp",rules!=null&&rules.pvp,
+            "infiniteResources",rules!=null&&rules.infiniteResources,"editor",rules!=null&&rules.editor);
+    }
 
     private Map<String, Object> queryTile(Map<String, Object> payload) {
         int x = requiredInt(payload.get("x"), "x"), y = requiredInt(payload.get("y"), "y");

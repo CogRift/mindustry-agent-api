@@ -421,6 +421,36 @@ class AgentApiV1Test {
         );
     }
     @Test
+    void worldInfoResponseIdentifiesSandboxAndAttackModes() {
+        Map<String,Object> sandbox = AgentJson.object(
+            "width",506,"height",706,"tileSize",8,"mapName","DDNS Sandbox 2.1.8",
+            "mode","sandbox","modeName","Sandbox","sandbox",true,"attackMode",false,
+            "pvp",false,"infiniteResources",true,"editor",false);
+        AgentOperationSchemaCatalog.Validation sandboxValidation = AgentOperationSchemaCatalog.validateResponse("world.info",sandbox);
+        assertTrue(sandboxValidation.valid(),sandboxValidation.diagnostics().toString());
+        assertEquals("sandbox",sandbox.get("mode"));
+        assertEquals(Boolean.TRUE,sandbox.get("sandbox"));
+        assertEquals(Boolean.FALSE,sandbox.get("attackMode"));
+
+        Map<String,Object> attack = AgentJson.object(
+            "width",506,"height",706,"tileSize",8,"mapName","Standart ATK",
+            "mode","attack","modeName","Attack","sandbox",false,"attackMode",true,
+            "pvp",false,"infiniteResources",false,"editor",false);
+        AgentOperationSchemaCatalog.Validation attackValidation = AgentOperationSchemaCatalog.validateResponse("world.info",attack);
+        assertTrue(attackValidation.valid(),attackValidation.diagnostics().toString());
+        assertEquals("attack",attack.get("mode"));
+        assertEquals(Boolean.TRUE,attack.get("attackMode"));
+
+        Map<String,Object> withoutCustomModeName = AgentJson.object(
+            "width",506,"height",706,"tileSize",8,"mapName",null,
+            "mode","sandbox","modeName",null,"sandbox",true,"attackMode",false,
+            "pvp",false,"infiniteResources",true,"editor",false);
+        AgentOperationSchemaCatalog.Validation nullableMetadataValidation =
+            AgentOperationSchemaCatalog.validateResponse("world.info",withoutCustomModeName);
+        assertTrue(nullableMetadataValidation.valid(),nullableMetadataValidation.diagnostics().toString());
+    }
+
+    @Test
     void compactGameOperationsExposeStrictSchemas() {
         Map<String,Object> fill=(Map<String,Object>)AgentOperationSchemaCatalog.describe("game.fillArea");
         assertNotNull(fill);

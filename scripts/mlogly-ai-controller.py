@@ -1393,6 +1393,15 @@ def is_destructive_goal(value):
  text=parse_mindustry_text(value)["plain"].casefold()
  return bool(re.search(r"удал|убери|снес|разруш|сломай|уничтож|\b(delete|remove|destroy|demolish|break)\b",text,re.I))
 
+def owner_relative_goal_requires_live_player(memory):
+ if not isinstance(memory,dict): return False
+ goal=memory.get("activeUserGoal") if isinstance(memory.get("activeUserGoal"),dict) else {}
+ if not is_destructive_goal(goal): return False
+ history=memory.get("recentOwnerChat",[])
+ if not isinstance(history,list): return False
+ location_pattern=r"(?:рядом\s+(?:со\s+)?(?:мной|мне|мней)|near\s+me|next\s+to\s+me|by\s+me)"
+ return any(isinstance(row,dict) and re.search(location_pattern,parse_mindustry_text(row.get("textPlain",row.get("text","")))["plain"],re.I) for row in history)
+
 def clear_unrelated_gameplay_repair(memory):
  if not isinstance(memory,dict): return False
  goal=memory.get("activeUserGoal") if isinstance(memory.get("activeUserGoal"),dict) else {}
@@ -2320,6 +2329,7 @@ def main():
       log("CHAT_ROUTED_MAIN count="+str(len(new_feed_chat))+" reason=gameplay_command")
      else:
       chat_pending.extend(new_feed_chat); chat_pending=chat_pending[-8:]
+      state_refresh_requested=True
       log("CHAT_RECEIVED source=event-feed count="+str(len(new_feed_chat))+" handoff=fast-chat-model")
     # Submit the fast chat request immediately; gameplay inference has its own executor.
     if chat_future is None and chat_pending:
@@ -2545,7 +2555,16 @@ def main():
      if world_ready and memory.get("activeUserGoalReplayPending") and not main_chat_pending:
       active_goal=memory.get("activeUserGoal",{}) if isinstance(memory.get("activeUserGoal"),dict) else {}
       replay_text=str(active_goal.get("text","")).strip()
-      if replay_text:
+      owner_relative=owner_relative_goal_requires_live_player(memory)
+      replay_players=last_state_payload.get("player.list",{}).get("players",[]) if isinstance(last_state_payload.get("player.list",{}),dict) else []
+      replay_owner_id=next((m.get("playerId") for m in reversed(memory.get("recentOwnerChat",[])) if isinstance(m,dict) and isinstance(m.get("playerId"),int)),None)
+      replay_owner=next((p for p in replay_players if isinstance(p,dict) and replay_owner_id is not None and p.get("id")==replay_owner_id),None)
+      if replay_owner is None and str(memory.get("ownerPlayerName","")).strip():
+       replay_owner_key=canonical_mindustry_name(memory.get("ownerPlayerName",""))
+       replay_owner=next((p for p in replay_players if isinstance(p,dict) and replay_owner_key and canonical_mindustry_name(p.get("name",""))==replay_owner_key),None)
+      if owner_relative and replay_owner is None:
+       log("GAMEPLAY_GOAL_REPLAY_DEFERRED reason=owner_player_offline; waiting_for_owner_chat_or_rejoin")
+      elif replay_text:
        replay_name=str(active_goal.get("playerName",""))
        main_chat_pending.append({"playerName":replay_name,"playerNamePlain":parse_mindustry_text(replay_name)["plain"],"text":replay_text,"textPlain":parse_mindustry_text(replay_text)["plain"],"_controllerReceivedMonotonic":time.monotonic()})
        memory["activeUserGoalReplayPending"]=False
