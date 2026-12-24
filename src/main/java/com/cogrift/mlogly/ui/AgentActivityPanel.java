@@ -4,6 +4,8 @@ import arc.Core;
 import arc.scene.event.ClickListener;
 import arc.scene.event.DragListener;
 import arc.scene.event.InputEvent;
+import arc.scene.event.InputListener;
+import arc.scene.Element;
 import arc.scene.ui.Label;
 import arc.scene.ui.ScrollPane;
 import arc.scene.ui.TextButton;
@@ -12,6 +14,7 @@ import arc.util.Time;
 import mindustry.ui.Styles;
 import com.cogrift.mlogly.agent.AgentHttpServer;
 
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -24,15 +27,16 @@ public final class AgentActivityPanel {
     private final Table entries = new Table();
     private final ScrollPane scroll = new ScrollPane(entries, Styles.smallPane);
     private final TextButton launcher = new TextButton("AI", Styles.defaultt);
-    private enum View { TASKS, WORLD, API }
+    private enum View { TASKS, WORLD, API, PROBLEMS }
     private View view = View.TASKS;
+    private final Map<View, Float> savedScroll = new EnumMap<>(View.class);
     private boolean collapsed;
     private long lastRefreshAt;
 
     public AgentActivityPanel(AgentHttpServer server) {
         this.server = server;
         root.background(Styles.black6);
-        root.setSize(520, 390);
+        root.setSize(590, 440);
 
         Label title = new Label("Mlogly AI · ACTIVITY", Styles.outlineLabel);
         header.add(title).left().expandX();
@@ -40,24 +44,45 @@ public final class AgentActivityPanel {
             collapsed = !collapsed;
             tabs.visible = !collapsed;
             scroll.visible = !collapsed;
-            root.setHeight(collapsed ? 38 : 390);
+            root.setHeight(collapsed ? 38 : 440);
         })).width(34).right();
         header.add(button("×", () -> setVisible(false))).width(34).right();
         header.left().top();
+        // The free header area is a wide drag handle; reserve the rightmost
+        // 72px for collapse/close buttons so dragging never steals their clicks.
         header.addListener(new DragListener() {
+            @Override public boolean touchDown(InputEvent event, float x, float y, int pointer, int button) {
+                if (pointer != 0 || button != 0 || x >= header.getWidth() - 72f) return false;
+                return super.touchDown(event, x, y, pointer, button);
+            }
+
             @Override public void drag(InputEvent event, float x, float y, int pointer) {
+                if (!isDragging()) return;
                 root.moveBy(getDeltaX(), getDeltaY());
                 clampPosition();
             }
         });
         root.add(header).growX().height(34).row();
-        tabs.add(tab("TASKS", View.TASKS)).width(150).height(30);
-        tabs.add(tab("WORLD CHANGES", View.WORLD)).width(170).height(30);
-        tabs.add(tab("API LOG", View.API)).width(130).height(30);
+        tabs.add(tab("TASKS", View.TASKS)).width(160).height(30);
+        tabs.add(tab("WORLD CHANGES", View.WORLD)).width(180).height(30);
+        tabs.add(tab("API LOG", View.API)).width(125).height(30);
+        tabs.add(tab("PROBLEMS", View.PROBLEMS)).width(125).height(30);
         root.add(tabs).growX().pad(5).row();
         root.add(scroll).grow().pad(5);
         scroll.setScrollingDisabled(true, false);
         scroll.setOverscroll(false, false);
+        scroll.setFadeScrollBars(false);
+        // Arc's ScrollPane keeps Scene.scrollFocus after pointer exit. Release it so
+        // the game camera resumes receiving the wheel outside this exact panel.
+        scroll.addListener(new InputListener() {
+            @Override public void enter(InputEvent event, float x, float y, int pointer, Element fromActor) {
+                if (root.visible) Core.scene.setScrollFocus(scroll);
+            }
+
+            @Override public void exit(InputEvent event, float x, float y, int pointer, Element toActor) {
+                if (Core.scene.getScrollFocus() == scroll) Core.scene.setScrollFocus(null);
+            }
+        });
 
         launcher.clicked(() -> setVisible(true));
         launcher.setSize(54, 30);
@@ -76,7 +101,11 @@ public final class AgentActivityPanel {
     }
 
     private TextButton tab(String text, View target) {
-        TextButton result = button(text, () -> { view = target; refreshEntries(); });
+        TextButton result = button(text, () -> {
+            savedScroll.put(view, scroll.getScrollY());
+            view = target;
+            refreshEntries(true);
+        });
         return result;
     }
 
@@ -95,6 +124,7 @@ public final class AgentActivityPanel {
 
     private void setVisible(boolean visible) {
         server.setActivityPanelVisible(visible);
+        if (!visible && Core.scene.getScrollFocus() == scroll) Core.scene.setScrollFocus(null);
         root.visible = visible;
         launcher.visible = !visible;
         if (visible) refreshEntries();
@@ -104,7 +134,10 @@ public final class AgentActivityPanel {
         boolean visible = server.activityPanelVisible();
         root.visible = visible;
         launcher.visible = !visible;
-        if (!visible) return;
+        if (!visible) {
+            if (Core.scene.getScrollFocus() == scroll) Core.scene.setScrollFocus(null);
+            return;
+        }
         long now = Time.millis();
         if (now - lastRefreshAt < 1000) return;
         lastRefreshAt = now;
@@ -112,13 +145,26 @@ public final class AgentActivityPanel {
         clampPosition();
     }
 
-    private void refreshEntries() {
+    private void refreshEntries() { refreshEntries(false); }
+
+    private void refreshEntries(boolean switchedTab) {
+        float previousScroll = scroll.getScrollY();
+        boolean followApiTail = view == View.API
+            && (switchedTab || previousScroll >= scroll.getMaxY() - 24f);
+        if (!switchedTab) savedScroll.put(view, previousScroll);
         entries.clearChildren();
         switch (view) {
             case TASKS -> renderTasks();
             case WORLD -> renderWorldChanges();
             case API -> renderApiLog();
+            case PROBLEMS -> renderProblems();
         }
+        scroll.layout();
+        float restore = view == View.API
+            ? (followApiTail ? scroll.getMaxY() : previousScroll)
+            : (switchedTab ? savedScroll.getOrDefault(view, 0f) : previousScroll);
+        scroll.setScrollY(Math.max(0f, Math.min(restore, scroll.getMaxY())));
+        savedScroll.put(view, scroll.getScrollY());
     }
 
     @SuppressWarnings("unchecked")
@@ -138,7 +184,7 @@ public final class AgentActivityPanel {
             String task = String.valueOf(worker.getOrDefault("task", "No task description"));
             String detail = report == null ? "" : String.valueOf(report.getOrDefault("detail", ""));
             card("P" + priority + "   " + id + "   [" + state + "]",
-                task + (detail.isBlank() ? "" : "\\n\\nLatest report: " + detail));
+                task + (detail.isBlank() ? "" : "\n\nLatest report: " + detail));
         }
     }
 
@@ -146,14 +192,14 @@ public final class AgentActivityPanel {
         List<Map<String, Object>> changes = server.blockChangeLog();
         section("CONFIRMED AI BLOCK CHANGES");
         int shown = 0;
-        for (int i = changes.size() - 1; i >= 0 && shown < 20; i--) {
+        for (int i = changes.size() - 1; i >= 0 && shown < 40; i--) {
             Map<String, Object> change = changes.get(i);
             if (!Boolean.TRUE.equals(change.get("isAiPlayer"))) continue;
             boolean removed = "destroyed".equals(change.get("change"));
             String block = String.valueOf(removed ? change.get("type") : change.get("newType"));
             String actor = String.valueOf(change.getOrDefault("actorName", "AI"));
             card((removed ? "REMOVED  " : "PLACED  ") + block,
-                "Position: (" + change.get("x") + ", " + change.get("y") + ")\\nActor: " + actor
+                "Position: (" + change.get("x") + ", " + change.get("y") + ")\nActor: " + actor
                     + "   Team: " + change.getOrDefault("teamId", "?"));
             shown++;
         }
@@ -165,18 +211,47 @@ public final class AgentActivityPanel {
         List<Map<String, Object>> log = server.activityLog();
         section("RECENT API OPERATIONS");
         int shown = 0;
-        for (int i = log.size() - 1; i >= 0 && shown < 20; i--) {
+        // Append oldest-to-newest so the bottom of the pane is always the
+        // latest action; follow-tail logic is enabled only on this tab.
+        for (int i = Math.max(0, log.size() - 40); i < log.size() && shown < 40; i++) {
             Map<String, Object> entry = log.get(i);
             String op = String.valueOf(entry.get("op"));
             if (op.equals("event.feed.poll") || op.equals("core.getCapabilities")
                 || op.equals("snapshot.create") || op.equals("player.list")) continue;
             String state = String.valueOf(entry.getOrDefault("status", "unknown")).toUpperCase();
             String duration = String.valueOf(entry.getOrDefault("durationMs", "?"));
-            card(state + "   " + op + "   ·   " + duration + " ms",
-                String.valueOf(entry.getOrDefault("detail", " ")));
+            String details=String.valueOf(entry.getOrDefault("responseSummary", ""));
+            if(details.isBlank() || "null".equals(details)) details=String.valueOf(entry.getOrDefault("payloadSummary", ""));
+            card(state + "   " + op + "   ·   " + duration + " ms", details);
             shown++;
         }
         if (shown == 0) card("No gameplay operations", "Routine polling and capability checks are hidden.");
+    }
+
+    private void renderProblems() {
+        List<Map<String, Object>> log = server.activityLog();
+        List<Map<String, Object>> changes = server.blockChangeLog();
+        section("API FAILURES");
+        int failures=0;
+        for(int i=log.size()-1;i>=0 && failures<30;i--){
+            Map<String,Object> entry=log.get(i);
+            String state=String.valueOf(entry.getOrDefault("status",""));
+            if(!state.equalsIgnoreCase("error") && !state.equalsIgnoreCase("failed")) continue;
+            String detail=String.valueOf(entry.getOrDefault("responseSummary",entry.getOrDefault("payloadSummary","")));
+            card("ERROR  "+entry.getOrDefault("op","unknown"),detail);
+            failures++;
+        }
+        if(failures==0) card("No API failures","No failed API operations in the retained log.");
+        section("TEAM BLOCKS DESTROYED");
+        int destroyed=0;
+        for(int i=changes.size()-1;i>=0 && destroyed<30;i--){
+            Map<String,Object> change=changes.get(i);
+            if(!"destroyed".equals(change.get("change")) || !Boolean.TRUE.equals(change.get("isOurBlock"))) continue;
+            card("DESTROYED  "+change.getOrDefault("type","block"),
+                "Position: ("+change.get("x")+", "+change.get("y")+")  Team: "+change.getOrDefault("teamId","?"));
+            destroyed++;
+        }
+        if(destroyed==0) card("No recent team block losses","Destroyed team-owned blocks appear here when the mod observes them.");
     }
 
     private void card(String title, String body) {

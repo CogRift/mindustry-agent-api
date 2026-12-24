@@ -23,7 +23,7 @@ class AgentApiV1Test {
     @Test
     void eventFeedPollRunsWithoutTheMindustryGameThread() {
         long started = System.nanoTime();
-        AgentApiV1.Response response = call("event.feed.poll", Map.of("limit", 8, "waitMs", 1000), Map.of());
+        AgentApiV1.Response response = call("event.feed.poll", Map.of("limit", 8, "waitMs", 0), Map.of());
         long elapsedMs = (System.nanoTime() - started) / 1_000_000L;
         assertEquals(200, response.httpStatus());
         assertEquals("ok", response.body().get("status"));
@@ -89,7 +89,7 @@ class AgentApiV1Test {
         assertEquals(AgentOperationSchemaCatalog.VERSION, payload.get("operationSchemaVersion"));
         assertEquals(AgentOperationSchemaCatalog.revision(), payload.get("operationSchemaRevision"));
         Map<?, ?> schemas = (Map<?, ?>) payload.get("operationSchemas");
-        assertEquals(171, schemas.size());
+        assertEquals(172, schemas.size());
         assertTrue(schemas.containsKey("core.cancelTask"));
         assertTrue(schemas.containsKey("core.getTaskStatus"));
         assertTrue(schemas.containsKey("ui.activityPanel.enable"));

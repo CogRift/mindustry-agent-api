@@ -132,6 +132,9 @@ public final class AgentOperationSchemaCatalog {
             response(List.of("cursor", "blocks", "total", "hasMore"), props(
                 "cursor", nullableString(128), "blocks", array(objectAny(), 200),
                 "total", integer(0, 100000, null), "hasMore", bool())));
+        add("world.query.teamBlocks","http-json","none",false,true,
+            schema(List.of("teamId"),props("teamId",integer(0,255,null),"limit",integer(1,50,50))),
+            response(List.of("blocks","teamId","total"),props("blocks",array(objectAny(),50),"teamId",integer(0,255,null),"total",integer(0,100000,null))));
         add("world.query.blocksInRadiusNext", "http-json", "none", false, true,
             schema(List.of("cursor"), props("cursor", str(128))),
             response(List.of("cursor", "blocks", "total", "hasMore"), props(

@@ -13,14 +13,15 @@ class AgentOperationSchemaCatalogTest {
     @Test
     void publishesOneVersionedContractForEveryHttpAndWebSocketOperation() {
         Map<String, Object> all = AgentOperationSchemaCatalog.describeAll();
-        assertEquals(171, all.size());
+        assertEquals(172, all.size());
         assertTrue(all.containsKey("core.cancelTask"));
         assertTrue(all.containsKey("core.getTaskStatus"));
-        assertEquals(167, AgentOperationSchemaCatalog.httpOperations().size());
+        assertTrue(all.containsKey("world.query.teamBlocks"));
+        assertEquals(168, AgentOperationSchemaCatalog.httpOperations().size());
         assertTrue(all.keySet().containsAll(AgentOperationSchemaCatalog.httpOperations()));
         assertEquals(1, AgentOperationSchemaCatalog.VERSION);
         assertEquals(7, AgentOperationSchemaCatalog.namespaces().get("debug").size());
-        assertEquals(33, AgentOperationSchemaCatalog.namespaces().get("world").size());
+        assertEquals(34, AgentOperationSchemaCatalog.namespaces().get("world").size());
         assertEquals(4, AgentOperationSchemaCatalog.namespaces().get("config").size());
         assertEquals(2, AgentOperationSchemaCatalog.namespaces().get("display").size());
         assertNotNull(AgentOperationSchemaCatalog.revision());

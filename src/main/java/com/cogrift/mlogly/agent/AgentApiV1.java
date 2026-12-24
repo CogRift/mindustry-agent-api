@@ -557,6 +557,7 @@ public final class AgentApiV1 {
             case "world.info" -> worldInfo();
             case "world.query.tile" -> queryTile(payload);
             case "world.query.blocksInRadius" -> queryBlocksInRadius(payload);
+            case "world.query.teamBlocks" -> queryTeamBlocks(payload);
             case "world.query.blocksInRadiusNext" -> queryBlocksNext(payload);
             case "world.query.blocksInRect" -> queryBlocksInRect(payload, false);
             case "world.query.worldSnapshot" -> queryBlocksInRect(payload, true);
@@ -1300,7 +1301,7 @@ public final class AgentApiV1 {
 
     private Map<String,Object> chatMessages(Map<String,Object>payload){long since=payload.get("since") instanceof Number n?n.longValue():0L;int limit=boundedInt(payload.get("limit"),100,1,500,"limit");boolean teamOnly=Boolean.TRUE.equals(payload.get("team"));int team=Vars.player==null?-1:Vars.player.team().id;List<Map<String,Object>>result=new ArrayList<>();synchronized(chatHistory){for(Map<String,Object>entry:chatHistory){long time=((Number)entry.get("time")).longValue();if(time<since)continue;if(teamOnly&&(!Boolean.TRUE.equals(entry.get("team"))||!Integer.valueOf(team).equals(entry.get("teamId"))))continue;result.add(entry);}}if(result.size()>limit)return AgentJson.object("messages",List.copyOf(result.subList(result.size()-limit,result.size())));return AgentJson.object("messages",result);}
 
-    private void flushChatFeed(){long now=System.currentTimeMillis();List<Map<String,Object>> batch; synchronized(pendingChatFeed){if(pendingChatFeed.isEmpty()||now-chatFeedWindowStarted<10000)return;batch=List.copyOf(pendingChatFeed);pendingChatFeed.clear();chatFeedWindowStarted=0;}Map<String,Object> event=AgentJson.object("type","chatBatch","count",batch.size(),"messages",batch,"time",now);eventFeed.publish("chat-window:"+(now/10000),AgentEventFeed.Priority.NORMAL,event,now);}
+    private void flushChatFeed(){long now=System.currentTimeMillis();List<Map<String,Object>> batch; synchronized(pendingChatFeed){if(pendingChatFeed.isEmpty()||now-chatFeedWindowStarted<150)return;batch=List.copyOf(pendingChatFeed);pendingChatFeed.clear();chatFeedWindowStarted=0;}String first=String.valueOf(batch.get(0).get("id")),last=String.valueOf(batch.get(batch.size()-1).get("id"));Map<String,Object> event=AgentJson.object("type","chatBatch","count",batch.size(),"messages",batch,"time",now);eventFeed.publish("chat-batch:"+first+":"+last,AgentEventFeed.Priority.HIGH,event,now);}
 
     private void scanUiChatMessages() {
         try {
@@ -1858,6 +1859,11 @@ public final class AgentApiV1 {
         boolean ourBlock=priorOwner!=null&&Vars.player!=null&&Integer.valueOf(Vars.player.team().id).equals(priorOwner.get("teamId"));
         entry.put("isOurBlock",ourBlock);
         synchronized(blockChangeHistory){long sequence=++blockChangeSequence;entry.put("sequence",sequence);blockChangeHistory.add(entry);if(blockChangeHistory.size()>500)blockChangeHistory.remove(0);}
+        String selectedPlan=namedPlans.active();
+        if(selectedPlan!=null && namedPlans.delete(selectedPlan)){
+            eventFeed.publish("planInvalidated:"+selectedPlan,AgentEventFeed.Priority.HIGH,
+                AgentJson.object("type","planInvalidated","name",selectedPlan,"reason","world_changed","x",x,"y",y,"change",change),System.currentTimeMillis());
+        }
         if("destroyed".equals(change)&&ourBlock){Map<String,Object> e=AgentJson.object("type","ourBlockDestroyed","reason",criticalReason(byType,teamId),"x",x,"y",y,"block",oldType,"ownerTeamId",priorOwner.get("teamId"),"byPlayerId",byPlayerId,"byType",byType,"teamId",teamId,"time",System.currentTimeMillis());publishAttention("our-block:"+position,e);}
         String key="block:"+x+":"+y+":"+change;
         eventFeed.publish(key, "destroyed".equals(change) ? AgentEventFeed.Priority.HIGH : AgentEventFeed.Priority.NORMAL, entry, System.currentTimeMillis());
@@ -1881,7 +1887,7 @@ public final class AgentApiV1 {
         activeThreatKeys.clear();activeThreatKeys.addAll(observed);
     }
     private void publishAttention(String key,Map<String,Object> event){synchronized(attentionHistory){attentionHistory.add(event);if(attentionHistory.size()>256)attentionHistory.remove(0);}eventFeed.publish(key,AgentEventFeed.Priority.HIGH,event,System.currentTimeMillis());}
-    private Map<String,Object> eventFeedPoll(Map<String,Object> payload){int max=boundedInt(payload.get("limit"),64,1,256,"limit");List<Map<String,Object>> out=new ArrayList<>();for(AgentEventFeed.Entry e:eventFeed.drain(max))out.add(AgentJson.object("priority",e.priority().name().toLowerCase(Locale.ROOT),"sequence",e.sequence(),"time",e.time(),"key",e.key(),"event",e.payload()));return AgentJson.object("events",out,"remaining",eventFeed.size());}
+    private Map<String,Object> eventFeedPoll(Map<String,Object> payload){int max=boundedInt(payload.get("limit"),64,1,256,"limit");int waitMs=boundedInt(payload.get("waitMs"),1000,0,1000,"waitMs");List<Map<String,Object>> out=new ArrayList<>();for(AgentEventFeed.Entry e:eventFeed.awaitDrain(max,waitMs))out.add(AgentJson.object("priority",e.priority().name().toLowerCase(Locale.ROOT),"sequence",e.sequence(),"time",e.time(),"key",e.key(),"event",e.payload()));return AgentJson.object("events",out,"remaining",eventFeed.size());}
     private Map<String,Object> restoreNamedPlan(Map<String,Object> payload){
         Map<String,Object> plan=namedPlans.get(requiredText(payload.get("name"),"name"));
         if(Boolean.TRUE.equals(plan.get("paused")))throw new ApiException("PLAN_PAUSED","Resume the named plan before restore",409,false);
@@ -1940,6 +1946,20 @@ public final class AgentApiV1 {
     private Map<String, Object> queryTile(Map<String, Object> payload) {
         int x = requiredInt(payload.get("x"), "x"), y = requiredInt(payload.get("y"), "y");
         return tileDescriptor(requireTile(x, y), x, y);
+    }
+
+    private Map<String,Object> queryTeamBlocks(Map<String,Object> payload){
+        requireWorld();
+        int teamId=boundedInt(payload.get("teamId"),Vars.player==null?-1:Vars.player.team().id,0,255,"teamId");
+        int limit=boundedInt(payload.get("limit"),50,1,50,"limit");
+        List<Map<String,Object>> blocks=new ArrayList<>();
+        Groups.build.each(building->{
+            if(building==null||building.team==null||building.team.id!=teamId||blocks.size()>=limit)return;
+            blocks.add(tileDescriptor(building.tile,building.tileX(),building.tileY()));
+        });
+        blocks.sort(Comparator.comparingInt((Map<String,Object>b)->((Number)b.get("x")).intValue())
+            .thenComparingInt(b->((Number)b.get("y")).intValue()));
+        return AgentJson.object("blocks",List.copyOf(blocks),"teamId",teamId,"total",blocks.size());
     }
 
     private Map<String, Object> queryBlocksInRadius(Map<String, Object> payload) {
@@ -2122,7 +2142,24 @@ public final class AgentApiV1 {
             "floor",floor==null?null:floor.name,"overlay",overlay==null?null:overlay.name,
             "ore",oreItem!=null,"oreItem",oreItem==null?null:oreItem.name,
             "rotation",building==null?0:building.rotation,"team",building==null?-1:building.team.id,
-            "health",building==null?null:building.health,"config",building==null?null:objectDescriptor(building.config()));
+            "health",building==null?null:building.health,"maxHealth",building==null?null:reflectedNumber(building,"maxHealth"),
+            "efficiency",building==null?null:reflectedNumber(building,"efficiency"),
+            "potentialEfficiency",building==null?null:reflectedNumber(building,"potentialEfficiency"),
+            "powerStatus",building==null?null:reflectedNumber(reflectedObject(building,"power"),"status"),
+            "items",building==null?null:reflectedNumber(reflectedObject(building,"items"),"total"),
+            "config",building==null?null:objectDescriptor(building.config()));
+    }
+
+    private static Object reflectedObject(Object target,String field){
+        if(target==null)return null;try{java.lang.reflect.Field f=target.getClass().getField(field);return f.get(target);}catch(ReflectiveOperationException ignored){return null;}
+    }
+    private static Double reflectedNumber(Object target,String field){
+        if(target==null)return null;try{
+            Object value;
+            try{value=target.getClass().getMethod(field).invoke(target);}
+            catch(ReflectiveOperationException noMethod){value=reflectedObject(target,field);}
+            return value instanceof Number n?n.doubleValue():null;
+        }catch(Throwable ignored){return null;}
     }
 
     private static void requireWorld(){if(Vars.world==null||Vars.world.tiles==null||Vars.world.width()<=0||Vars.world.height()<=0)throw new ApiException("WORLD_UNAVAILABLE","No active Mindustry world is loaded",503,true);}
