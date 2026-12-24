@@ -1323,8 +1323,9 @@ def parse_mindustry_text(value):
 def fast_chat_reply(messages):
  if not isinstance(messages,list) or len(messages)!=1: return None
  value=str(messages[0].get("textPlain", parse_mindustry_text(messages[0].get("text", ""))["plain"])).strip().casefold()
+ if re.fullmatch(r"[\W_]*(ало|алло)[\W_]*",value,re.I): return "На связи."
  if re.fullmatch(r"[\W_]*(привет|прив|здравствуй(?:те)?|доброе утро|добрый день|добрый вечер|hello|hi|hey|ку|здарова)[\W_]*", value, re.I):
-  return "Привет! Я на связи. Что нужно сделать в игре?"
+  return "Привет! На связи."
  if re.search(r"(ты живой|ты здесь|ты работаешь|surge.{0,20}живой|are you alive|are you there)",value,re.I):
   return "Да, на связи. Игровой API подключён, команды из чата обрабатываются."
  if re.search(r"(говори по[- ]русски|speak russian)",value,re.I):
@@ -1366,7 +1367,7 @@ def filter_chat_turn_actions(actions, incoming_messages=None):
  payload=candidates[0].get("payload",{}); reply=payload.get("message",payload.get("text",payload.get("content",""))) if isinstance(payload,dict) else ""
  reply_key=_chat_plain(reply)
  if len(reply_key)<3: return []
- if re.search(r"what would you like to do|what is your goal|what do you need|how can i help|please clarify|you have received (?:a )?(?:new )?chat message|reply only to the latest|please respond appropriately|you said you are not english|you dug copper ore|ready for your|принял сообщение|сообщение принято",str(reply),re.I):
+ if re.search(r"what would you like to do|what is your goal|what do you need|how can i help|please clarify|you have received (?:a )?(?:new )?chat message|reply only to the latest|please respond appropriately|you said you are not english|you dug copper ore|ready for your|принял сообщение|сообщение принято|как я могу помочь|чем могу помочь|как вы хотите продолжить|что вы хотите сделать|что хотите сделать|какая у вас цель",str(reply),re.I):
   log("CHAT_GENERIC_OR_PROMPT_REPLY_REJECTED")
   return []
  if isinstance(incoming_messages,list):

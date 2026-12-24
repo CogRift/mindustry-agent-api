@@ -613,6 +613,7 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertIn("Бериллий", controller.fast_chat_reply([{"text": "что такое бериллий"}]))
         self.assertIsNone(controller.fast_chat_reply([{"text": "построй турели"}]))
         self.assertEqual(controller.fast_chat_reply([{"text": "сколько будет 6*7"}]), "42")
+        self.assertEqual(controller.fast_chat_reply([{"text": "ало"}]), "На связи.")
         self.assertEqual(controller.fast_chat_reply([{"text": "посчитай 12 / 3"}]), "4")
         self.assertIsNone(controller.fast_chat_reply([{"text": "привет"}, {"text": "ку"}]))
 
@@ -814,6 +815,7 @@ class ControllerReliabilityTests(unittest.TestCase):
 
     def test_chat_generic_and_prompt_echo_replies_are_filtered(self):
         self.assertEqual(controller.filter_chat_turn_actions([{"op": "chat.send", "payload": {"message": "What is your goal?"}}], [{"text": "сколько будет 6*7"}]), [])
+        self.assertEqual(controller.filter_chat_turn_actions([{"op": "chat.send", "payload": {"message": "Как вы хотите продолжить игру?"}}], [{"text": "ало"}]), [])
         generic = {"op": "chat.send", "payload": {"message": "What would you like to do?"}}
         leaked = {"op": "chat.send", "payload": {"message": "You have received a new chat message. Please respond appropriately."}}
         with patch.object(controller, "log"):
