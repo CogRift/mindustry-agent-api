@@ -373,9 +373,9 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertNotIn("старое сообщение", json.dumps(captured[0]["messages"], ensure_ascii=False))
         self.assertEqual(captured[0]["model"], controller.CHAT_MODEL)
         self.assertNotEqual(captured[0]["model"], controller.MODEL)
-        self.assertEqual(captured[0]["options"]["num_gpu"], 999)
+        self.assertEqual(captured[0]["options"]["num_gpu"], 0)
         self.assertFalse(captured[0]["think"])
-        self.assertEqual(captured[0]["options"]["num_gpu"], 999)
+        self.assertEqual(captured[0]["options"]["num_gpu"], 0)
         self.assertEqual(captured[0]["options"]["num_thread"], 4)
         self.assertNotIn("format", captured[0])
 
@@ -1500,7 +1500,7 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertIn("fast_replied=try_fast_chat_reply(new_feed_chat,memory)", source)
         self.assertIn("chat_batch=chat_pending[:1]", source)
         self.assertIn("del chat_pending[:1]", source)
-        self.assertIn('"num_gpu":999', source)
+        self.assertIn('"num_gpu":0 if chat_lane else 999', source)
         self.assertIn("chat_future=chat_executor.submit(infer,chat_context,CHAT_SYSTEM", source)
         self.assertEqual(controller.fast_chat_reply([{"text": "привет"}]), "Привет! На связи.")
         self.assertEqual(controller.fast_chat_reply([{"text": "сколько будет 2+2"}]), "4")
@@ -1765,7 +1765,7 @@ class ControllerReliabilityTests(unittest.TestCase):
             chat = controller.infer({"chatMode": "conversation", "modelChannel": "conversation"}, "chat system", 128, False, "LiquidAI/lfm2.5-2.6b:latest")
             game = controller.infer({"chatMode": "gameplay"}, "game system", 384, False, "lfm2.5:latest")
         self.assertEqual(captured[0]["model"], "LiquidAI/lfm2.5-2.6b:latest")
-        self.assertEqual(captured[0]["options"]["num_gpu"], 999)
+        self.assertEqual(captured[0]["options"]["num_gpu"], 0)
         self.assertEqual(captured[0]["options"]["num_thread"], 4)
         self.assertNotIn("format", captured[0])
         self.assertEqual(chat["actions"], [{"op": "chat.send", "payload": {"message": "67 × 67 = 4489"}}])
@@ -2129,7 +2129,7 @@ class ControllerReliabilityTests(unittest.TestCase):
         launcher = (pathlib.Path(controller.__file__).resolve().parents[1] / "scripts" / "mlogly-ai-controller").read_text(encoding="utf-8")
         self.assertIn('CHAT_MODEL=os.getenv("MLOGLY_CHAT_MODEL","LiquidAI/lfm2.5-2.6b:latest")', source)
         self.assertIn('MLOGLY_CHAT_MODEL="${MLOGLY_CHAT_MODEL:-LiquidAI/lfm2.5-2.6b:latest}"', launcher)
-        self.assertIn('"num_gpu":999', source)
+        self.assertIn('"num_gpu":0 if chat_lane else 999', source)
 
     def test_model_system_includes_exact_payload_contracts(self):
         source = pathlib.Path(controller.__file__).read_text(encoding="utf-8")

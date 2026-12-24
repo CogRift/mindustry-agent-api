@@ -643,9 +643,14 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
   log("MODEL_INPUT_BUDGET lane="+lane+" chars="+str(len(user_content))+" messages="+str(len(messages)))
   if continuation_depth==0:
    trace_agent("inference_start",lane,json.dumps({"input_chars":len(user_content),"messages":len(messages),"num_predict":effective_predict,"thinking":effective_think},ensure_ascii=False))
-  options={"num_predict":effective_predict,"num_ctx":(CHAT_NUM_CTX if lane=="conversation" else MODEL_NUM_CTX),"num_gpu":999,"num_batch":64 if lane=="conversation" else 128,"temperature":0.1}
-  if lane=="conversation": options["num_thread"]=4
-  else: options["num_thread"]=1
+  # The main 8.5B model occupies ~4.9 GiB on the 6 GiB Arc A380.
+  # Loading the 2.7B chat model onto the same GPU evicts the gameplay runner
+  # (Ollama reports ~530 MiB free versus ~1.6 GiB required), causing reloads
+  # and a FIFO chat backlog. Keep chat on CPU so both runners coexist.
+  chat_lane=lane=="conversation"
+  options={"num_predict":effective_predict,"num_ctx":(CHAT_NUM_CTX if chat_lane else MODEL_NUM_CTX),"num_gpu":0 if chat_lane else 999,"num_batch":64 if chat_lane else 128,"temperature":0.1}
+  options["num_thread"]=4 if chat_lane else 1
+  log("MODEL_DEVICE_POLICY lane="+lane+" gpu_layers="+str(options["num_gpu"])+" cpu_threads="+str(options["num_thread"]))
   body_data={"model":request_model,"stream":True,"think":effective_think,"keep_alive":-1,"options":options,"messages":messages}
   if schema is not None: body_data["format"]=schema
   body=json.dumps(body_data,ensure_ascii=False).encode()
