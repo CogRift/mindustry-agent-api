@@ -300,11 +300,14 @@ class ControllerReliabilityTests(unittest.TestCase):
             captured.append(json.loads(request.data.decode()))
             return FakeResponse()
         context = {"goal": "chat", "chatMode": "conversation", "chat": [{"playerName": "User", "textPlain": "привет"}], "players": {"players": []}}
+        controller.MODEL_SESSIONS["conversation"] = [{"role": "user", "content": "старое сообщение"}, {"role": "assistant", "content": "старый ответ"}]
         with patch.object(controller.urllib.request, "urlopen", side_effect=fake_urlopen), patch.object(controller, "remember_model_session"):
             answer = controller.infer(context, "short chat prompt")
         self.assertEqual(answer["actions"][0]["op"], "chat.send")
         self.assertEqual(answer["actions"][0]["payload"]["message"], "Привет! Чем помочь?")
         self.assertEqual(len(captured), 1)
+        self.assertEqual(len(captured[0]["messages"]), 2)
+        self.assertEqual([m["role"] for m in captured[0]["messages"]], ["system", "user"])
         self.assertEqual(captured[0]["model"], controller.CHAT_MODEL)
         self.assertNotEqual(captured[0]["model"], controller.MODEL)
         self.assertFalse(captured[0]["think"])
@@ -342,15 +345,18 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertNotIn('deterministic_action=deterministic_defense_action(context)', text)
         self.assertNotIn('requested_plan_delete=deterministic_plan_delete_action(context', text)
         self.assertNotIn('fallback=deterministic_thorium_reactor_build_action(context', text)
-        self.assertIn('"chatHistory":recent_gameplay_chat[-8:]', text)
+        self.assertNotIn('"chatHistory":recent_gameplay_chat[-8:]', text)
         self.assertNotIn('A Mindustry thorium reactor is one block', text)
         self.assertNotIn('GAMEPLAY_NOOP_BLOCKED', text)
-        self.assertIn('"requesterConversation":requester_conversation', text)
-        self.assertIn('"chatHistory":recent_gameplay_chat[-8:]', text)
+        self.assertNotIn('"requesterConversation":requester_conversation', text)
+        self.assertNotIn('"chatHistory":recent_gameplay_chat[-8:]', text)
         self.assertIn('for m in main_chat_batch if isinstance(m,dict)', text)
         self.assertIn('AUTHORITATIVE NEW PLAYER MESSAGE:', text)
         self.assertIn('context["chat"]=[{k:m.get(k) for k in ("id","time","sequence","playerNamePlain","textPlain")} for m in main_chat_batch', text)
-        self.assertIn('GAMEPLAY COMMAND HISTORY ONLY, chronological (oldest first)', text)
+        self.assertNotIn('GAMEPLAY COMMAND HISTORY ONLY, chronological (oldest first)', text)
+        self.assertNotIn('raw chat.messages {\"limit\":32}', text)
+        self.assertIn('The current event is the only chat input; no transcript is provided.', text)
+        self.assertIn('For world.query.blocksInRadius the payload MUST be exactly {x,y,radius,types?,chunkSize?}', text)
         self.assertNotIn('"operationSchemas":model_operation_schemas', text)
         self.assertIn('GAMEPLAY_API_ERROR_REPAIR_SCHEDULED', text)
         self.assertIn('GAMEPLAY_API_ERROR_RECOVERED_FOR_MODEL', text)
@@ -364,8 +370,8 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertIn('return [m for m in messages if isinstance(m,dict)', text)
         self.assertIn('"taskAnchor":compact_value(context.get("taskAnchor",{}),180)', text)
         self.assertIn('"requesterPlayer":{k:requester.get(k) for k in', text)
-        self.assertIn('"teamBlockAlerts":[] if destructive_goal', text)
-        self.assertIn('"recentScans":[] if destructive_goal', text)
+        self.assertIn('"teamBlockAlerts":[] if (destructive_goal or main_chat_pending)', text)
+        self.assertIn('"recentScans":[] if (destructive_goal or main_chat_pending)', text)
         self.assertIn('requester_relative_goal_requires_live_player(memory,main_chat_pending[:1])', text)
         self.assertIn('requesterPlayerLastSeenPositions', text)
         self.assertIn('lastKnownRequesterPosition', text)
@@ -880,19 +886,29 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(controller.explicit_goal_state(memory), "none")
         self.assertFalse(memory["activeUserGoalReplayPending"])
 
-    def test_active_goal_retry_backoff_is_bounded_and_never_disabled(self):
+    def test_active_goal_retry_backoff_is_bounded_and_blocks_after_three_failures(self):
         self.assertEqual(controller.active_goal_retry_delay(0), 5)
         self.assertEqual(controller.active_goal_retry_delay(1), 10)
         self.assertEqual(controller.active_goal_retry_delay(2), 20)
         self.assertEqual(controller.active_goal_retry_delay(3), 40)
         self.assertEqual(controller.active_goal_retry_delay(4), 45)
         self.assertEqual(controller.active_goal_retry_delay(100), 45)
+        memory = {"activeUserGoal": {"text": "установи процессор", "status": "pending"}}
+        with patch.object(controller, "log"):
+            self.assertTrue(controller.schedule_active_goal_retry(memory, "no_progress"))
+            self.assertTrue(controller.schedule_active_goal_retry(memory, "no_progress"))
+            self.assertFalse(controller.schedule_active_goal_retry(memory, "no_progress"))
+        self.assertEqual(memory["activeUserGoalRetryAttempts"], 3)
+        self.assertEqual(memory["activeUserGoalRetryAt"], 0)
+        self.assertEqual(memory["activeUserGoal"]["status"], "blocked")
+        self.assertEqual(memory["activeUserGoal"]["blockedReason"], "retry_limit_exhausted")
 
     def test_empty_active_goal_cycle_schedules_retry_and_scheduler_rearms_main(self):
         source = pathlib.Path(controller.__file__).read_text(encoding="utf-8")
         self.assertIn('ACTIVE_GOAL_RETRY_SCHEDULED', source)
         self.assertIn('ACTIVE_GOAL_RETRY_DUE', source)
-        self.assertIn('memory["activeUserGoalRetryAt"]=time.time()+retry_delay', source)
+        self.assertIn('schedule_active_goal_retry(memory,"empty_model_actions" if not actions else "no_accepted_progress")', source)
+        self.assertIn('memory["activeUserGoalRetryAt"]=time.time()+delay', source)
         self.assertIn('force_main=True; state_refresh_requested=True', source)
 
     def test_requester_relative_destructive_goal_replay_requires_live_player(self):
@@ -1318,6 +1334,25 @@ class ControllerReliabilityTests(unittest.TestCase):
         ]
         self.assertEqual(controller.filter_chat_turn_actions(actions), [actions[1]])
 
+    def test_chat_dedupe_survives_controller_restart_without_message_id(self):
+        memory = {}
+        message = {"sequence": 91, "time": 1766600000000, "playerId": 7, "playerName": "Alice", "text": "построй турель"}
+        with patch.object(controller, "CHAT_SEEN", {}):
+            first = controller.append_chat_messages(memory, [message.copy()])
+        self.assertEqual(len(first), 1)
+        with patch.object(controller, "CHAT_SEEN", {}):
+            replay = controller.append_chat_messages(memory, [message.copy()])
+        self.assertEqual(replay, [])
+
+    def test_chat_dedupe_matches_transport_alias_with_different_message_id(self):
+        memory = {}
+        first = {"id": "feed-a", "sequence": 92, "time": 1766600000001, "playerId": 7, "playerName": "Alice", "text": "поставь турель"}
+        alias = {"id": "history-b", "sequence": 92, "time": 1766600000001, "playerId": 7, "playerName": "Alice", "text": "поставь турель"}
+        with patch.object(controller, "CHAT_SEEN", {}):
+            self.assertEqual(len(controller.append_chat_messages(memory, [first])), 1)
+        with patch.object(controller, "CHAT_SEEN", {}):
+            self.assertEqual(controller.append_chat_messages(memory, [alias]), [])
+
     def test_chat_dedupe_survives_repeated_batch_after_five_seconds(self):
         message = {"id": "chat-42", "playerName": "visitor", "text": "Привет"}
         with patch.object(controller, "CHAT_SEEN", {}), patch.object(controller.time, "monotonic", side_effect=[100.0, 106.0]):
@@ -1379,7 +1414,7 @@ class ControllerReliabilityTests(unittest.TestCase):
     def test_simple_chat_uses_fast_path_before_model_or_gameplay_routing(self):
         source = pathlib.Path(controller.__file__).read_text(encoding="utf-8")
         self.assertIn("fast_replied=False  # All messages go through the addressing classifier model.", source)
-        self.assertIn("chat_batch=chat_pending[-4:]", source)
+        self.assertIn("chat_batch=chat_pending[-1:]", source)
         self.assertIn("chat_future=chat_executor.submit(infer,chat_context,CHAT_SYSTEM", source)
         self.assertEqual(controller.fast_chat_reply([{"text": "привет"}]), "Привет! На связи.")
         self.assertEqual(controller.fast_chat_reply([{"text": "сколько будет 2+2"}]), "4")
@@ -1466,16 +1501,16 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertIn('memory["activeUserGoal"]={}', source)
         self.assertNotIn("GAMEPLAY_GOAL_RECOVERED_FROM_REQUESTER_HISTORY", source)
         self.assertNotIn("GAMEPLAY_GOAL_REPLAYED_AFTER_WORLD_READY", source)
-        self.assertIn('recent_gameplay_chat=gameplay_chat_context(memory,main_chat_pending[:1],8)', source)
+        self.assertNotIn('recent_gameplay_chat=gameplay_chat_context(memory,main_chat_pending[:1],8)', source)
         self.assertIn('latest_gameplay_message=current_gameplay_message(memory,main_chat_pending)', source)
-        self.assertIn('active_goal_text=current_player_request or previous_active_goal_text', source)
+        self.assertIn('active_goal_text=current_player_request if main_chat_pending else previous_active_goal_text', source)
         self.assertIn('AUTHORITATIVE NEW PLAYER MESSAGE:', source)
-        self.assertIn('Previous active goal (context only):', source)
+        self.assertNotIn('Previous active goal (context only):', source)
         self.assertIn('if inference_future is None and world_ready and should_infer:', source)
         self.assertNotIn('if inference_future is None and chat_future is None and world_ready and should_infer:', source)
         self.assertNotIn('if inference_future is None and chat_future is None and (state_refresh_requested', source)
         self.assertIn('memory["pendingEvents"]=[]', source)
-        self.assertIn('"chatHistory":recent_gameplay_chat[-8:]', source)
+        self.assertNotIn('"chatHistory":recent_gameplay_chat[-8:]', source)
 
     def test_inference_uses_dedicated_cpu_plain_text_chat_model_and_gpu_gameplay_model(self):
         captured = []
@@ -1510,6 +1545,13 @@ class ControllerReliabilityTests(unittest.TestCase):
     def test_plain_chat_response_never_turns_text_into_gameplay_actions(self):
         self.assertEqual(controller.plain_chat_response_actions("Привет! Чем помочь?"), [{"op": "chat.send", "payload": {"message": "Привет! Чем помочь?"}}])
         self.assertEqual(controller.plain_chat_response_actions("__MLONLY_NO_REPLY__"), [])
+        long_reply = "я" * 200
+        capped = controller.plain_chat_response_actions(long_reply)
+        self.assertEqual(len(capped[0]["payload"]["message"]), 150)
+        self.assertEqual(capped[0]["payload"]["message"], long_reply[:150])
+        emoji_reply = "😀" * 100
+        emoji_capped = controller.plain_chat_response_actions(emoji_reply)[0]["payload"]["message"]
+        self.assertEqual(len(emoji_capped.encode("utf-16-le")) // 2, 150)
         self.assertEqual(controller.plain_chat_response_actions('{"memory":"x","actions":[{"op":"player.moveTo","payload":{}}]}'), [{"op": "chat.send", "payload": {"message": "На связи. Слушаю."}}])
 
     def test_model_lane_defaults_reduce_main_reasoning_latency(self):
@@ -1565,9 +1607,9 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(compact["requesterPlayer"]["tileX"], 281)
         self.assertEqual(compact["taskAnchor"]["x"], 281)
         self.assertEqual(compact["taskAnchor"]["y"], 373)
-        self.assertEqual(compact["requesterConversation"], "")
+        self.assertNotIn("requesterConversation", compact)
         self.assertEqual(compact["chat"][0]["textPlain"], "удали источник предметов")
-        self.assertEqual(compact["chatHistory"][0]["textPlain"], "рядом со мной")
+        self.assertNotIn("chatHistory", compact)
 
     def test_compact_context_contains_task_and_deltas_not_world_snapshots(self):
         context = {

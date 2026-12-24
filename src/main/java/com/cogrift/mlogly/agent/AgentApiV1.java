@@ -1459,7 +1459,7 @@ public final class AgentApiV1 {
 
     private Map<String,Object> placeCircle(Map<String,Object> payload){
         Map<String,Object>c=mapOrEmpty(payload.get("center"));int cx=requiredInt(c.get("x"),"center.x"),cy=requiredInt(c.get("y"),"center.y");double radius=requiredFiniteNumber(payload.get("radius"),"radius");
-        if(radius<0||radius>128)throw new ApiException("INVALID_ARGUMENT","radius must be between 0 and 128",400,false);requireTile(cx,cy);boolean fill=Boolean.TRUE.equals(payload.get("fill"));String type=requiredText(payload.get("type"),"type");List<Map<String,Object>>blocks=new ArrayList<>();double r2=radius*radius;
+        if(radius<0)throw new ApiException("INVALID_ARGUMENT","radius must be non-negative",400,false);requireTile(cx,cy);boolean fill=Boolean.TRUE.equals(payload.get("fill"));String type=requiredText(payload.get("type"),"type");List<Map<String,Object>>blocks=new ArrayList<>();double r2=radius*radius;
         for(int y=Math.max(0,(int)Math.floor(cy-radius));y<=Math.min(Vars.world.height()-1,(int)Math.ceil(cy+radius));y++)for(int x=Math.max(0,(int)Math.floor(cx-radius));x<=Math.min(Vars.world.width()-1,(int)Math.ceil(cx+radius));x++){double dx=x-cx,dy=y-cy,d=dx*dx+dy*dy;if(d<=r2&&(fill||radius<=0.5||d>Math.max(0,radius-1)*(Math.max(0,radius-1))))blocks.add(AgentJson.object("x",x,"y",y,"type",type,"rotation",0));}
         return placementPreviewOrApply(blocks,Boolean.TRUE.equals(payload.get("preview")),false);
     }
@@ -1539,12 +1539,18 @@ public final class AgentApiV1 {
             String type=requiredText(payload.get("type"),"type");for(int y=0;y<Vars.world.height();y++)for(int x=0;x<Vars.world.width();x++){mindustry.world.Tile tile=Vars.world.tile(x,y);if(tile!=null&&tile.build!=null&&tile.block().name.equals(type))selected.add(tileDescriptor(tile,x,y));}
         }else if("rect".equals(mode)||"line".equals(mode)){
             Map<String,Object> start=mapOrEmpty(payload.get("start")),end=mapOrEmpty(payload.get("end"));int x1=requiredInt(start.get("x"),"start.x"),y1=requiredInt(start.get("y"),"start.y"),x2=requiredInt(end.get("x"),"end.x"),y2=requiredInt(end.get("y"),"end.y");requireTile(x1,y1);requireTile(x2,y2);
-            if("rect".equals(mode)){if(x2<x1||y2<y1||(long)(x2-x1+1)*(y2-y1+1)>100000)throw new ApiException("INVALID_SELECTION","Rectangle bounds are invalid or too large",400,false);for(int y=y1;y<=y2;y++)for(int x=x1;x<=x2;x++){mindustry.world.Tile tile=Vars.world.tile(x,y);if(tile.build!=null)selected.add(tileDescriptor(tile,x,y));}}
-            else{int dx=Math.abs(x2-x1),sx=x1<x2?1:-1,dy=-Math.abs(y2-y1),sy=y1<y2?1:-1,err=dx+dy,x=x1,y=y1;for(int n=0;n<100000;n++){mindustry.world.Tile tile=Vars.world.tile(x,y);if(tile!=null&&tile.build!=null)selected.add(tileDescriptor(tile,x,y));if(x==x2&&y==y2)break;int e2=2*err;if(e2>=dy){err+=dy;x+=sx;}if(e2<=dx){err+=dx;y+=sy;}}}
+            if("rect".equals(mode)){
+                // Rectangle corners are unordered: normalize each axis instead of rejecting
+                // valid drag selections made from bottom-right toward top-left.
+                int minX=Math.min(x1,x2),maxX=Math.max(x1,x2),minY=Math.min(y1,y2),maxY=Math.max(y1,y2);
+                for(int y=minY;y<=maxY;y++)for(int x=minX;x<=maxX;x++){mindustry.world.Tile tile=Vars.world.tile(x,y);if(tile.build!=null)selected.add(tileDescriptor(tile,x,y));}
+            } else {
+                int dx=Math.abs(x2-x1),sx=x1<x2?1:-1,dy=-Math.abs(y2-y1),sy=y1<y2?1:-1,err=dx+dy,x=x1,y=y1;
+                while(true){mindustry.world.Tile tile=Vars.world.tile(x,y);if(tile!=null&&tile.build!=null)selected.add(tileDescriptor(tile,x,y));if(x==x2&&y==y2)break;int e2=2*err;if(e2>=dy){err+=dy;x+=sx;}if(e2<=dx){err+=dx;y+=sy;}}
+            }
         }else if("circle".equals(mode)||"radius".equals(mode)){
             Map<String,Object> center=mapOrEmpty(payload.get("center"));int cx=requiredInt(center.get("x"),"center.x"),cy=requiredInt(center.get("y"),"center.y");double radius=requiredFiniteNumber(payload.get("radius"),"radius");if(radius<0||radius>128)throw new ApiException("INVALID_ARGUMENT","radius must be between 0 and 128",400,false);requireTile(cx,cy);double r2=radius*radius;for(int y=Math.max(0,(int)(cy-radius));y<=Math.min(Vars.world.height()-1,(int)Math.ceil(cy+radius));y++)for(int x=Math.max(0,(int)(cx-radius));x<=Math.min(Vars.world.width()-1,(int)Math.ceil(cx+radius));x++){double dx=x-cx,dy=y-cy;mindustry.world.Tile tile=Vars.world.tile(x,y);if(dx*dx+dy*dy<=r2&&tile.build!=null)selected.add(tileDescriptor(tile,x,y));}
         }else throw new ApiException("INVALID_ARGUMENT","Unsupported selection mode",400,false);
-        if(selected.size()>100000)throw new ApiException("SELECTION_TOO_LARGE","Selection exceeds 100000 blocks",413,false);
         String id=UUID.randomUUID().toString();SelectionState state=new SelectionState(selected);worldSelections.put(id,state);
         return AgentJson.object("selectionId",id,"count",selected.size(),"bounds",AgentJson.object("x1",state.minX,"y1",state.minY,"x2",state.maxX,"y2",state.maxY));
     }
@@ -1579,12 +1585,9 @@ public final class AgentApiV1 {
         List<Map<String,Object>> points=new ArrayList<>();
         if(hasRect) {
             int minX=Math.min(x1,x2),maxX=Math.max(x1,x2),minY=Math.min(y1,y2),maxY=Math.max(y1,y2);
-            long area=((long)maxX-minX+1L)*((long)maxY-minY+1L);
-            if(area>4096L) throw new ApiException("SELECTION_TOO_LARGE","Destroy rectangles are limited to 4096 tiles",400,false);
             for(int y=minY;y<=maxY;y++) for(int x=minX;x<=maxX;x++) points.add(AgentJson.object("x",x,"y",y));
         } else {
             long dx=Math.abs((long)x2-x1),dy=Math.abs((long)y2-y1);
-            if(Math.max(dx,dy)+1L>4096L) throw new ApiException("SELECTION_TOO_LARGE","Destroy lines are limited to 4096 tiles",400,false);
             int sx=x1<x2?1:-1,sy=y1<y2?1:-1;
             long err=dx-dy; int x=x1,y=y1;
             while(true) {
@@ -1606,7 +1609,6 @@ public final class AgentApiV1 {
         else {
             if(!(raw instanceof List<?> list) || list.isEmpty())throw new ApiException("INVALID_ARGUMENT","blocks must be a non-empty array",400,false);
             if(payload.containsKey("rect")||payload.containsKey("line")) throw new ApiException("INVALID_ARGUMENT","Use blocks or one area selector, not both",400,false);
-            if(list.size()>4096) throw new ApiException("SELECTION_TOO_LARGE","Destroy selections are limited to 4096 tiles",400,false);
             for(Object item:list){if(!(item instanceof Map<?,?>))throw new ApiException("INVALID_ARGUMENT","each block entry must be an object",400,false);blocks.add(mapOrEmpty(item));}
         }
         boolean preview=Boolean.TRUE.equals(payload.get("preview")); boolean needsPreview=blocks.size()>1 || "batch".equals(payload.get("mode"));
@@ -1811,6 +1813,11 @@ public final class AgentApiV1 {
         return required;
     }
     private Map<String,Object> checkBuildResources(List<Map<String,Object>> plans,boolean includeQueue){
+        mindustry.game.Rules rules=Vars.state!=null?Vars.state.rules:null;
+        if(rules!=null&&rules.infiniteResources){
+            return AgentJson.object("requiredIncludingQueue",Map.of(),"alreadyQueuedReservation",Map.of(),
+                "available",Map.of(),"infiniteResources",true,"sandbox",rules.mode()==mindustry.game.Gamemode.sandbox);
+        }
         Map<String,Integer> required=buildResourceCost(plans);Map<String,Integer> reserved=new LinkedHashMap<>();
         if(includeQueue)try{Player player=requireLocalPlayer();List<Map<String,Object>> queued=new ArrayList<>();for(BuildPlan plan:localBuildPlans(player))if(plan.block!=null)queued.add(AgentJson.object("type",plan.block.name));reserved.putAll(buildResourceCost(queued));}catch(ApiException ignored){}
         for(Map.Entry<String,Integer> item:reserved.entrySet())required.merge(item.getKey(),item.getValue(),Integer::sum);

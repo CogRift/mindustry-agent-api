@@ -452,6 +452,21 @@ class AgentApiV1Test {
     }
 
     @Test
+    void selectionAndDestroyContractsDoNotImposeTileCountCaps() {
+        Map<String,Object> select=(Map<String,Object>)AgentOperationSchemaCatalog.describe("world.edit.select");
+        Map<?,?> selectResponse=(Map<?,?>)select.get("responseSchema");
+        Map<?,?> selectProperties=(Map<?,?>)selectResponse.get("properties");
+        Map<?,?> count=(Map<?,?>)selectProperties.get("count");
+        assertNull(count.get("maximum"));
+
+        Map<String,Object> destroy=(Map<String,Object>)AgentOperationSchemaCatalog.describe("world.edit.destroy");
+        Map<?,?> destroyPayload=(Map<?,?>)destroy.get("payloadSchema");
+        Map<?,?> destroyProperties=(Map<?,?>)destroyPayload.get("properties");
+        Map<?,?> blocks=(Map<?,?>)destroyProperties.get("blocks");
+        assertEquals(Integer.MAX_VALUE,blocks.get("maxItems"));
+    }
+
+    @Test
     void compactGameOperationsExposeStrictSchemas() {
         Map<String,Object> fill=(Map<String,Object>)AgentOperationSchemaCatalog.describe("game.fillArea");
         assertNotNull(fill);

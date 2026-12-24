@@ -21,7 +21,8 @@ import java.util.regex.Pattern;
  */
 public final class AgentOperationSchemaCatalog {
     public static final int VERSION = 1;
-    public static final int MAX_CHAT_MESSAGE_LENGTH = 2048;
+    // Mindustry v160.5 NetClient rejects chat text above String.length() == 150.
+    public static final int MAX_CHAT_MESSAGE_LENGTH = 150;
     public static final String SCHEMA_DIALECT = "https://json-schema.org/draft/2020-12/schema";
     private static final Map<String, Operation> OPERATIONS = new LinkedHashMap<>();
 
@@ -194,10 +195,10 @@ public final class AgentOperationSchemaCatalog {
         Map<String,Object> editPoint=schema(List.of("x","y"),props("x",integer(0,32767,null),"y",integer(0,32767,null)));
         Map<String,Object> editModify=schema(List.of("x","y"),props("x",integer(0,32767,null),"y",integer(0,32767,null),"type",str(128),"rotation",integer(0,3,null),"config",anyValue(),"team",integer(0,255,null)));
         Map<String,Object> editBatch=props("blocks",array(editPlace,256),"mode",objectWith("type","string","enum",List.of("single","batch")),"preview",bool(false));
-        Map<String,Object> editResult=response(List.of("previewId","placed","failed"),props("previewId",nullableString(128),"placed",array(objectAny(),256),"failed",array(objectAny(),256),"willPlace",array(objectAny(),256),"willDestroy",array(objectAny(),4096),"willModify",array(objectAny(),256),"overlaps",array(objectAny(),256),"warnings",array(str(256),256),"nonUnitBlocks",array(objectAny(),4096)));
+        Map<String,Object> editResult=response(List.of("previewId","placed","failed"),props("previewId",nullableString(128),"placed",array(objectAny(),256),"failed",array(objectAny(),256),"willPlace",array(objectAny(),256),"willDestroy",array(objectAny(),Integer.MAX_VALUE),"willModify",array(objectAny(),256),"overlaps",array(objectAny(),256),"warnings",array(str(256),256),"nonUnitBlocks",array(objectAny(),4096)));
         add("world.edit.place","http-json","always",false,true,"write",schema(List.of("blocks"),editBatch),editResult);
         Map<String,Object> destroyArea=schema(List.of("x1","y1","x2","y2"),props("x1",integer(0,32767,null),"y1",integer(0,32767,null),"x2",integer(0,32767,null),"y2",integer(0,32767,null)));
-        add("world.edit.destroy","http-json","always",false,true,"write",schema(List.of(),props("blocks",array(editPoint,4096),"rect",destroyArea,"line",destroyArea,"mode",objectWith("type","string","enum",List.of("single","batch")),"preview",bool(false))),editResult);
+        add("world.edit.destroy","http-json","always",false,true,"write",schema(List.of(),props("blocks",array(editPoint,Integer.MAX_VALUE),"rect",destroyArea,"line",destroyArea,"mode",objectWith("type","string","enum",List.of("single","batch")),"preview",bool(false))),editResult);
         add("world.edit.modify","http-json","always",false,true,"write",schema(List.of("blocks"),props("blocks",array(editModify,256),"mode",objectWith("type","string","enum",List.of("single","batch")),"preview",bool(false))),editResult);
         add("world.edit.setRotation","http-json","always",false,true,"write",schema(List.of("blocks","rotation"),props("blocks",array(editPoint,256),"rotation",integer(0,3,null),"preview",bool(false))),editResult);
         add("world.edit.setConfig","http-json","always",false,true,"write",schema(List.of("x","y","config"),props("x",integer(0,32767,null),"y",integer(0,32767,null),"config",anyValue())),response(List.of("ok","previousConfig"),props("ok",bool(),"previousConfig",anyValue(),"possibleValues",array(objectAny(),4096))));
@@ -207,11 +208,11 @@ public final class AgentOperationSchemaCatalog {
         add("world.edit.commit","http-json","always",false,true,"write",schema(List.of("previewId","confirm"),props("previewId",str(128),"confirm",objectWith("type","boolean","const",true),"acceptNonUnitBlocks",bool(false))),editResult);
         add("world.edit.cancel","http-json","always",false,true,"write",schema(List.of("previewId"),props("previewId",str(128))),response(List.of("ok"),props("ok",bool())));
 
-        add("world.edit.select","http-json","none",false,true,schema(List.of("mode"),props("mode",objectWith("type","string","enum",List.of("rect","line","circle","radius","type")),"start",point,"end",point,"center",point,"radius",number(0,128.0,null),"type",str(128))),response(List.of("selectionId","count","bounds"),props("selectionId",str(128),"count",integer(0,100000,null),"bounds",objectAny())));
-        add("world.edit.selectionInfo","http-json","none",false,true,schema(List.of("selectionId"),props("selectionId",str(128),"offset",integer(0,100000,null),"limit",integer(1,200,null))),response(List.of("blocks","total"),props("blocks",array(objectAny(),200),"total",integer(0,100000,null))));
-        add("world.edit.selectionCopy","http-json","none",false,true,schema(List.of("selectionId"),props("selectionId",str(128))),response(List.of("blocks","origin","bounds"),props("blocks",array(objectAny(),100000),"origin",objectAny(),"bounds",objectAny())));
-        add("world.edit.selectionMirror","http-json","none",false,true,schema(List.of("selectionId","axis"),props("selectionId",str(128),"axis",objectWith("type","string","enum",List.of("x","y")))),response(List.of("blocks"),props("blocks",array(objectAny(),100000))));
-        add("world.edit.selectionRotate","http-json","none",false,true,schema(List.of("selectionId","quarterTurns"),props("selectionId",str(128),"quarterTurns",integer(1,3,null))),response(List.of("blocks"),props("blocks",array(objectAny(),100000))));
+        add("world.edit.select","http-json","none",false,true,schema(List.of("mode"),props("mode",objectWith("type","string","enum",List.of("rect","line","circle","radius","type")),"start",point,"end",point,"center",point,"radius",number(0,null,null),"type",str(128))),response(List.of("selectionId","count","bounds"),props("selectionId",str(128),"count",integer(0,null,null),"bounds",objectAny())));
+        add("world.edit.selectionInfo","http-json","none",false,true,schema(List.of("selectionId"),props("selectionId",str(128),"offset",integer(0,null,null),"limit",integer(1,200,null))),response(List.of("blocks","total"),props("blocks",array(objectAny(),200),"total",integer(0,null,null))));
+        add("world.edit.selectionCopy","http-json","none",false,true,schema(List.of("selectionId"),props("selectionId",str(128))),response(List.of("blocks","origin","bounds"),props("blocks",array(objectAny(),Integer.MAX_VALUE),"origin",objectAny(),"bounds",objectAny())));
+        add("world.edit.selectionMirror","http-json","none",false,true,schema(List.of("selectionId","axis"),props("selectionId",str(128),"axis",objectWith("type","string","enum",List.of("x","y")))),response(List.of("blocks"),props("blocks",array(objectAny(),Integer.MAX_VALUE))));
+        add("world.edit.selectionRotate","http-json","none",false,true,schema(List.of("selectionId","quarterTurns"),props("selectionId",str(128),"quarterTurns",integer(1,3,null))),response(List.of("blocks"),props("blocks",array(objectAny(),Integer.MAX_VALUE))));
         add("world.edit.selectionSaveToSchematic","http-json","none",false,true,schema(List.of("selectionId","name"),props("selectionId",str(128),"name",str(128),"tags",objectAny())),response(List.of("schematicId","base64"),props("schematicId",str(128),"base64",str(4000000))));
         add("world.edit.selectionClear","http-json","none",false,true,schema(List.of("selectionId"),props("selectionId",str(128))),response(List.of("ok"),props("ok",bool())));
         add("world.edit.selectionDelete","http-json","always",false,true,"write",schema(List.of("selectionId"),props("selectionId",str(128))),editResult);

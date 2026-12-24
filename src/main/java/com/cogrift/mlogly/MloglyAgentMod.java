@@ -6,6 +6,7 @@ import arc.Events;
 import arc.files.Fi;
 import arc.util.CommandHandler;
 import arc.util.Log;
+import arc.input.KeyCode;
 import com.cogrift.mlogly.agent.AgentHttpServer;
 import com.cogrift.mlogly.agent.AgentTraceBuffer;
 import com.cogrift.mlogly.testing.HeadlessTestFixtures;
@@ -72,6 +73,28 @@ public final class MloglyAgentMod extends Mod {
                 public void update() {
                     if (traceBuffer != null) traceBuffer.sample();
                     if (activityPanel != null) activityPanel.update();
+                }
+
+                // Desktop focus changes can swallow the physical Tab key-up event.
+                // Mindustry's player-list binding is hold-based, so the scoreboard
+                // then remains open and subsequent Tab presses cannot close it.
+                @Override
+                public void pause() {
+                    releaseTabKey();
+                }
+
+                @Override
+                public void resume() {
+                    releaseTabKey();
+                }
+
+                private void releaseTabKey() {
+                    if (Core.input != null) {
+                        // Clear Arc's processed key state, not only the backend
+                        // keyboard device state. This prevents a stuck hold-binding
+                        // from opening the player list on focus transitions.
+                        Core.input.getKeyboard().keyUp(KeyCode.tab);
+                    }
                 }
 
                 @Override
