@@ -596,6 +596,31 @@ class ControllerReliabilityTests(unittest.TestCase):
             self.assertFalse(controller.API_UNREACHABLE)
             self.assertGreater(controller.API_RETRY_AT, time.monotonic())
 
+    def test_api_unreachable_recovery_probe_runs_without_pending_events(self):
+        controller.API_UNREACHABLE = True
+        controller.API_FAILURES = 3
+        controller.API_RETRY_AT = 0
+        calls = []
+        def healthy_ping(lines, health_probe=False):
+            calls.append((lines, health_probe))
+            controller.api_recovered()
+            return [{"status": "ok", "payload": {"alive": True}}]
+        with patch.object(controller, "tty", side_effect=healthy_ping):
+            self.assertTrue(controller.recover_api_if_unreachable())
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0][1])
+        self.assertFalse(controller.API_UNREACHABLE)
+        self.assertEqual(controller.API_FAILURES, 0)
+
+    def test_api_unreachable_recovery_probe_keeps_backoff_after_failed_ping(self):
+        controller.API_UNREACHABLE = True
+        controller.API_FAILURES = 3
+        controller.API_RETRY_AT = 0
+        with patch.object(controller, "tty", side_effect=controller.ApiUnavailable("offline")), patch.object(controller.time, "monotonic", return_value=100.0):
+            self.assertFalse(controller.recover_api_if_unreachable())
+        self.assertTrue(controller.API_UNREACHABLE)
+        self.assertEqual(controller.API_RETRY_AT, 110.0)
+
     def test_player_unavailable_is_backed_off_without_repeated_log(self):
         with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
             root = pathlib.Path(td)

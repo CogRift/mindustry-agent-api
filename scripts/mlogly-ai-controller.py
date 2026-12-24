@@ -115,6 +115,20 @@ def api_recovered():
  was=API_UNREACHABLE
  API_FAILURES=0; API_UNREACHABLE=False; API_RETRY_AT=0.0
  if was: log("API_RECOVERED ping=alive")
+
+def recover_api_if_unreachable():
+ global API_RETRY_AT,snapshot_cursor
+ if not API_UNREACHABLE: return True
+ if time.monotonic()<API_RETRY_AT: return False
+ try:
+  tty(["raw core.ping {}"],health_probe=True)
+ except ApiUnavailable:
+  pass
+ if API_UNREACHABLE:
+  API_RETRY_AT=time.monotonic()+10.0
+  return False
+ snapshot_cursor=None
+ return True
 def bootstrap_snapshot(reason):
  global snapshot_cursor,SNAPSHOT_REBOOTSTRAPPING
  if SNAPSHOT_REBOOTSTRAPPING: return snapshot_cursor
@@ -2397,19 +2411,17 @@ def main():
    try:
     now=time.monotonic()
     with watchdog_lock: watchdog_state["heartbeat"]=now
+    if API_UNREACHABLE:
+     if not recover_api_if_unreachable():
+      time.sleep(1.0); continue
+     last_snapshot=time.monotonic(); last_state=0; state_refresh_requested=True
+     log("API_RECOVERY_RESUME event_feed_polling")
+     continue
     pending_events_now=[e for e in memory.get("pendingEvents",[]) if actionable_event(e)] if isinstance(memory.get("pendingEvents",[]),list) else []
     if not idle_maintenance_pending and pending_events_now and explicit_goal_state(memory)=="none" and inference_future is None and chat_future is None:
      idle_maintenance_pending=True
      state_refresh_requested=True
      log("IDLE_MAINTENANCE_EVENT_WAKE events="+str(len(pending_events_now)))
-     if now<API_RETRY_AT:
-      time.sleep(min(2.0,max(0.25,API_RETRY_AT-now))); continue
-     tty(["raw core.ping {}"],health_probe=True)
-     if API_UNREACHABLE:
-      API_RETRY_AT=time.monotonic()+10.0; time.sleep(1.0); continue
-     snapshot_cursor=None
-     last_snapshot=time.monotonic(); last_state=0; state_refresh_requested=True
-     continue
     # World changes are collected by the mod event feed; no snapshot.create polling here.
     last_snapshot=time.monotonic()
     events=tty(['raw event.feed.poll {"limit":64,"waitMs":250}'])
