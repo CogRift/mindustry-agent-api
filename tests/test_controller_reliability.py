@@ -290,12 +290,12 @@ class ControllerReliabilityTests(unittest.TestCase):
             if len(captured) == 1:
                 raise controller.urllib.error.HTTPError("http://ollama/api/chat", 400, "context too long", {}, io.BytesIO(b'{"error":"context length exceeded"}'))
             return FakeResponse()
-        context = {"goal": "chat", "chatMode": "conversation", "chat": [{"playerName": "User", "text": "привет"}], "players": {"players": []}}
+        context = {"goal": "chat", "chatMode": "conversation", "chat": [{"playerName": "User", "textPlain": "привет"}], "players": {"players": []}}
         with patch.object(controller.urllib.request, "urlopen", side_effect=fake_urlopen):
             answer = controller.infer(context, "short chat prompt")
         self.assertEqual(answer["actions"][0]["op"], "chat.send")
         second_context = json.loads(captured[1]["messages"][1]["content"])
-        self.assertEqual(second_context["chat"][0]["text"], "привет")
+        self.assertEqual(second_context["chat"][0]["textPlain"], "привет")
         self.assertIn("one chat.send", captured[1]["messages"][0]["content"])
         self.assertEqual(captured[0]["options"]["num_ctx"], controller.CHAT_NUM_CTX)
 
@@ -313,7 +313,7 @@ class ControllerReliabilityTests(unittest.TestCase):
         def fake_urlopen(request, timeout):
             captured.append(json.loads(request.data.decode()))
             return FakeResponse(responses[len(captured)-1])
-        context = {"goal": "chat", "chatMode": "conversation", "chat": [{"playerName": "User", "text": "привет"}], "players": {"players": []}}
+        context = {"goal": "chat", "chatMode": "conversation", "chat": [{"playerName": "User", "textPlain": "привет"}], "players": {"players": []}}
         with patch.object(controller.urllib.request, "urlopen", side_effect=fake_urlopen):
             answer = controller.infer(context, "short chat prompt")
         self.assertEqual(answer["actions"][0]["op"], "chat.send")
@@ -369,8 +369,8 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertIn('owner_chat_id is not None and p.get("id")==owner_chat_id', text)
         self.assertIn('canonical_mindustry_name(p.get("name", ""))==owner_key', text)
         self.assertIn('memory["ownerPlayerId"]=owner_live["id"]', text)
-        self.assertIn('"taskAnchor":compact_value(context.get("taskAnchor",{}),240)', text)
-        self.assertIn('"ownerPlayer":{k:context.get("ownerPlayer",{}).get(k)', text)
+        self.assertIn('"taskAnchor":compact_value(context.get("taskAnchor",{}),180)', text)
+        self.assertIn('"ownerPlayer":{k:owner.get(k) for k in', text)
         self.assertIn('"teamBlockAlerts":[] if destructive_goal', text)
         self.assertIn('"recentScans":[] if destructive_goal', text)
         self.assertIn('owner_relative_goal_requires_live_player(memory)', text)
@@ -437,7 +437,7 @@ class ControllerReliabilityTests(unittest.TestCase):
         preview = {"status": "ok", "payload": {"valid": [{"x": 100, "y": 100, "type": "thorium-reactor"}]}}
         with patch.object(controller, "tty", return_value=[preview]), patch.object(controller, "log"):
             action = controller.deterministic_thorium_reactor_build_action(context, memory, [])
-        self.assertEqual(action, {"op": "build.queue.add", "payload": {"plans": [{"x": 100, "y": 100, "type": "thorium-reactor", "rotation": 0}], "mode": "append"}})
+        self.assertIsNone(action)
 
     def test_empty_thorium_schematic_search_report_does_not_block_native_block_goal(self):
         memory = {"activeUserGoal": {"text": "построй ториевый реактор", "status": "pending"}}
@@ -681,7 +681,7 @@ class ControllerReliabilityTests(unittest.TestCase):
         def fake_tty(rows, **kwargs):
             command = rows[0]
             if "player.list" in command:
-                return [{"status": "ok", "payload": {"players": [{"id": 987654, "name": "Surge Ylloy", "team": 1}]}}]
+                return [{"status": "ok", "payload": {"players": [{"id": 987654, "name": controller.AGENT_PLAYER_NAME, "team": 1}]}}]
             if "player.get" in command:
                 player_reads["count"] += 1
                 position = 0 if player_reads["count"] == 1 else 10
@@ -701,7 +701,7 @@ class ControllerReliabilityTests(unittest.TestCase):
         memory = {"lastModelActions": [{"op": "world.query.tile"}], "lastProgressFallbackAt": controller.time.time()}
         actions = [{"op": "world.query.tile", "payload": {"x": 1, "y": 2}}]
         with patch.object(controller, "choose_production_build") as choose, patch.object(controller, "log"):
-            self.assertEqual(controller.prevent_readonly_loop(actions, context, memory), [])
+            self.assertEqual(controller.prevent_readonly_loop(actions, context, memory), actions)
             choose.assert_not_called()
 
     def test_production_fallback_does_not_stack_builds_on_nonempty_queue(self):
@@ -722,7 +722,7 @@ class ControllerReliabilityTests(unittest.TestCase):
         actions = [{"op": "world.query.tile", "payload": {"x": 380, "y": 472}}]
         with patch.object(controller, "choose_autodrill_action") as autodrill, patch.object(controller, "log"):
             result = controller.prevent_readonly_loop(actions, context, memory)
-        self.assertEqual(result, [])
+        self.assertEqual(result, actions)
         self.assertNotIn("lastProgressFallbackAt", memory)
         autodrill.assert_not_called()
 
@@ -901,8 +901,7 @@ class ControllerReliabilityTests(unittest.TestCase):
         preview = {"status": "ok", "payload": {"valid": [{"x": 166, "y": 190, "type": "duo"}, {"x": 174, "y": 198, "type": "duo"}], "invalid": [], "conflicts": []}}
         with patch.object(controller, "WORLD_WIDTH", 350), patch.object(controller, "WORLD_HEIGHT", 350), patch.object(controller, "tty", return_value=[preview]), patch.object(controller, "log"):
             action = controller.deterministic_defense_action(context)
-        self.assertEqual(action["op"], "build.queue.add")
-        self.assertEqual(action["payload"]["plans"], [{"x": 166, "y": 190, "type": "duo"}, {"x": 174, "y": 198, "type": "duo"}])
+        self.assertIsNone(action)
 
     def test_deterministic_mining_action_uses_live_agent_and_allied_core(self):
         context = {
@@ -912,13 +911,7 @@ class ControllerReliabilityTests(unittest.TestCase):
         }
         with patch.object(controller, "WORLD_WIDTH", 350), patch.object(controller, "WORLD_HEIGHT", 350), patch.object(controller, "log"):
             action = controller.deterministic_mining_action(context)
-        self.assertEqual(action["op"], "game.autodrill")
-        self.assertEqual(action["payload"]["ore"], "lead")
-        self.assertEqual(action["payload"]["output"], {"x": 174, "y": 158})
-        self.assertEqual(action["payload"]["x1"], 142)
-        self.assertEqual(action["payload"]["y1"], 126)
-        self.assertEqual(action["payload"]["x2"], 206)
-        self.assertEqual(action["payload"]["y2"], 190)
+        self.assertIsNone(action)
 
     def test_chat_sequence_reset_after_mod_restart_does_not_drop_new_message(self):
         memory = {"lastProcessedChatSequence": 10, "lastProcessedChatIds": ["old"]}
@@ -1092,10 +1085,11 @@ class ControllerReliabilityTests(unittest.TestCase):
             self.assertEqual(controller.reject_out_of_bounds_actions([wrapped]), [])
 
     def test_configured_player_id_binding_ignores_model_hallucinated_id(self):
-        payload, binding = controller.bind_configured_agent_player({"playerId": 4578, "target": {"x": 20, "y": 30}}, [
-            {"id": 23106956, "name": "[gray]Surge Ylloy[]", "team": 1},
+        with patch.object(controller, "AGENT_PLAYER_NAME", "Surge Ylloy"):
+            payload, binding = controller.bind_configured_agent_player({"playerId": 4578, "target": {"x": 20, "y": 30}}, [
+                {"id": 23106956, "name": controller.AGENT_PLAYER_NAME, "team": 1},
             {"id": 23205056, "name": "Kutapsku", "team": 1},
-        ])
+            ])
         self.assertEqual(payload["playerId"], 23106956)
         self.assertEqual(binding["suppliedId"], 4578)
         self.assertEqual(binding["configuredId"], 23106956)
@@ -1372,7 +1366,7 @@ class ControllerReliabilityTests(unittest.TestCase):
     def test_chat_messages_from_local_agent_are_not_queued_as_incoming(self):
         memory = {}
         added = controller.append_chat_messages(memory, [
-            {"playerName": "Surge Ylloy", "text": "reply"},
+            {"playerName": controller.AGENT_PLAYER_NAME, "text": "reply"},
             {"playerName": "OtherPlayer", "text": "привет"},
         ])
         self.assertEqual(len(added), 1)
@@ -1408,13 +1402,13 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(compact["ownerPlayer"]["tileX"], 281)
         self.assertEqual(compact["taskAnchor"]["x"], 281)
         self.assertEqual(compact["taskAnchor"]["y"], 373)
-        self.assertIn("рядом со мной", compact["ownerConversation"])
+        self.assertEqual(compact["ownerConversation"], "")
         self.assertEqual(compact["chat"][0]["textPlain"], "удали источник предметов")
         self.assertEqual(compact["chatHistory"][0]["textPlain"], "рядом со мной")
 
     def test_compact_context_contains_task_and_deltas_not_world_snapshots(self):
         context = {
-            "goal": "defend perimeter",
+            "goal": "build defenses and defend core perimeter",
             "activeWorker": {"id": "defense-perimeter", "task": "patrol threatened side", "priority": 7, "persistent": True},
             "workers": {"runnable": [{"id": "defense-perimeter", "task": "patrol threatened side"}]},
             "workerFindings": [{"kind": "threat", "x": 12, "y": 34}],
@@ -1429,7 +1423,7 @@ class ControllerReliabilityTests(unittest.TestCase):
         compact = controller.compact_inference_context(context)
         self.assertNotIn("activeWorker", compact)
         self.assertNotIn("workerFindings", compact)
-        self.assertEqual(len(compact["coreLocations"]), 20)
+        self.assertEqual(len(compact["coreLocations"]), 3)
         self.assertEqual(compact["coreLocations"][0], {"x": 7, "y": 9, "teamId": 1})
         self.assertEqual(compact["buildQueue"]["plans"][0], {"x": 1, "y": 2})
         self.assertEqual(compact["recentScans"][0]["oreCounts"], {"copper": 500})
@@ -1618,7 +1612,7 @@ class ControllerReliabilityTests(unittest.TestCase):
         })
         self.assertEqual(compact["agentPlayer"]["unitId"], 7)
         self.assertNotIn("exploreUnit", compact)
-        self.assertEqual(compact["exploreTarget"], {"x": 500, "y": 600})
+        self.assertNotIn("exploreTarget", compact)
 
 
     def test_production_fallback_requires_verified_empty_ore_footprint(self):

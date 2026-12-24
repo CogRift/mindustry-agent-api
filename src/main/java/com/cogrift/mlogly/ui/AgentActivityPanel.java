@@ -143,7 +143,7 @@ public final class AgentActivityPanel {
             return;
         }
         long now = Time.millis();
-        if (now - lastRefreshAt < 1000) return;
+        if (now - lastRefreshAt < 1250) return;
         lastRefreshAt = now;
         refreshEntries();
         clampPosition();
@@ -225,7 +225,7 @@ public final class AgentActivityPanel {
         List<Map<String, Object>> trace = server.agentTraceLog();
         section("MODEL OUTPUT AND TOOL FEEDBACK · newest at bottom");
         int shown = 0;
-        for (int i = 0; i < trace.size() && shown < 80; i++) {
+        for (int i = 0; i < trace.size() && shown < 30; i++) {
             Map<String, Object> entry = trace.get(i);
             String direction = String.valueOf(entry.getOrDefault("direction", ""));
             String channel = String.valueOf(entry.getOrDefault("channel", ""));

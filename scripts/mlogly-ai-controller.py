@@ -432,24 +432,36 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
   started=time.monotonic()
   try:
    with urllib.request.urlopen(req,timeout=180) as r:
-    message={"content":"","thinking":""}; data={}; last_trace={"thinking":"","content":""}
-    for raw_line in r:
-     if not raw_line.strip(): continue
-     chunk=json.loads(raw_line.decode("utf-8","replace")); part=chunk.get("message",{}) if isinstance(chunk.get("message"),dict) else {}
-     think_part=str(part.get("thinking","") or ""); content_part=str(part.get("content","") or "")
-     if think_part:
-      message["thinking"]+=think_part
-      if len(message["thinking"])-len(last_trace["thinking"])>=96:
-       trace_agent("thinking_delta",lane,think_part); last_trace["thinking"]=message["thinking"]
-     if content_part:
-      message["content"]+=content_part
-      if len(message["content"])-len(last_trace["content"])>=96:
-       trace_agent("output_delta",lane,content_part); last_trace["content"]=message["content"]
-     if chunk.get("done"):
-      data=chunk; break
+    message={"content":"","thinking":""}; data={}; emitted={"thinking":0,"content":0}; pending={"thinking":"","content":""}; last_emit=time.monotonic()
+    def consume_chunk(chunk):
+     nonlocal data,last_emit
+     part=chunk.get("message",{}) if isinstance(chunk.get("message"),dict) else {}
+     for source,target in (("thinking","thinking"),("content","content")):
+      fragment=str(part.get(source,"") or "")
+      if fragment:
+       message[target]+=fragment; pending[target]+=fragment
+     now=time.monotonic()
+     if sum(len(v) for v in pending.values())>=768 or now-last_emit>=2.5:
+      for key,direction in (("thinking","thinking_delta"),("content","output_delta")):
+       if pending[key]: trace_agent(direction,lane,pending[key]); emitted[key]+=len(pending[key]); pending[key]=""
+      last_emit=now
+     if chunk.get("done"): data=chunk
+    if hasattr(r,"__iter__"):
+     for raw_line in r:
+      if not raw_line.strip(): continue
+      consume_chunk(json.loads(raw_line.decode("utf-8","replace")))
+      if data.get("done"): break
+    else:
+     raw=r.read()
+     try: whole=json.loads(raw.decode("utf-8","replace"))
+     except Exception: whole={}
+     if isinstance(whole,dict):
+      part=whole.get("message",{}) if isinstance(whole.get("message"),dict) else {}
+      message["thinking"]=str(part.get("thinking","") or ""); message["content"]=str(part.get("content","") or ""); data=whole
+    for key,direction in (("thinking","thinking_delta"),("content","output_delta")):
+     if pending[key]: trace_agent(direction,lane,pending[key])
+     elif len(message[key])>emitted[key]: trace_agent(direction,lane,message[key][emitted[key]:])
     data["message"]=message
-    if len(message["thinking"])>len(last_trace["thinking"]): trace_agent("thinking_delta",lane,message["thinking"][len(last_trace["thinking"]):])
-    if len(message["content"])>len(last_trace["content"]): trace_agent("output_delta",lane,message["content"][len(last_trace["content"]):])
   except urllib.error.HTTPError as e:
    detail=e.read().decode("utf-8","replace")[:800]
    raise RuntimeError("Ollama HTTP "+str(e.code)+": "+detail)
