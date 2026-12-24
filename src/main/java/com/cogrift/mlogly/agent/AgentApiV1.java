@@ -1048,7 +1048,8 @@ public final class AgentApiV1 {
             selected=UnitCommand.assistCommand;
         }else if("mine".equals(command))selected=UnitCommand.mineCommand;
         else selected=UnitCommand.moveCommand;
-        if(target.get("x") instanceof Number&&target.get("y") instanceof Number)position=new Vec2(((Number)target.get("x")).floatValue(),((Number)target.get("y")).floatValue());
+        if(target.get("kind") instanceof String)position=resolveAbstractTarget(target, Vars.player);
+        else if(target.get("x") instanceof Number&&target.get("y") instanceof Number)position=new Vec2(((Number)target.get("x")).floatValue(),((Number)target.get("y")).floatValue());
         if("stop".equals(command))position=new Vec2(validUnits.get(0).x,validUnits.get(0).y);
         if(("move".equals(command)||"patrol".equals(command)||"attack".equals(command))&&position==null)throw new ApiException("TARGET_REQUIRED","move, patrol and attack require target {x,y}",400,false);
         // These Call methods send the authoritative command RPC to the remote server.
@@ -1071,6 +1072,64 @@ public final class AgentApiV1 {
     private Map<String,Object> getPlayer(Map<String,Object>payload){int id=requiredInt(payload.get("id"),"id");Player player=Groups.player.getByID(id);if(player==null)throw new ApiException("PLAYER_NOT_FOUND","Unknown player id",404,false);return playerDescriptor(player);}
     private Map<String,Object> playerDescriptor(Player player){Unit unit=player.unit();Object controller=null,controlledBlock=null;if(unit!=null)try{Object c=unit.getClass().getMethod("controller").invoke(unit);controller=c==null?null:c.getClass().getSimpleName();}catch(ReflectiveOperationException ignored){}if(unit instanceof mindustry.gen.BlockUnitc blockUnit){Building building=blockUnit.tile();if(building!=null)controlledBlock=AgentJson.object("x",building.tileX(),"y",building.tileY(),"type",building.block.name,"id",building.id);}return AgentJson.object("id",player.id(),"name",player.name(),"team",player.team().id,"x",player.x,"y",player.y,"health",unit==null?null:unit.health,"maxHealth",unit==null?null:unit.maxHealth,"dead",player.dead(),"unitId",unit==null?null:unit.id,"controllerType",controller,"controlledBlock",controlledBlock);}
 
+    /** Resolves symbolic world references shared by movement and query operations. */
+    private Vec2 resolveAbstractTarget(Map<String,Object> ref, Player requester) {
+        String kind = requiredText(ref.get("kind"), "target.kind");
+        if ("position".equals(kind)) return new Vec2((float)requiredFiniteNumber(ref.get("x"), "target.x"), (float)requiredFiniteNumber(ref.get("y"), "target.y"));
+        if ("player".equals(kind)) {
+            Player found = null;
+            if (ref.get("id") instanceof Number n) found = Groups.player.getByID(n.intValue());
+            else if (ref.get("name") instanceof String name) {
+                String wanted = name.trim().toLowerCase(Locale.ROOT);
+                found = Groups.player.find(candidate -> candidate.name().equalsIgnoreCase(wanted));
+            }
+            if (found == null || found.dead()) throw new ApiException("TARGET_NOT_FOUND", "Player target is not online or is dead", 404, false);
+            return new Vec2(found.x, found.y);
+        }
+        if ("unit".equals(kind)) {
+            Unit found = Groups.unit.getByID(requiredInt(ref.get("id"), "target.id"));
+            if (found == null || found.dead) throw new ApiException("TARGET_NOT_FOUND", "Unit target is unavailable", 404, false);
+            return new Vec2(found.x, found.y);
+        }
+        if ("block".equals(kind)) {
+            Building found = null;
+            if (ref.get("id") instanceof Number n) found = Groups.build.getByID(n.intValue());
+            else if (ref.get("x") instanceof Number && ref.get("y") instanceof Number) {
+                mindustry.world.Tile tile = requireTile(requiredInt(ref.get("x"), "target.x"), requiredInt(ref.get("y"), "target.y"));
+                found = tile.build;
+            }
+            if (found == null) throw new ApiException("TARGET_NOT_FOUND", "Block target does not exist", 404, false);
+            return new Vec2(found.x, found.y);
+        }
+        if ("nearestBlock".equals(kind)) {
+            String blockName = requiredText(ref.get("block"), "target.block");
+            int radius = ref.get("radius") instanceof Number n ? Math.max(1, Math.min(128, n.intValue())) : 32;
+            mindustry.world.Tile nearest = null; float best = Float.MAX_VALUE;
+            int cx = requester.tileX(), cy = requester.tileY();
+            for (int ty = Math.max(0, cy-radius); ty <= Math.min(Vars.world.height()-1, cy+radius); ty++) {
+                for (int tx = Math.max(0, cx-radius); tx <= Math.min(Vars.world.width()-1, cx+radius); tx++) {
+                    mindustry.world.Tile tile = Vars.world.tile(tx, ty);
+                    if (tile == null || tile.build == null || !tile.build.block.name.equalsIgnoreCase(blockName)) continue;
+                    float dst = tile.build.dst2(requester);
+                    if (dst < best) { best = dst; nearest = tile; }
+                }
+            }
+            if (nearest == null) throw new ApiException("TARGET_NOT_FOUND", "No nearby block matches " + blockName, 404, false);
+            return new Vec2(nearest.worldx(), nearest.worldy());
+        }
+        if ("core".equals(kind)) {
+            int teamId = ref.get("team") instanceof Number n ? n.intValue() : requester.team().id;
+            Building[] found = new Building[1]; float[] best = {Float.MAX_VALUE};
+            Groups.build.each(build -> {
+                if (build.team.id != teamId || !build.block.name.toLowerCase(Locale.ROOT).contains("core")) return;
+                float dst = build.dst2(requester); if (dst < best[0]) { best[0] = dst; found[0] = build; }
+            });
+            if (found[0] == null) throw new ApiException("TARGET_NOT_FOUND", "No core found for requested team", 404, false);
+            return new Vec2(found[0].x, found[0].y);
+        }
+        throw new ApiException("INVALID_ARGUMENT", "Unsupported target.kind: " + kind, 400, false);
+    }
+
     private Map<String,Object> movePlayer(Map<String,Object> payload) {
         Player player = Groups.player.getByID(requiredInt(payload.get("playerId"), "playerId"));
         if (player == null) throw new ApiException("PLAYER_NOT_FOUND", "Unknown player id", 404, false);
@@ -1084,7 +1143,10 @@ public final class AgentApiV1 {
         }
         float x = player.x, y = player.y;
         Map<String,Object> target = mapOrEmpty(payload.get("target")), offset = mapOrEmpty(payload.get("offset"));
-        if ("to".equals(mode)) {
+        if (target.get("kind") instanceof String) {
+            Vec2 resolved = resolveAbstractTarget(target, player);
+            x = resolved.x; y = resolved.y;
+        } else if ("to".equals(mode)) {
             x = (float)requiredFiniteNumber(target.get("x"), "target.x");
             y = (float)requiredFiniteNumber(target.get("y"), "target.y");
         } else if ("by".equals(mode)) {
@@ -2072,7 +2134,13 @@ public final class AgentApiV1 {
                 mindustry.world.Tile tile=requireTile(x,y);
                 resolved=AgentJson.object("kind",kind,"x",x,"y",y,"type",tile.block().name,"team",tile.build==null?-1:tile.build.team.id);
             }
-            default -> throw new ApiException("INVALID_ARGUMENT","origin.kind must be self, player, unit, or block",400,false);
+            case "nearestBlock", "core", "position" -> {
+                Vec2 point=resolveAbstractTarget(origin, Vars.player);
+                x=(int)(point.x/Vars.tilesize); y=(int)(point.y/Vars.tilesize);
+                mindustry.world.Tile tile=requireTile(x,y);
+                resolved=AgentJson.object("kind",kind,"x",x,"y",y,"type",tile.block().name);
+            }
+            default -> throw new ApiException("INVALID_ARGUMENT","origin.kind must be self, player, unit, block, nearestBlock, core, or position",400,false);
         }
         Map<String,Object> query=new LinkedHashMap<>();
         query.put("x",x); query.put("y",y); query.put("radius",payload.get("radius"));

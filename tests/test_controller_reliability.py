@@ -785,6 +785,12 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(result, [])
         self.assertIn("WORKER_GOAL_MISMATCH", memory["blockedGoal"]["reason"])
 
+    def test_direct_agent_address_is_not_silenced_by_classifier_sentinel(self):
+        actions = [{"op": "chat.send", "payload": {"message": "__MLONLY_NO_REPLY__"}}]
+        filtered = controller.filter_chat_turn_actions(actions, [{"text": "@Mlogly привет"}])
+        self.assertEqual(filtered[0]["payload"]["message"], "На связи. Чем помочь?")
+        self.assertTrue(controller.is_direct_agent_address([{"text": "@Mlogly привет"}]))
+
     def test_social_greetings_are_never_gameplay_commands(self):
         for value in ("привет", "Привет Артур!", "hello", "hi", "hola", "你好", "алло"):
             self.assertTrue(controller.is_social_chat_message(value), value)
@@ -794,7 +800,8 @@ class ControllerReliabilityTests(unittest.TestCase):
     def test_social_greeting_does_not_wake_main_for_active_goal(self):
         memory = {"activeUserGoal": {"text": "удали источник предметов", "status": "pending"}}
         self.assertFalse(controller.should_route_owner_chat_to_main([{"text": "привет"}], memory))
-        self.assertTrue(controller.should_route_owner_chat_to_main([{"text": "рядом со мной"}], memory))
+        self.assertFalse(controller.should_route_owner_chat_to_main([{"text": "рядом со мной"}], memory))
+        self.assertTrue(controller.should_route_owner_chat_to_main([{"text": "@Mlogly подлети ко мне"}], memory))
         self.assertTrue(controller.should_route_owner_chat_to_main([{"text": "удали источник предметов"}], memory))
 
     def test_social_goal_recovery_restores_latest_actionable_owner_message(self):

@@ -5,7 +5,7 @@ ROOT=pathlib.Path.home()/".local/share/Mindustry/mods/mlogly-agent"
 LOG=ROOT/"ai-controller.log"; TRACE_FILE=ROOT/"ai-agent-trace.jsonl"; MODEL_SESSIONS_FILE=ROOT/"model-chat-sessions.json"; MODEL_SESSIONS_LOCK=threading.RLock(); MODEL_SESSIONS={}; STOP=ROOT/"ai-controller.stop"; PID=ROOT/"ai-controller.pid"; MEMORY_FILE=ROOT/"ai-memory.json"; SNAPSHOT_FILE=ROOT/"snapshot-cursor.json"; FEEDBACK_FILE=ROOT/"action-feedback.json"; FEEDBACK_LOCK=threading.RLock()
 MODEL=os.getenv("MLOGLY_MODEL","lfm2.5:latest"); CHAT_MODEL=os.getenv("MLOGLY_CHAT_MODEL","lfm2.5:latest"); MAIN_THINK=os.getenv("MLOGLY_MAIN_THINK","true").casefold() not in ("0","false","no","off"); CHAT_THINK=False; OLLAMA=os.getenv("OLLAMA_HOST","http://127.0.0.1:11435")
 WORKERS_ENABLED=False  # Gameplay is a single direct-action loop; worker task orchestration is disabled.
-MAIN_NUM_PREDICT=max(1024,int(os.getenv("MLOGLY_MAIN_NUM_PREDICT","1536")))  # Reserve enough output budget for reasoning plus the final action JSON.
+MAIN_NUM_PREDICT=max(768,int(os.getenv("MLOGLY_MAIN_NUM_PREDICT","1024")))  # Keep enough output budget for concise reasoning and one action JSON.
 MODEL_NUM_CTX=max(2048,int(os.getenv("MLOGLY_NUM_CTX","3072")))
 CHAT_NUM_CTX=max(4096,int(os.getenv("MLOGLY_CHAT_NUM_CTX","4096")))
 MAIN_CONTEXT_CHARS=max(1800,int(os.getenv("MLOGLY_CONTEXT_CHARS","2400")))
@@ -27,7 +27,7 @@ EVENT_SEEN={}
 CHAT_DEDUPE_WINDOW=300.0
 CHAT_ID_DEDUPE_WINDOW=1800.0
 WORLD_WIDTH=0; WORLD_HEIGHT=0
-SYSTEM='''Mindustry single-agent controller. You are the ONLY reasoning model and execute gameplay actions directly; there are NO worker tasks, task queues, delegation wrappers, or worker-task operations. Each inference cycle must do useful work on the newest live state. Select at most ONE concrete operation, with exact operation id and payload fields from the API contract. Never emit worker.register/pause/resume/stop/remove/report/list or plan.save/delete/restore/activate. Never describe a scan or status poll as progress. Use the compact supplied state first. API queries are expensive: issue only one specific query when a required fact is missing, then act on its result; never poll player/resource/teamBlocks/buildQueue/plan lists or repeat a completed scan. Controller telemetry is not a task. For gameplay chat, preserve the exact requested object and verb; never substitute unrelated mining, movement, or schematic search. You alone select every gameplay operation. For any owner request to delete/remove/break/destroy something, including the Russian commands «удали источник предметов» and «удали источник ресов», this is a DESTRUCTIVE task, not a production task. Inspect nearby existing buildings with world.query.blocksInRadius (radius <=20) at the live owner-player position; then call world.edit.destroy with blocks:[{x,y}], mode:"single" or "batch", preview:true; only after reviewing returned willDestroy/previewId call world.edit.commit with that previewId and confirm:true. Never answer a deletion request with game.autodrill, game.schematicSearch, build.queue.add, game.undo, game.redo, or any production/construction operation. If ownerPlayer.online is false, or ownerPlayer is missing, never substitute agentPlayer coordinates for «рядом со мной»; ask the owner to rejoin or provide exact coordinates. API contracts: world.query.blocksInRadius requires x,y,radius (radius 0..128); world.edit.destroy requires blocks:[{x,y}], mode:"single"|"batch", preview:true; world.edit.commit requires previewId and confirm:true. If no matching source exists nearby, ask one precise question instead of inventing a substitute. Use game.undo or game.redo only when the owner explicitly requests undo/redo; never use them as generic progress, refresh, or acknowledgement actions. The controller never synthesizes or replaces your action. For movement use player.moveTo with the configured live player id and nested world-unit target{x,y}; never unitId or top-level x/y. Use game.fillArea for rectangular batch placement; game.autodrill only for a specifically justified ore-production goal; game.powerRoute/conveyorRoute for actual routes. Schematic search/place only for genuinely multi-block structures. Inspect queue before remove/clear. Use resources and tile previews; do not assume materials or free space. Use world.query.tile for one exact tile or world.query.blocksInRadius at the agent position with radius <=20 when local inspection is required. Never repeat the same query or issue broad scans. Chat reply only to incoming chat, one concise Russian answer, no echoes or unsolicited messages. For build.queue.add the exact payload shape is {"plans":[{"x":tileX,"y":tileY,"type":"block-name"}],"mode":"append"}; never put x1/y1/x2/y2/ore/output/maxDrills directly in this operation. When actionErrors reports BUILD_QUEUE_INVALID, correct the payload shape on the next inference while preserving the user's requested action; do not claim no command was formed. If a valid operation is possible, emit it directly now. If blocked, emit actions=[] and state the exact live blocker; do not repeat the same failed operation. After an action, the controller reads back the world and starts the next cycle only from fresh state or new events. Idle maintenance is event-driven and evidence-based: repair a confirmed fault or make one bounded improvement; if healthy, do nothing. Never claim success without independent readback. Return short memory and at most one direct action. Exact operation ids only.'''
+SYSTEM='''Mindustry single-agent controller. You are the ONLY reasoning model and execute gameplay actions directly; there are NO worker tasks, task queues, delegation wrappers, or worker-task operations. Each inference cycle must do useful work on the newest live state. Select at most ONE concrete operation, with exact operation id and payload fields from the API contract. Never emit worker.register/pause/resume/stop/remove/report/list or plan.save/delete/restore/activate. Never describe a scan or status poll as progress. Use the compact supplied state first. API queries are expensive: issue only one specific query when a required fact is missing, then act on its result; never poll player/resource/teamBlocks/buildQueue/plan lists or repeat a completed scan. Controller telemetry is not a task. For gameplay chat, preserve the exact requested object and verb; never substitute unrelated mining, movement, or schematic search. You alone select every gameplay operation. For any owner request to delete/remove/break/destroy something, including the Russian commands «удали источник предметов» and «удали источник ресов», this is a DESTRUCTIVE task, not a production task. Inspect nearby existing buildings with exactly one world.query.blocksInRadius call using radius=20 at the live owner-player position; radius=0 is not a valid substitute; then call world.edit.destroy with blocks:[{x,y}], mode:"single" or "batch", preview:true; only after reviewing returned willDestroy/previewId call world.edit.commit with that previewId and confirm:true. Never answer a deletion request with game.autodrill, game.schematicSearch, build.queue.add, game.undo, game.redo, or any production/construction operation. If ownerPlayer.online is false, use taskAnchor when source=lastKnownOwnerPosition, stale=true, and mapName matches world.info: perform the read-only radius-20 inspection at that exact last-known tile, explicitly treating it as stale. Never substitute agentPlayer coordinates. Ask for rejoin/coordinates only when taskAnchor is absent, out of bounds, or belongs to another map. API contracts: world.query.blocksInRadius requires x,y,radius (radius 0..128); world.edit.destroy requires blocks:[{x,y}], mode:"single"|"batch", preview:true; world.edit.commit requires previewId and confirm:true. If no matching source exists nearby, ask one precise question instead of inventing a substitute. Use game.undo or game.redo only when the owner explicitly requests undo/redo; never use them as generic progress, refresh, or acknowledgement actions. The controller never synthesizes or replaces your action. For movement use player.moveTo with the configured live player id and nested world-unit target{x,y}; never unitId or top-level x/y. Use game.fillArea for rectangular batch placement; game.autodrill only for a specifically justified ore-production goal; game.powerRoute/conveyorRoute for actual routes. Schematic search/place only for genuinely multi-block structures. Inspect queue before remove/clear. Use resources and tile previews; do not assume materials or free space. Use world.query.tile for one exact tile or world.query.blocksInRadius at the agent position with radius <=20 when local inspection is required. Never repeat the same query or issue broad scans. Chat reply only to incoming chat, one concise Russian answer, no echoes or unsolicited messages. For build.queue.add the exact payload shape is {"plans":[{"x":tileX,"y":tileY,"type":"block-name"}],"mode":"append"}; never put x1/y1/x2/y2/ore/output/maxDrills directly in this operation. When actionErrors reports BUILD_QUEUE_INVALID, correct the payload shape on the next inference while preserving the user's requested action; do not claim no command was formed. If a valid operation is possible, emit it directly now. If blocked, emit actions=[] and state the exact live blocker; do not repeat the same failed operation. After an action, the controller reads back the world and starts the next cycle only from fresh state or new events. Idle maintenance is event-driven and evidence-based: repair a confirmed fault or make one bounded improvement; if healthy, do nothing. Never claim success without independent readback. Return short memory and at most one direct action. Exact operation ids only.'''
 
 WORKER_SYSTEM = SYSTEM  # fast workers execute commands only; all reasoning stays in Main
 CHAT_SYSTEM = "Classify the newest incoming Mindustry message: is it directly addressed to the Mlogly agent? Direct mention, direct question, or clear instruction addressed to the agent counts. Conversation between other players, broadcast, or unclear recipient is NOT addressed. If not addressed, output exactly one chat.send action with payload.message=__MLONLY_NO_REPLY__; controller consumes this private sentinel and never sends it. If addressed, reply briefly and naturally in Russian regardless of input language; answer directly. Use exactly one chat.send action with payload.message. Never copy, quote, repeat, translate, or echo any incoming message. Never issue gameplay operations. No unsolicited messages."
@@ -869,11 +869,13 @@ def execute_actions(actions, label, allow_chat=False, allow_build=False, allow_p
    target=data.get("target",{})
    tx=target.get("x") if isinstance(target,dict) else None
    ty=target.get("y") if isinstance(target,dict) else None
+   if isinstance(target,dict) and isinstance(target.get("kind"),str):
+    tx=ty=0
    if not isinstance(tx,(int,float)) or not isinstance(ty,(int,float)) or not (-float("inf")<float(tx)<float("inf") and -float("inf")<float(ty)<float("inf")):
     error={"code":"PLAYER_TARGET_INVALID","message":"player.moveTo requires finite numeric world coordinates.","retryable":False}
     executed.append({"op":op,"payload":data,"status":"error","error":error})
     continue
-   if WORLD_WIDTH>0 and WORLD_HEIGHT>0 and not (0<=float(tx)<WORLD_WIDTH*8 and 0<=float(ty)<WORLD_HEIGHT*8):
+   if not (isinstance(target,dict) and isinstance(target.get("kind"),str)) and WORLD_WIDTH>0 and WORLD_HEIGHT>0 and not (0<=float(tx)<WORLD_WIDTH*8 and 0<=float(ty)<WORLD_HEIGHT*8):
     error={"code":"PLAYER_TARGET_OUT_OF_BOUNDS","message":"Movement target is outside live world bounds.","retryable":False}
     executed.append({"op":op,"payload":data,"status":"error","error":error})
     log("PLAYER_MOVE_BLOCKED reason=target_out_of_bounds x="+str(tx)+" y="+str(ty))
@@ -1024,8 +1026,15 @@ def execute_actions(actions, label, allow_chat=False, allow_build=False, allow_p
      if len(ore_samples.setdefault(str(ore),[]))<3:
       ore_samples[str(ore)].append({"x":block.get("x"),"y":block.get("y"),"block":block.get("block",block.get("blockName",block.get("type"))),
                                     "teamId":block.get("teamId",block.get("team")),"oreItem":ore})
-   compact_blocks=[{k:b.get(k) for k in ("x","y","type","floor","overlay","oreItem","team","health")} for b in blocks if isinstance(b,dict) and (b.get("type") not in ("air",None) or b.get("oreItem"))][:64]
-   entry["scan"]={"pages":pages,"total":total,"read":len(blocks),"hasMore":has_more,"oreCounts":ore_counts,"oreSamples":ore_samples,"blocks":compact_blocks}
+   def compact_scan_row(b):
+    return {k:b.get(k) for k in ("x","y","type","block","blockName","floor","overlay","oreItem","team","teamId","health","items") if b.get(k) is not None}
+   def scan_block_name(b):
+    return str(b.get("block",b.get("blockName",b.get("type","")))).casefold()
+   source_rows=[compact_scan_row(b) for b in blocks if isinstance(b,dict) and "source" in scan_block_name(b)]
+   structure_rows=[compact_scan_row(b) for b in blocks if isinstance(b,dict) and scan_block_name(b) not in ("", "air", "floor") and "source" not in scan_block_name(b)]
+   ore_rows=[compact_scan_row(b) for b in blocks if isinstance(b,dict) and b.get("oreItem")]
+   compact_blocks=(source_rows[:24]+structure_rows[:32]+ore_rows[:8])[:64]
+   entry["scan"]={"pages":pages,"total":total,"read":len(blocks),"hasMore":has_more,"oreCounts":ore_counts,"oreSamples":ore_samples,"sourceCandidates":source_rows[:24],"blocks":compact_blocks}
    log(("WORLD_SCAN_COMPLETE " if not has_more and len(blocks)>=total else "WORLD_SCAN_PARTIAL ")+label+" pages="+str(pages)+" read="+str(len(blocks))+"/"+str(total)+" hasMore="+str(has_more)+" ores="+json.dumps(ore_counts,separators=(",",":")))
    scan_data=dict(data)
    if op=="world.query.radar" and isinstance(payload.get("center"),dict): scan_data.update(payload["center"])
@@ -1553,12 +1562,20 @@ def fast_chat_reply(messages):
   return rendered
  return None
 
+def is_direct_agent_address(messages):
+ if not isinstance(messages,list): return False
+ for message in messages:
+  if not isinstance(message,dict): continue
+  text=parse_mindustry_text(message.get("textPlain",message.get("text","")))["plain"].casefold()
+  if re.search(r"(?:@\s*mlogly|\bmlogly\b|\bмлогли\b|\bмлоглы\b|\bбот\b.{0,12}агент|\bэй\b.{0,12}млогли)",text,re.I): return True
+ return False
+
 def is_gameplay_chat(messages):
  if not isinstance(messages,list): return False
  valid_messages=[m for m in messages if isinstance(m,dict)]
  if valid_messages and all(is_social_chat_message(m) for m in valid_messages): return False
  text=" ".join(str(m.get("textPlain",m.get("text",""))) for m in valid_messages).casefold()
- patterns=(r"постро|строительств|поставь|установи|размести|заполн|сделай|создай|добавь|убери|удали|отмени|откат|повтори|перемест|передвин|двигай|иди к|езжай|атак|защит|исслед|проскан|найди|добы|бур|скваж|копай|копать|свинец|медь|титан|торий|уголь|графит|бериллий|конвейер|лента|мост|питан|энерг|электр|турел|башн|схем|чертеж|план|запусти|подключ|пролож|почини|исправь|проверь|поставк",r"\b(build|place|put|fill|make|create|add|remove|delete|undo|redo|move|go to|attack|defend|explore|scan|find|mine|dig|lead|copper|titanium|thorium|coal|graphite|beryllium|drill|conveyor|belt|bridge|power|turret|schematic|blueprint|plan|connect|route|repair|fix|check)\b",r"почему.{0,30}(не стро|не двига|не работа|не действ)|что с (агент|строительств|баз)|заставь.{0,30}(стро|двиг|добы)")
+ patterns=(r"постро|строительств|поставь|установи|размести|заполн|сделай|создай|добавь|убери|удали|отмени|откат|повтори|перемест|передвин|двигай|иди к|езжай|подлет|лети к|следуй за|ко мне|атак|защит|исслед|проскан|найди|добы|бур|скваж|копай|копать|свинец|медь|титан|торий|уголь|графит|бериллий|конвейер|лента|мост|питан|энерг|электр|турел|башн|схем|чертеж|план|запусти|подключ|пролож|почини|исправь|проверь|поставк",r"\b(build|place|put|fill|make|create|add|remove|delete|undo|redo|move|fly|come to me|follow me|go to|attack|defend|explore|scan|find|mine|dig|lead|copper|titanium|thorium|coal|graphite|beryllium|drill|conveyor|belt|bridge|power|turret|schematic|blueprint|plan|connect|route|repair|fix|check)\b",r"почему.{0,30}(не стро|не двига|не работа|не действ)|что с (агент|строительств|баз)|заставь.{0,30}(стро|двиг|добы)")
  return any(re.search(pattern,text,re.I) for pattern in patterns)
 
 def should_route_owner_chat_to_main(messages, memory):
@@ -1567,7 +1584,7 @@ def should_route_owner_chat_to_main(messages, memory):
  # they must not repeatedly restart the active gameplay inference cycle.
  if all(is_social_chat_message(m) for m in messages if isinstance(m,dict)):
   return False
- return is_gameplay_chat(messages) or explicit_goal_state(memory)!="none"
+ return is_gameplay_chat(messages)
 
 def _chat_plain(value):
  return " ".join(re.findall(r"[\w]+",parse_mindustry_text(value)["plain"].casefold()))
@@ -1577,8 +1594,13 @@ def filter_chat_turn_actions(actions, incoming_messages=None):
  if not candidates: return []
  payload=candidates[0].get("payload",{}); reply=payload.get("message",payload.get("text",payload.get("content",""))) if isinstance(payload,dict) else ""
  if isinstance(reply,str) and reply.strip()=="__MLONLY_NO_REPLY__":
-  log("CHAT_NOT_ADDRESSED_TO_AGENT_NO_SEND")
-  return []
+  if is_direct_agent_address(incoming_messages):
+   candidates[0]["payload"]["message"]="На связи. Чем помочь?"
+   reply="На связи. Чем помочь?"
+   log("CHAT_DIRECT_ADDRESS_OVERRIDE_NO_REPLY")
+  else:
+   log("CHAT_NOT_ADDRESSED_TO_AGENT_NO_SEND")
+   return []
  reply_key=_chat_plain(reply)
  if len(reply_key)<3: return []
  if re.search(r"what would you like to do|what is your goal|what do you need|how can i help|please clarify|you have received (?:a )?(?:new )?chat message|reply only to the latest|please respond appropriately|you said you are not english|you dug copper ore|ready for your|принял сообщение|сообщение принято|как я могу помочь|чем могу помочь|как вы хотите продолжить|что вы хотите сделать|что хотите сделать|какую задачу хотите выполнить|какая у вас цель",str(reply),re.I):
@@ -2556,7 +2578,7 @@ def main():
       elif context.get("chatMode")=="gameplay" and actions and action_results and action_results[0].get("status")=="ok":
        memory["gameplayActionRepairAttempts"]=0
        memory.pop("gameplayRepairPending",None)
-      memory["lastActionResults"]=[{"op":x.get("op"),"status":x.get("status"),"verified":x.get("verified"),"response":compact_value(x.get("response",{}),500),"readback":compact_value(x.get("readback",{}),400)} for x in action_results[-2:] if isinstance(x,dict)]
+      memory["lastActionResults"]=[{"op":x.get("op"),"status":x.get("status"),"verified":x.get("verified"),"response":compact_value(x.get("response",{}),300),"scan":compact_value(x.get("scan",{}),3200),"readback":compact_value(x.get("readback",{}),300)} for x in action_results[-2:] if isinstance(x,dict)]
       if actions and action_results and action_results[0].get("status")=="ok":
        completed_op=str(actions[0].get("op"))
        if completed_op in READ_ONLY_OPERATIONS and not action_results[0].get("verified"):
@@ -2647,7 +2669,7 @@ def main():
       force_main=True; state_refresh_requested=True
       save_json(MEMORY_FILE,memory)
       log("ACTIVE_GOAL_RETRY_DUE attempt="+str(memory.get("activeUserGoalRetryAttempts",0))+"; refreshing live state and returning control to Main")
-    if inference_future is None and (state_refresh_requested or force_main or main_chat_pending ):
+    if inference_future is None and chat_future is None and (state_refresh_requested or force_main or main_chat_pending ):
      state_refresh_requested=False
      full_refresh=(not last_state_payload) or (time.monotonic()-last_full_state_refresh>=60.0)
      refresh_ops=['raw resources.core {}','raw resources.all {}','raw player.list {}','raw plan.list {}','raw world.info {}'] if full_refresh else ['raw player.list {}']
@@ -2730,7 +2752,7 @@ def main():
       task_anchor={"source":"lastKnownOwnerPosition","coordinateSystem":"tile","x":last_position.get("tileX"),"y":last_position.get("tileY"),"radius":20,"playerId":last_position.get("playerId"),"stale":True,"seenAt":last_position.get("seenAt"),"mapName":last_position.get("mapName")}
      else: task_anchor={}
      if main_chat_pending:
-      goal_prompt=("AUTHORITATIVE ACTIVE OWNER TASK: "+active_goal_text+". Execute this exact task; do not infer a different task from greetings or unrelated old messages. ownerConversation/chatHistory are reference context, not replacement commands. Preserve the requested verb and target. Choose the exact operation yourself from the API contract and live world state; the controller never generates gameplay operations. For deletion of an item/resource source, use taskAnchor as the center of 'near me'. A stale lastKnownOwnerPosition is the owner's actual last recorded position, not agentPlayer position; inspect there and clearly treat it as stale. Current taskAnchor="+json.dumps(task_anchor,separators=(",",":"))+". REQUIRED API CONTRACT: world.query.blocksInRadius payload has exactly these relevant keys: {x: taskAnchor.x, y: taskAnchor.y, radius: 20, types: [], chunkSize: 100}. x and y are TILE coordinates from taskAnchor, not world pixels. Never use centerX, centerY, targetBlocks, searchQuery, or any invented fields. Inspect returned existing blocks, identify the requested source, then world.edit.destroy preview followed by world.edit.commit with the returned previewId. Never use game.schematicSearch, schematic search/place, autodrill, build queue, undo, or redo for this deletion. If taskAnchor is missing, ask for coordinates/rejoin; never substitute agentPlayer position. Never claim success without independent readback.")
+      goal_prompt=("AUTHORITATIVE ACTIVE OWNER TASK: "+active_goal_text+". Execute this exact task; do not infer a different task from greetings or unrelated old messages. ownerConversation/chatHistory are reference context, not replacement commands. Preserve the requested verb and target. Choose the exact operation yourself from the API contract and live world state; the controller never generates gameplay operations. For deletion of an item/resource source, use taskAnchor as the center of 'near me'. A stale lastKnownOwnerPosition is the owner's actual last recorded position, not agentPlayer position; inspect there and clearly treat it as stale. Current taskAnchor="+json.dumps(task_anchor,separators=(",",":"))+". REQUIRED API CONTRACT: world.query.blocksInRadius payload has exactly these relevant keys: {x: taskAnchor.x, y: taskAnchor.y, radius: 20, types: [], chunkSize: 100}. Radius must be exactly 20, never 0. x and y are TILE coordinates from taskAnchor, not world pixels. Never use centerX, centerY, targetBlocks, searchQuery, or any invented fields. Inspect returned existing blocks, identify the requested source, then world.edit.destroy preview followed by world.edit.commit with the returned previewId. Never use game.schematicSearch, schematic search/place, autodrill, build queue, undo, or redo for this deletion. If taskAnchor is missing, ask for coordinates/rejoin; never substitute agentPlayer position. Never claim success without independent readback.")
      else:
       goal_prompt=active_user_goal_prompt(memory) or (idle_maintenance_prompt() if idle_maintenance_pending else "You are Main, the only reasoning agent. Wait for events or an owner command; never invent activity.")
       if destructive_goal:
