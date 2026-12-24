@@ -50,6 +50,9 @@ class AgentOperationSchemaCatalogTest {
         assertTrue(valid("world.edit.commit", Map.of("previewId", "preview-1", "confirm", true)));
         assertFalse(valid("world.edit.commit", Map.of("previewId", "preview-1", "confirm", false)));
         assertTrue(valid("world.edit.destroy", Map.of("blocks", List.of(Map.of("x", 1, "y", 2)), "mode", "batch", "preview", true)));
+        assertTrue(valid("world.edit.destroy", Map.of("rect", Map.of("x1", 1, "y1", 2, "x2", 12, "y2", 8), "preview", true)));
+        assertTrue(valid("world.edit.destroy", Map.of("line", Map.of("x1", 1, "y1", 2, "x2", 12, "y2", 8), "preview", true)));
+        assertTrue(valid("world.edit.destroy", Map.of("blocks", List.of(Map.of("x", 1, "y", 2)), "preview", true)));
         assertTrue(valid("world.edit.modify", Map.of("blocks", List.of(Map.of("x", 1, "y", 2, "rotation", 1)), "preview", true)));
         assertTrue(valid("world.edit.selectionInfo", Map.of("selectionId", "selection-1", "limit", 50)));
         assertTrue(valid("config.set", Map.of("x", 1, "y", 2, "config", "copper")));

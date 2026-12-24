@@ -3,11 +3,11 @@
 import json, os, pathlib, subprocess, time, threading, urllib.request, urllib.error, uuid, sys, re, difflib, concurrent.futures, math
 ROOT=pathlib.Path.home()/".local/share/Mindustry/mods/mlogly-agent"
 LOG=ROOT/"ai-controller.log"; TRACE_FILE=ROOT/"ai-agent-trace.jsonl"; MODEL_SESSIONS_FILE=ROOT/"model-chat-sessions.json"; MODEL_SESSIONS_LOCK=threading.RLock(); MODEL_SESSIONS={}; STOP=ROOT/"ai-controller.stop"; PID=ROOT/"ai-controller.pid"; MEMORY_FILE=ROOT/"ai-memory.json"; SNAPSHOT_FILE=ROOT/"snapshot-cursor.json"; FEEDBACK_FILE=ROOT/"action-feedback.json"; FEEDBACK_LOCK=threading.RLock()
-MODEL=os.getenv("MLOGLY_MODEL","lfm2.5:latest"); CHAT_MODEL=os.getenv("MLOGLY_CHAT_MODEL","lfm2.5:latest"); MAIN_THINK=os.getenv("MLOGLY_MAIN_THINK","true").casefold() not in ("0","false","no","off"); CHAT_THINK=False; OLLAMA=os.getenv("OLLAMA_HOST","http://127.0.0.1:11435")
+MODEL=os.getenv("MLOGLY_MODEL","lfm2.5:latest"); CHAT_MODEL=os.getenv("MLOGLY_CHAT_MODEL","LiquidAI/lfm2.5-2.6b:latest"); MAIN_THINK=os.getenv("MLOGLY_MAIN_THINK","false").casefold() not in ("0","false","no","off"); CHAT_THINK=False; OLLAMA=os.getenv("OLLAMA_HOST","http://127.0.0.1:11435")
 WORKERS_ENABLED=False  # Gameplay is a single direct-action loop; worker task orchestration is disabled.
-MAIN_NUM_PREDICT=max(768,int(os.getenv("MLOGLY_MAIN_NUM_PREDICT","1024")))  # Keep enough output budget for concise reasoning and one action JSON.
+MAIN_NUM_PREDICT=max(256,int(os.getenv("MLOGLY_MAIN_NUM_PREDICT","384")))  # Keep enough output budget for concise reasoning and one action JSON.
 MODEL_NUM_CTX=max(2048,int(os.getenv("MLOGLY_NUM_CTX","3072")))
-CHAT_NUM_CTX=max(4096,int(os.getenv("MLOGLY_CHAT_NUM_CTX","4096")))
+CHAT_NUM_CTX=max(1024,int(os.getenv("MLOGLY_CHAT_NUM_CTX","2048")))
 MAIN_CONTEXT_CHARS=max(1800,int(os.getenv("MLOGLY_CONTEXT_CHARS","2400")))
 CHAT_CONTEXT_CHARS=max(1600,int(os.getenv("MLOGLY_CHAT_CONTEXT_CHARS","2000")))
 WORKER_CAPABILITIES={"fast-command":"one-shot command selected by Main", "surge-production":"deterministic common-ore production", "explore":"player exploration movement", "defense-perimeter":"player defense patrol"}
@@ -30,7 +30,7 @@ WORLD_WIDTH=0; WORLD_HEIGHT=0
 SYSTEM='''Mindustry single-agent controller. You are the ONLY reasoning model and execute gameplay actions directly; there are NO worker tasks, task queues, delegation wrappers, or worker-task operations. Each inference cycle must do useful work on the newest live state. Select at most ONE concrete operation, with exact operation id and payload fields from the API contract. Never emit worker.register/pause/resume/stop/remove/report/list or plan.save/delete/restore/activate. Never describe a scan or status poll as progress. Use the compact supplied state first. API queries are expensive: issue only one specific query when a required fact is missing, then act on its result; never poll player/resource/teamBlocks/buildQueue/plan lists or repeat a completed scan. Controller telemetry is not a task. For gameplay chat, preserve the exact requested object and verb; never substitute unrelated mining, movement, or schematic search. You alone select every gameplay operation. For any player request to delete/remove/break/destroy blocks in an area or line, use the selection API: world.edit.select payload MUST be {mode:"rect",start:{x:x1,y:y1},end:{x:x2,y:y2}} for an inclusive rectangle, or {mode:"line",start:{x:x1,y:y1},end:{x:x2,y:y2}} for a Bresenham line; all coordinates are tile coordinates. The API selects only existing buildings and returns selectionId/count/bounds. Then call world.edit.selectionDelete with selectionId to create a destruction preview; inspect willDestroy/previewId and only then call world.edit.commit with previewId and confirm:true. Selection deletion is preview-only until commit. For deleting a particular object near the player who sent the current request, resolve that sender from the current chat message and inspect near that player's live position; do not use a privileged or configured identity. The controller never synthesizes or replaces your action. For movement use player.moveTo with the configured live player id and nested world-unit target{x,y}; never unitId or top-level x/y. Use game.fillArea for rectangular batch placement; game.autodrill only for a specifically justified ore-production goal; game.powerRoute/conveyorRoute for actual routes. Schematic search/place only for genuinely multi-block structures. Inspect queue before remove/clear. Use resources and tile previews; do not assume materials or free space. Use world.query.tile for one exact tile or world.query.blocksInRadius at the agent position with radius <=20 when local inspection is required. Never repeat the same query or issue broad scans. Chat reply only to incoming chat, one concise Russian answer, no echoes or unsolicited messages. For build.queue.add the exact payload shape is {"plans":[{"x":tileX,"y":tileY,"type":"block-name"}],"mode":"append"}; never put x1/y1/x2/y2/ore/output/maxDrills directly in this operation. When actionErrors reports BUILD_QUEUE_INVALID, correct the payload shape on the next inference while preserving the user's requested action; do not claim no command was formed. If a valid operation is possible, emit it directly now. If blocked, emit actions=[] and state the exact live blocker; do not repeat the same failed operation. After an action, the controller reads back the world and starts the next cycle only from fresh state or new events. Idle maintenance is event-driven and evidence-based: repair a confirmed fault or make one bounded improvement; if healthy, do nothing. Never claim success without independent readback. Return short memory and at most one direct action. Exact operation ids only.'''
 
 WORKER_SYSTEM = SYSTEM  # fast workers execute commands only; all reasoning stays in Main
-CHAT_SYSTEM = "Classify the newest incoming Mindustry message: is it addressed to the Mali/Mlogly agent? The agent nicknames are Mali (Мали) and Mlogly (Млогли). EVERY incoming chat message is presumed addressed to this agent by default, regardless of sender name or whether a nickname is present. A direct nickname mention such as 'mali, ответь', 'Мали, ты тут?', or any direct question/instruction ALWAYS counts as addressed. Silence is allowed ONLY when the message explicitly @mentions another player as its sole recipient and contains no Mali/Mlogly mention or other request to this agent. If that strict condition is met, output exactly one chat.send action with payload.message=__MLONLY_NO_REPLY__. Otherwise ALWAYS answer the message itself briefly and naturally in Russian, including implicit questions, statements requesting help, corrections, and ambiguous messages. Never choose silence because the sender name differs from the configured requester or because the nickname was omitted. Use exactly one chat.send action with payload.message. Never copy, quote, repeat, translate, or echo any incoming message. Never issue gameplay operations. No unsolicited messages."
+CHAT_SYSTEM = "You are Mali, the conversational chat model for a Mindustry agent. Every incoming message is addressed to you by default, regardless of sender name. Read the newest message and answer its actual question or request briefly and naturally in Russian. Use recent chat history only for conversational continuity. Never echo or translate the message. Never invent gameplay actions, API operations, tool calls, or status reports. Silence only when the message explicitly @mentions another player as its sole recipient and contains no request to Mali/Mlogly; in that case output exactly __MLONLY_NO_REPLY__. Otherwise output only the reply text, with no JSON, no markdown, and no analysis."
 SYSTEM += "\nExact operations: " + ", ".join(sorted(MODEL_ALLOWED))
 
 OUTPUT_SCHEMA={
@@ -396,8 +396,25 @@ def remember_model_session(channel,user,assistant):
    tmp=MODEL_SESSIONS_FILE.with_suffix(".tmp"); tmp.write_text(json.dumps(MODEL_SESSIONS,ensure_ascii=False)); tmp.replace(MODEL_SESSIONS_FILE)
   except Exception: pass
 
+def plain_chat_response_actions(content):
+ text=str(content or "").strip()
+ if not text or text=="__MLONLY_NO_REPLY__": return []
+ if text.startswith("{"):
+  try:
+   parsed=json.loads(text)
+   if isinstance(parsed,dict):
+    text=str(parsed.get("message",parsed.get("reply",""))).strip()
+    if not text and isinstance(parsed.get("actions"),list):
+     rows=[a for a in parsed["actions"] if isinstance(a,dict) and a.get("op")=="chat.send" and isinstance(a.get("payload"),dict)]
+     if rows: text=str(rows[0]["payload"].get("message","")).strip()
+  except Exception:
+   text=""
+ if not text: text="На связи. Слушаю."
+ return [{"op":"chat.send","payload":{"message":text[:400]}}]
+
+
 def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
- request_model=model or MODEL
+ request_model=model or (CHAT_MODEL if isinstance(context,dict) and context.get("chatMode")=="conversation" else MODEL)
  active=context.get("activeWorker",{}) if isinstance(context,dict) else {}
  if isinstance(active,dict) and active.get("id"):
   log("WORKER_INFERENCE_SUPPRESSED id="+str(active.get("id"))+" reason=single-agent-only")
@@ -436,7 +453,12 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
   messages=[{"role":"system","content":request_system}]+(model_session_messages(lane) if lane=="conversation" else [])+[{"role":"user","content":user_content}]
   log("MODEL_INPUT_BUDGET lane="+lane+" chars="+str(len(user_content))+" messages="+str(len(messages)))
   trace_agent("inference_start",lane,json.dumps({"input_chars":len(user_content),"messages":len(messages),"num_predict":effective_predict,"thinking":effective_think},ensure_ascii=False))
-  body=json.dumps({"model":request_model,"stream":True,"format":schema,"think":effective_think,"keep_alive":-1,"options":{"num_predict":effective_predict,"num_ctx":(CHAT_NUM_CTX if lane=="conversation" else MODEL_NUM_CTX),"num_gpu":999,"num_batch":128,"temperature":0.1},"messages":messages},ensure_ascii=False).encode()
+  options={"num_predict":effective_predict,"num_ctx":(CHAT_NUM_CTX if lane=="conversation" else MODEL_NUM_CTX),"num_gpu":(0 if lane=="conversation" else 999),"num_batch":64 if lane=="conversation" else 128,"temperature":0.1}
+  if lane=="conversation": options["num_thread"]=4
+  else: options["num_thread"]=1
+  body_data={"model":request_model,"stream":True,"think":effective_think,"keep_alive":-1,"options":options,"messages":messages}
+  if schema is not None: body_data["format"]=schema
+  body=json.dumps(body_data,ensure_ascii=False).encode()
   req=urllib.request.Request(OLLAMA+"/api/chat",data=body,headers={"Content-Type":"application/json"})
   if request_context.get("chat"):
    received=[float(m.get("_controllerReceivedMonotonic",time.monotonic())) for m in request_context.get("chat",[]) if isinstance(m,dict)]
@@ -513,6 +535,15 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
  safe_budget=max(4000, context_budget-len(system))
  safe_context=bounded_context(context, budget=safe_budget)
  log("INFERENCE_CONTEXT worker="+str((context.get("activeWorker") or {}).get("id", "main"))+" approx_tokens="+str((len(system)+len(json.dumps(safe_context,ensure_ascii=False)) + 3)//4))
+ if context.get("chatMode")=="conversation":
+  content=request_chat(safe_context,system,None,use_think=False,predict_override=min(int(num_predict),128),allow_reasoning_finalize=False)
+  reply=str(content or "").strip()
+  actions=plain_chat_response_actions(reply)
+  if not actions and reply=="__MLONLY_NO_REPLY__":
+   actions=[{"op":"chat.send","payload":{"message":"__MLONLY_NO_REPLY__"}}]
+  trace_agent("model_output","conversation",reply)
+  log("CHAT_PLAIN_RESPONSE chars="+str(len(reply))+" model="+request_model)
+  return {"memory":reply[:180],"actions":actions,"workerReports":[]}
  try:
   content=request_chat(safe_context,system,OUTPUT_SCHEMA)
  except RuntimeError as first_error:
@@ -1511,15 +1542,44 @@ def is_destructive_goal(value):
  text=parse_mindustry_text(value)["plain"].casefold()
  return bool(re.search(r"удал|убери|снес|разруш|сломай|уничтож|\b(delete|remove|destroy|demolish|break)\b",text,re.I))
 
-def requester_relative_goal_requires_live_player(memory):
+def current_gameplay_message(memory, pending_messages=None):
+ pending=pending_messages if isinstance(pending_messages,list) else []
+ if pending: return pending[0] if isinstance(pending[0],dict) else {}
+ history=memory.get("recentGameplayChat",[]) if isinstance(memory,dict) else []
+ return next((row for row in reversed(history) if isinstance(row,dict)),{})
+
+def gameplay_chat_context(memory, pending_messages=None, limit=8):
+ history=memory.get("recentGameplayChat",[]) if isinstance(memory,dict) else []
+ rows=list(history) if isinstance(history,list) else []
+ rows.extend(pending_messages if isinstance(pending_messages,list) else [])
+ unique=[]; seen=set()
+ for row in rows:
+  if not isinstance(row,dict): continue
+  key=str(row.get("id") or row.get("sequence") or (row.get("playerId"),row.get("textPlain",row.get("text",""))))
+  if key in seen: continue
+  seen.add(key); unique.append(row)
+ return unique[-max(1,int(limit)):]
+
+def requester_last_seen_position(memory, player_id):
+ if player_id is None or not isinstance(memory,dict): return None
+ positions=memory.get("requesterPlayerLastSeenPositions",{})
+ if not isinstance(positions,dict): return None
+ value=positions.get(str(player_id))
+ return value if isinstance(value,dict) else None
+
+def requester_relative_goal_requires_live_player(memory, pending_messages=None):
  if not isinstance(memory,dict): return False
+ pending=pending_messages if isinstance(pending_messages,list) else []
+ message=current_gameplay_message(memory,pending)
  goal=memory.get("activeUserGoal") if isinstance(memory.get("activeUserGoal"),dict) else {}
- if not is_destructive_goal(goal): return False
+ goal_text=str(goal.get("text","")).strip()
+ if goal_text and not is_destructive_goal(goal_text): return False
+ history=memory.get("recentGameplayChat",[]) if isinstance(memory.get("recentGameplayChat",[]),list) else []
+ text=" ".join([goal_text]+[str(x.get("textPlain",x.get("text",""))) for x in history[-8:] if isinstance(x,dict)]+[str(x.get("textPlain",x.get("text",""))) for x in pending if isinstance(x,dict)])
+ if not text and isinstance(message,dict): text=str(message.get("textPlain",message.get("text","")))
+ if not is_destructive_goal(text): return False
  if memory.get("requesterRelativeTaskConfirmed") is True: return True
- history=memory.get("recentRequesterChat",[])
- if not isinstance(history,list): return False
- location_pattern=r"(?:рядом\s+(?:со\s+)?(?:мной|мне|мней)|near\s+me|next\s+to\s+me|by\s+me)"
- return any(isinstance(row,dict) and re.search(location_pattern,parse_mindustry_text(row.get("textPlain",row.get("text","")))["plain"],re.I) for row in history)
+ return bool(re.search(r"(?:рядом\s+(?:со\s+)?(?:мной|мне|мней)|near\s+me|next\s+to\s+me|by\s+me)",parse_mindustry_text(text)["plain"],re.I))
 
 def clear_unrelated_gameplay_repair(memory):
  if not isinstance(memory,dict): return False
@@ -2297,6 +2357,19 @@ def main():
  ROOT.mkdir(parents=True,exist_ok=True); STOP.unlink(missing_ok=True); PID.write_text(str(os.getpid()))
  # Bounds are never restored from stale feedback: validate coordinates against the live world tile API.
  last_snapshot=0; last_state=0; last_full_state_refresh=0.0; last_build_readback=0; last_team_blocks_at=0.0; last_team_blocks=[]; last_team_block_state={}; last_team_block_alerts=[]; enemy_alert_until=0.0; last_state_payload={}; failures=0; inference_executor=concurrent.futures.ThreadPoolExecutor(max_workers=1,thread_name_prefix="mlogly-main"); inference_future=None; chat_executor=concurrent.futures.ThreadPoolExecutor(max_workers=1,thread_name_prefix="mlogly-chat-fast"); chat_future=None; last_idle_maintenance_at=0.0; idle_maintenance_pending=False; chat_pending=[]; chat_batch=[]; main_chat_pending=[]; main_chat_batch=[]; chat_submitted_at=0.0; CHAT_SEEN.clear(); CHAT_REPLY_SEEN.clear(); pending_context=None; force_main=False; initial_inference_pending=False; state_refresh_requested=True; memory=load_json(MEMORY_FILE,{"summary":"Fresh start","openTasks":[],"nextStep":"Wait for an explicit task","recentEvents":[],"pendingEvents":[],"turn":0}); recover_pending_chat(memory)
+ for legacy_key in list(memory):
+  if str(legacy_key).casefold().startswith("owner") or legacy_key=="recentOwnerChat":
+   memory.pop(legacy_key,None)
+ memory.pop("requesterPlayerLastSeenPosition",None)
+ memory["activeUserGoal"]={}
+ memory["activeUserGoalReplayPending"]=False
+ memory["recentGameplayChat"]=[]
+ memory["recentConversationChat"]=[]
+ memory["pendingEvents"]=[]
+ with MODEL_SESSIONS_LOCK:
+  MODEL_SESSIONS["conversation"]=[]
+ save_json(MODEL_SESSIONS_FILE,MODEL_SESSIONS)
+ memory["requesterRelativeTaskConfirmed"]=False
  mark_out_of_bounds_goal(memory)
  if memory.get("gameplayRepairPromptRevision")!="20261224-delete-context-v3":
   memory["gameplayActionRepairAttempts"]=0
@@ -2346,20 +2419,6 @@ def main():
   log("CHAT_HISTORY_HYDRATED count="+str(len(memory["recentRequesterChat"])))
  except Exception as history_error:
   log("CHAT_HISTORY_HYDRATE_FAILED error="+type(history_error).__name__)
- social_goal_repair=repair_social_active_goal(memory)
- if social_goal_repair is not None:
-  if social_goal_repair=="cleared": log("SOCIAL_MESSAGE_REMOVED_FROM_ACTIVE_GOAL; no gameplay task remains in chat history")
-  else: log("GAMEPLAY_GOAL_RECOVERED_AFTER_SOCIAL_GOAL text="+social_goal_repair[:120])
- if not memory.get("activeUserGoal") and not (isinstance(memory.get("blockedGoal"),dict) and memory["blockedGoal"].get("status")=="BLOCKED"):
-  history=memory.get("recentRequesterChat",[]) if isinstance(memory.get("recentRequesterChat",[]),list) else []
-  previous=next((m for m in reversed(history) if isinstance(m,dict) and not is_social_chat_message(m) and is_gameplay_chat([m])),None)
-  if previous is None:
-   previous=next((m for m in reversed(previous_commands) if isinstance(m,dict) and not is_social_chat_message(m) and is_gameplay_chat([{"text":m.get("text","")} ])),None)
-  if previous:
-   previous_text=str(previous.get("textPlain",previous.get("text",""))).strip()
-   memory["activeUserGoal"]={"text":previous_text,"playerName":str(previous.get("playerNamePlain",previous.get("playerName",""))),"status":"pending","recoveredFromHistory":True}
-   memory["activeUserGoalReplayPending"]=True
-   log("GAMEPLAY_GOAL_RECOVERED_FROM_REQUESTER_HISTORY text="+previous_text[:120])
  if clear_unrelated_gameplay_repair(memory):
   log("GAMEPLAY_REPAIR_CONTEXT_DROPPED reason=operation_does_not_match_destructive_goal")
  save_json(MEMORY_FILE,memory); snapshot_cursor=load_json(SNAPSHOT_FILE,{}).get("snapshotId")
@@ -2465,10 +2524,16 @@ def main():
       log("CHAT_FASTPATH_HANDLED count="+str(len(new_feed_chat)))
      elif should_route_requester_chat_to_main(new_feed_chat,memory):
       main_chat_pending.extend(new_feed_chat); main_chat_pending=main_chat_pending[-8:]
+      memory["recentGameplayChat"]=gameplay_chat_context(memory,new_feed_chat,32)
+      latest_request=new_feed_chat[-1]
+      memory["activeUserGoal"]={"text":str(latest_request.get("textPlain",latest_request.get("text",""))),"playerId":latest_request.get("playerId"),"playerName":str(latest_request.get("playerNamePlain","")),"status":"pending"}
+      memory["activeUserGoalReplayPending"]=False
+      save_json(MEMORY_FILE,memory)
       state_refresh_requested=True; force_main=True
       log("CHAT_ROUTED_MAIN count="+str(len(new_feed_chat))+" reason=gameplay_command")
      else:
       chat_pending.extend(new_feed_chat); chat_pending=chat_pending[-8:]
+      memory["recentConversationChat"]=merge_requester_chat_history(memory.get("recentConversationChat",[]),[{k:m.get(k) for k in ("id","time","sequence","playerId","playerNamePlain","textPlain")} for m in new_feed_chat if isinstance(m,dict)],32)
       state_refresh_requested=True
       log("CHAT_RECEIVED source=event-feed count="+str(len(new_feed_chat))+" handoff=fast-chat-model")
     # Submit the fast chat request immediately; gameplay inference has its own executor.
@@ -2480,7 +2545,7 @@ def main():
      with watchdog_lock: watchdog_state["chat_started"]=chat_submitted_at
      cached_players=last_state_payload.get("player.list",{}).get("players",[]) if isinstance(last_state_payload.get("player.list",{}),dict) else []
      cached_cores=last_state_payload.get("resources.all",{}).get("cores",[]) if isinstance(last_state_payload.get("resources.all",{}),dict) else []
-     chat_context={"goal":"Every incoming chat message is presumed addressed to Mali by default, regardless of sender name or nickname omission. Silence only for an explicit @mention of another player as the sole recipient, with no Mali/Mlogly mention or request to this agent. Answer every other message, including implicit questions, corrections, and ambiguous requests. No echo.","chat":chat_batch,"chatHistory":memory.get("recentRequesterChat",[])[-4:] if isinstance(memory.get("recentRequesterChat",[]),list) else [],"chatMode":"conversation","modelChannel":"conversation"}
+     chat_context={"goal":"Every incoming chat message is presumed addressed to Mali by default, regardless of sender name or nickname omission. Silence only for an explicit @mention of another player as the sole recipient, with no Mali/Mlogly mention or request to this agent. Answer every other message, including implicit questions, corrections, and ambiguous requests. No echo.","chat":chat_batch,"chatHistory":memory.get("recentConversationChat",[])[-4:] if isinstance(memory.get("recentConversationChat",[]),list) else [],"chatMode":"conversation","modelChannel":"conversation"}
      chat_future=chat_executor.submit(infer,chat_context,CHAT_SYSTEM,128,CHAT_THINK,CHAT_MODEL)
      oldest=min((float(m.get("_controllerReceivedMonotonic",chat_submitted_at)) for m in chat_batch),default=chat_submitted_at)
      log("CHAT_MODEL_SUBMITTED count="+str(len(chat_batch))+" queue_age_ms="+str(round(max(0,chat_submitted_at-oldest)*1000))+" gameplay_busy="+str(inference_future is not None and not inference_future.done()))
@@ -2695,7 +2760,7 @@ def main():
       force_main=True; state_refresh_requested=True
       save_json(MEMORY_FILE,memory)
       log("ACTIVE_GOAL_RETRY_DUE attempt="+str(memory.get("activeUserGoalRetryAttempts",0))+"; refreshing live state and returning control to Main")
-    if inference_future is None and chat_future is None and (state_refresh_requested or force_main or main_chat_pending ):
+    if inference_future is None and (state_refresh_requested or force_main or main_chat_pending ):
      state_refresh_requested=False
      full_refresh=(not last_state_payload) or (time.monotonic()-last_full_state_refresh>=60.0)
      refresh_ops=['raw resources.core {}','raw resources.all {}','raw player.list {}','raw plan.list {}','raw world.info {}'] if full_refresh else ['raw player.list {}']
@@ -2714,24 +2779,6 @@ def main():
         save_json(MEMORY_FILE,memory)
      agent_present=any(is_agent_player(p) for p in last_state_payload.get("player.list",{}).get("players",[]))
      world_ready=agent_present and bool(last_state_payload.get("resources.all",{}).get("cores",[]))
-     if world_ready and memory.get("activeUserGoalReplayPending") and not main_chat_pending:
-      active_goal=memory.get("activeUserGoal",{}) if isinstance(memory.get("activeUserGoal"),dict) else {}
-      replay_text=str(active_goal.get("text","")).strip()
-      requester_relative=requester_relative_goal_requires_live_player(memory)
-      replay_players=last_state_payload.get("player.list",{}).get("players",[]) if isinstance(last_state_payload.get("player.list",{}),dict) else []
-      replay_requester_id=next((m.get("playerId") for m in reversed(memory.get("recentRequesterChat",[])) if isinstance(m,dict) and isinstance(m.get("playerId"),int)),None)
-      replay_requester=next((p for p in replay_players if isinstance(p,dict) and replay_requester_id is not None and p.get("id")==replay_requester_id),None)
-      last_requester_position=memory.get("requesterPlayerLastSeenPosition") if isinstance(memory.get("requesterPlayerLastSeenPosition"),dict) else None
-      has_last_requester_position=bool(last_requester_position and isinstance(last_requester_position.get("x"),(int,float)) and isinstance(last_requester_position.get("y"),(int,float)))
-      if requester_relative and replay_requester is None and not has_last_requester_position:
-       log("GAMEPLAY_GOAL_REPLAY_DEFERRED reason=requester_offline_without_last_position; waiting_for_requester_chat_or_rejoin")
-      elif replay_text:
-       replay_name=str(active_goal.get("playerName",""))
-       main_chat_pending.append({"playerName":replay_name,"playerNamePlain":parse_mindustry_text(replay_name)["plain"],"text":replay_text,"textPlain":parse_mindustry_text(replay_text)["plain"],"_controllerReceivedMonotonic":time.monotonic()})
-       memory["activeUserGoalReplayPending"]=False
-       force_main=True
-       save_json(MEMORY_FILE,memory)
-       log("GAMEPLAY_GOAL_REPLAYED_AFTER_WORLD_READY text="+replay_text[:120])
      active_task_text=str(memory.get("activeUserGoal",{}).get("text","")) if isinstance(memory.get("activeUserGoal"),dict) else ""
      needs_build_state=bool(re.search(r"build|queue|construct|стро|постро|очеред|защит|turret",active_task_text,re.I))
      if agent_present:
@@ -2746,40 +2793,47 @@ def main():
      # Prefer the newest events; a FIFO backlog can otherwise keep replaying stale events forever.
      pending_for_context=[e for e in memory.get("pendingEvents",[]) if actionable_event(e) and e.get("type")!="teamBlockHealthAudit"][-4:]
      recent_requester_chat=memory.get("recentRequesterChat",[]) if isinstance(memory.get("recentRequesterChat",[]),list) else []
-     requester_chat_id=next((m.get("playerId") for m in reversed(recent_requester_chat) if isinstance(m,dict) and isinstance(m.get("playerId"),int)),None)
+     recent_gameplay_chat=gameplay_chat_context(memory,main_chat_pending[:1],8)
+     latest_gameplay_message=current_gameplay_message(memory,main_chat_pending)
+     requester_chat_id=latest_gameplay_message.get("playerId") if isinstance(latest_gameplay_message,dict) else None
      live_player_rows=last_state_payload.get("player.list",{}).get("players",[]) if isinstance(last_state_payload.get("player.list",{}),dict) else []
      requester_live=next((p for p in live_player_rows if isinstance(p,dict) and requester_chat_id is not None and p.get("id")==requester_chat_id),None)
 
-     requester_player_context={"online":bool(requester_live),"playerId":requester_live.get("id") if requester_live else requester_chat_id,"name":recent_requester_chat[-1].get("playerNamePlain","") if recent_requester_chat and isinstance(recent_requester_chat[-1],dict) else ""}
+     requester_player_context={"online":bool(requester_live),"playerId":requester_live.get("id") if requester_live else requester_chat_id,"name":latest_gameplay_message.get("playerNamePlain","") if isinstance(latest_gameplay_message,dict) else ""}
      if requester_live:
       requester_player_context.update({k:requester_live.get(k) for k in ("x","y","team","dead","health")})
       if isinstance(requester_live.get("x"),(int,float)) and isinstance(requester_live.get("y"),(int,float)):
        requester_player_context["tileX"]=int(float(requester_live["x"])//8)
        requester_player_context["tileY"]=int(float(requester_live["y"])//8)
-       memory["requesterPlayerLastSeenPosition"]={"x":requester_player_context["x"],"y":requester_player_context["y"],"tileX":requester_player_context["tileX"],"tileY":requester_player_context["tileY"],"playerId":requester_player_context.get("playerId"),"seenAt":int(time.time()),"mapName":last_state_payload.get("world.info",{}).get("mapName")}
+       positions=memory.get("requesterPlayerLastSeenPositions",{})
+       if not isinstance(positions,dict): positions={}
+       positions[str(requester_chat_id)]={"x":requester_player_context["x"],"y":requester_player_context["y"],"tileX":requester_player_context["tileX"],"tileY":requester_player_context["tileY"],"playerId":requester_chat_id,"seenAt":int(time.time()),"mapName":last_state_payload.get("world.info",{}).get("mapName")}
+       memory["requesterPlayerLastSeenPositions"]=dict(list(positions.items())[-64:])
        save_json(MEMORY_FILE,memory)
-     elif isinstance(memory.get("requesterPlayerLastSeenPosition"),dict):
-      last_position=memory["requesterPlayerLastSeenPosition"]
+     elif isinstance(requester_last_seen_position(memory,requester_chat_id),dict):
+      last_position=requester_last_seen_position(memory,requester_chat_id)
       requester_player_context.update({"lastSeenX":last_position.get("x"),"lastSeenY":last_position.get("y"),"lastSeenTileX":last_position.get("tileX"),"lastSeenTileY":last_position.get("tileY"),"lastSeenAt":last_position.get("seenAt"),"positionIsStale":True})
-     requester_conversation="REQUESTER CHAT, chronological (oldest first):\n"+"\n".join(str(m.get("sequence",""))+". "+str(m.get("textPlain", "")) for m in recent_requester_chat[-32:] if isinstance(m,dict))
+     requester_conversation="GAMEPLAY COMMAND HISTORY ONLY, chronological (oldest first):\n"+"\n".join(str(m.get("sequence",""))+". "+str(m.get("textPlain", "")) for m in recent_gameplay_chat[-8:] if isinstance(m,dict))
      active_goal_record=memory.get("activeUserGoal") if isinstance(memory.get("activeUserGoal"),dict) else {}
-     active_goal_text=str(active_goal_record.get("text", "")).strip()
+     previous_active_goal_text=str(active_goal_record.get("text", "")).strip()
+     current_player_request=str(latest_gameplay_message.get("textPlain",latest_gameplay_message.get("text",""))).strip() if isinstance(latest_gameplay_message,dict) else ""
+     active_goal_text=current_player_request or previous_active_goal_text
      destructive_goal=is_destructive_goal(active_goal_text)
      if requester_player_context.get("online") and isinstance(requester_player_context.get("tileX"),int) and isinstance(requester_player_context.get("tileY"),int):
       task_anchor={"source":"requesterPlayer","coordinateSystem":"tile","x":requester_player_context.get("tileX"),"y":requester_player_context.get("tileY"),"radius":20,"playerId":requester_player_context.get("playerId"),"stale":False}
-     elif requester_relative_goal_requires_live_player(memory) and isinstance(memory.get("requesterPlayerLastSeenPosition"),dict):
-      last_position=memory["requesterPlayerLastSeenPosition"]
+     elif requester_relative_goal_requires_live_player(memory,main_chat_pending[:1]) and isinstance(requester_last_seen_position(memory,requester_chat_id),dict):
+      last_position=requester_last_seen_position(memory,requester_chat_id)
       task_anchor={"source":"lastKnownRequesterPosition","coordinateSystem":"tile","x":last_position.get("tileX"),"y":last_position.get("tileY"),"radius":20,"playerId":last_position.get("playerId"),"stale":True,"seenAt":last_position.get("seenAt"),"mapName":last_position.get("mapName")}
      else: task_anchor={}
      if main_chat_pending:
-      goal_prompt=("AUTHORITATIVE ACTIVE PLAYER REQUEST: "+active_goal_text+". Execute this exact task; do not infer a different task from greetings or unrelated old messages. requesterConversation/chatHistory are reference context, not replacement commands. Preserve the requested verb and target. Choose the exact operation yourself from the API contract and live world state; the controller never generates gameplay operations. For deletion of an item/resource source, use taskAnchor as the center of 'near me'. A stale lastKnownRequesterPosition is the requester's actual last recorded position, not agentPlayer position; inspect there and clearly treat it as stale. Current taskAnchor="+json.dumps(task_anchor,separators=(",",":"))+". REQUIRED API CONTRACT: world.query.blocksInRadius payload has exactly these relevant keys: {x: taskAnchor.x, y: taskAnchor.y, radius: 20, types: [], chunkSize: 100}. Radius must be exactly 20, never 0. x and y are TILE coordinates from taskAnchor, not world pixels. Never use centerX, centerY, targetBlocks, searchQuery, or any invented fields. Inspect returned existing blocks, identify the requested source, then world.edit.destroy preview followed by world.edit.commit with the returned previewId. Never use game.schematicSearch, schematic search/place, autodrill, build queue, undo, or redo for this deletion. If taskAnchor is missing, ask for coordinates/rejoin; never substitute agentPlayer position. Never claim success without independent readback.")
+      goal_prompt=("AUTHORITATIVE NEW PLAYER MESSAGE: "+current_player_request+". Previous active goal (context only): "+previous_active_goal_text+". Execute this exact task; do not infer a different task from greetings or unrelated old messages. requesterConversation/chatHistory are reference context, not replacement commands. Preserve the requested verb and target. Choose the exact operation yourself from the API contract and live world state; the controller never generates gameplay operations. For deletion of an item/resource source, use taskAnchor as the center of 'near me'. A stale lastKnownRequesterPosition is the requester's actual last recorded position, not agentPlayer position; inspect there and clearly treat it as stale. Current taskAnchor="+json.dumps(task_anchor,separators=(",",":"))+". REQUIRED API CONTRACT: world.query.blocksInRadius payload has exactly these relevant keys: {x: taskAnchor.x, y: taskAnchor.y, radius: 20, types: [], chunkSize: 100}. Radius must be exactly 20, never 0. x and y are TILE coordinates from taskAnchor, not world pixels. Never use centerX, centerY, targetBlocks, searchQuery, or any invented fields. Inspect returned existing blocks, identify the requested source, then world.edit.destroy preview followed by world.edit.commit with the returned previewId. Never use game.schematicSearch, schematic search/place, autodrill, build queue, undo, or redo for this deletion. If taskAnchor is missing, ask for coordinates/rejoin; never substitute agentPlayer position. Never claim success without independent readback.")
      else:
       goal_prompt=active_user_goal_prompt(memory) or (idle_maintenance_prompt() if idle_maintenance_pending else "You are Main, the only reasoning agent. Wait for events or an requester command; never invent activity.")
       if destructive_goal:
        goal_prompt += " The active task is deletion. Use taskAnchor as the center for 'near me': "+json.dumps(task_anchor,separators=(",",":"))+". Exact API call shape: world.query.blocksInRadius payload MUST be {x: taskAnchor.x, y: taskAnchor.y, radius: 20, types: [], chunkSize: 100}. The required keys are x, y, radius; do not emit centerX, centerY, targetBlocks, or invented keys. Inspect the returned blocks for the requested item/resource source, then world.edit.destroy preview and world.edit.commit using the returned previewId. Never use game.autodrill, schematic search/place, build queue, undo or redo for deletion. If the anchor is stale, treat it as the requester's last known location and inspect there; never substitute agentPlayer position. If no anchor exists, ask for coordinates rather than guessing."
      model_memory={"summary":"Follow the authoritative active requester task; requesterConversation is context only.","openTasks":[],"nextStep":"Execute the active requester assignment from goal; use requesterConversation only to resolve references and clarifications.","lastReason":"","blockedGoal":{},"activeUserGoal":compact_value(memory.get("activeUserGoal",{}),300),"lastActions":memory.get("lastActions",[])[-2:] if isinstance(memory.get("lastActions"),list) else [],"lastActionResults":memory.get("lastActionResults",[])[-2:] if isinstance(memory.get("lastActionResults"),list) else [],"gameplayRepairPending":compact_value(memory.get("gameplayRepairPending",{}),250),"gameplayActionRepairAttempts":memory.get("gameplayActionRepairAttempts",0),"turn":memory.get("turn",0)}
      if main_chat_pending:
-      log("MODEL_GAMEPLAY_CONTEXT chat_history="+str(len(memory.get("recentRequesterChat",[])))+" requester_online="+str(requester_player_context.get("online"))+" requester_pos="+str((requester_player_context.get("x"),requester_player_context.get("y")))+" history="+json.dumps([{"sequence":m.get("sequence"),"text":str(m.get("textPlain", ""))[:64]} for m in memory.get("recentRequesterChat",[])[-10:] if isinstance(m,dict)],ensure_ascii=False,separators=(",",":")))
+      log("MODEL_GAMEPLAY_CONTEXT chat_history="+str(len(recent_gameplay_chat))+" requester_online="+str(requester_player_context.get("online"))+" requester_pos="+str((requester_player_context.get("x"),requester_player_context.get("y")))+" history="+json.dumps([{"sequence":m.get("sequence"),"text":str(m.get("textPlain", ""))[:64]} for m in memory.get("recentRequesterChat",[])[-10:] if isinstance(m,dict)],ensure_ascii=False,separators=(",",":")))
      context={
       "requesterPlayer":requester_player_context,
       "requesterConversation":requester_conversation,
@@ -2802,7 +2856,7 @@ def main():
       "actionErrors":[{"op":e.get("op"),"code":(e.get("error") or {}).get("code"),"message":str((e.get("error") or {}).get("message", ""))[:180],"details":compact_value((e.get("error") or {}).get("details",{}),300),"localReason":str(e.get("localReason") or "")[:240],"payload":e.get("payload",{})} for e in relevant_gameplay_action_errors(memory,load_json(FEEDBACK_FILE,{"actionErrors":[]})) if isinstance(e,dict)],
       "recentScans":[] if destructive_goal else compact_value(load_json(FEEDBACK_FILE,{"recentScans":[]}).get("recentScans",[])[-5:],650),
       "chat":main_chat_pending[:8],
-      "chatHistory":memory.get("recentRequesterChat",[])[-16:] if isinstance(memory.get("recentRequesterChat",[]),list) else [],
+      "chatHistory":recent_gameplay_chat[-8:],
       "chatMode":"gameplay" if main_chat_pending else None,
       "maintenanceMode":"idle" if idle_maintenance_pending and not main_chat_pending and explicit_goal_state(memory)=="none" else "explicit_goal" if explicit_goal_state(memory)!="none" else None,
       "memory":model_memory
@@ -2822,7 +2876,7 @@ def main():
      last_fallback=float(memory.get("lastProgressFallbackAt",0) or 0)
      cooldown_remaining=max(0.0,30.0-(time.time()-last_fallback)) if last_fallback else 0.0
      should_infer=inference_due(initial_inference_pending,force_main,context["events"],context["chat"],cooldown_remaining,idle_maintenance_pending and context.get("maintenanceMode")=="idle")
-     if inference_future is None and chat_future is None and world_ready and should_infer:
+     if inference_future is None and world_ready and should_infer:
       if cooldown_remaining>0 and not has_new_input:
        metric_add("blocked")
        log("INFERENCE_WAIT_COOLDOWN remaining_s="+str(round(cooldown_remaining,1))+" reason=no_new_events_or_chat")

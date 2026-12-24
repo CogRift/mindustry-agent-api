@@ -282,7 +282,7 @@ class ControllerReliabilityTests(unittest.TestCase):
         for request in captured:
             self.assertEqual(request["model"], controller.MODEL)
             self.assertEqual(request["think"], False)
-            self.assertEqual(request["options"], {"num_predict": 128, "num_ctx": controller.MODEL_NUM_CTX, "num_gpu": 999, "num_batch": 128, "temperature": 0.1})
+            self.assertEqual(request["options"], {"num_predict": 128, "num_ctx": controller.MODEL_NUM_CTX, "num_gpu": 999, "num_thread": 1, "num_batch": 128, "temperature": 0.1})
 
     def test_fast_command_worker_execution_is_disabled_in_single_agent_mode(self):
         worker = {"id": "fast-command", "task": json.dumps({"op": "build.queue.add", "payload": {"plans": []}})}
@@ -290,47 +290,27 @@ class ControllerReliabilityTests(unittest.TestCase):
             result = controller.run_worker(worker, {"players": {"players": []}})
         self.assertEqual(result["status"], "disabled")
         execute.assert_not_called()
-    def test_http400_chat_retry_preserves_message_and_allows_chat_send(self):
+    def test_plain_text_chat_skips_json_retry_and_returns_chat_send(self):
         captured = []
-        response = {"message": {"content": json.dumps({"memory": "replied", "actions": [{"op": "chat.send", "payload": {"message": "Привет!"}}], "workerReports": []})}}
         class FakeResponse:
             def __enter__(self): return self
             def __exit__(self, *args): return False
-            def read(self): return json.dumps(response).encode()
+            def read(self): return json.dumps({"message": {"content": "Привет! Чем помочь?"}}).encode()
         def fake_urlopen(request, timeout):
             captured.append(json.loads(request.data.decode()))
-            if len(captured) == 1:
-                raise controller.urllib.error.HTTPError("http://ollama/api/chat", 400, "context too long", {}, io.BytesIO(b'{"error":"context length exceeded"}'))
             return FakeResponse()
         context = {"goal": "chat", "chatMode": "conversation", "chat": [{"playerName": "User", "textPlain": "привет"}], "players": {"players": []}}
-        with patch.object(controller.urllib.request, "urlopen", side_effect=fake_urlopen):
+        with patch.object(controller.urllib.request, "urlopen", side_effect=fake_urlopen), patch.object(controller, "remember_model_session"):
             answer = controller.infer(context, "short chat prompt")
         self.assertEqual(answer["actions"][0]["op"], "chat.send")
-        second_context = json.loads(captured[1]["messages"][1]["content"])
-        self.assertEqual(second_context["chat"][0]["textPlain"], "привет")
-        self.assertIn("one chat.send", captured[1]["messages"][0]["content"])
-        self.assertEqual(captured[0]["options"]["num_ctx"], controller.CHAT_NUM_CTX)
-
-    def test_invalid_json_chat_retry_does_not_forbid_chat_send(self):
-        captured = []
-        responses = [
-            {"message": {"content": "not json"}},
-            {"message": {"content": json.dumps({"memory": "replied", "actions": [{"op": "chat.send", "payload": {"message": "Привет!"}}], "workerReports": []})}},
-        ]
-        class FakeResponse:
-            def __init__(self, data): self.data = data
-            def __enter__(self): return self
-            def __exit__(self, *args): return False
-            def read(self): return json.dumps(self.data).encode()
-        def fake_urlopen(request, timeout):
-            captured.append(json.loads(request.data.decode()))
-            return FakeResponse(responses[len(captured)-1])
-        context = {"goal": "chat", "chatMode": "conversation", "chat": [{"playerName": "User", "textPlain": "привет"}], "players": {"players": []}}
-        with patch.object(controller.urllib.request, "urlopen", side_effect=fake_urlopen):
-            answer = controller.infer(context, "short chat prompt")
-        self.assertEqual(answer["actions"][0]["op"], "chat.send")
-        self.assertIn("one chat.send", captured[1]["messages"][0]["content"])
-
+        self.assertEqual(answer["actions"][0]["payload"]["message"], "Привет! Чем помочь?")
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0]["model"], controller.CHAT_MODEL)
+        self.assertNotEqual(captured[0]["model"], controller.MODEL)
+        self.assertFalse(captured[0]["think"])
+        self.assertEqual(captured[0]["options"]["num_gpu"], 0)
+        self.assertEqual(captured[0]["options"]["num_thread"], 4)
+        self.assertNotIn("format", captured[0])
 
     def test_identical_mutations_get_fresh_idempotency_keys(self):
         from types import SimpleNamespace
@@ -362,15 +342,15 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertNotIn('deterministic_action=deterministic_defense_action(context)', text)
         self.assertNotIn('requested_plan_delete=deterministic_plan_delete_action(context', text)
         self.assertNotIn('fallback=deterministic_thorium_reactor_build_action(context', text)
-        self.assertIn('"chatHistory":memory.get("recentRequesterChat",[])[-16:]', text)
+        self.assertIn('"chatHistory":recent_gameplay_chat[-8:]', text)
         self.assertNotIn('A Mindustry thorium reactor is one block', text)
         self.assertNotIn('GAMEPLAY_NOOP_BLOCKED', text)
         self.assertIn('"requesterConversation":requester_conversation', text)
-        self.assertIn('"chatHistory":memory.get("recentRequesterChat",[])[-16:]', text)
+        self.assertIn('"chatHistory":recent_gameplay_chat[-8:]', text)
         self.assertIn('for m in main_chat_batch if isinstance(m,dict)', text)
-        self.assertIn('AUTHORITATIVE ACTIVE PLAYER REQUEST:', text)
+        self.assertIn('AUTHORITATIVE NEW PLAYER MESSAGE:', text)
         self.assertIn('context["chat"]=[{k:m.get(k) for k in ("id","time","sequence","playerNamePlain","textPlain")} for m in main_chat_batch', text)
-        self.assertIn('REQUESTER CHAT, chronological (oldest first)', text)
+        self.assertIn('GAMEPLAY COMMAND HISTORY ONLY, chronological (oldest first)', text)
         self.assertNotIn('"operationSchemas":model_operation_schemas', text)
         self.assertIn('GAMEPLAY_API_ERROR_REPAIR_SCHEDULED', text)
         self.assertIn('GAMEPLAY_API_ERROR_RECOVERED_FOR_MODEL', text)
@@ -386,9 +366,8 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertIn('"requesterPlayer":{k:requester.get(k) for k in', text)
         self.assertIn('"teamBlockAlerts":[] if destructive_goal', text)
         self.assertIn('"recentScans":[] if destructive_goal', text)
-        self.assertIn('requester_relative_goal_requires_live_player(memory)', text)
-        self.assertIn('GAMEPLAY_GOAL_REPLAY_DEFERRED reason=requester_offline_without_last_position', text)
-        self.assertIn('requesterPlayerLastSeenPosition', text)
+        self.assertIn('requester_relative_goal_requires_live_player(memory,main_chat_pending[:1])', text)
+        self.assertIn('requesterPlayerLastSeenPositions', text)
         self.assertIn('lastKnownRequesterPosition', text)
         self.assertIn('state_refresh_requested=True', text)
         self.assertNotIn('for p in players if isinstance(p,dict) and requester_chat_id', text)
@@ -565,7 +544,7 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(len(captured), 2)
         for request in captured:
             self.assertEqual(request.get("think"), False)
-            self.assertEqual(request["options"], {"num_predict": 128, "num_ctx": controller.MODEL_NUM_CTX, "num_gpu": 999, "num_batch": 128, "temperature": 0.1})
+            self.assertEqual(request["options"], {"num_predict": 128, "num_ctx": controller.MODEL_NUM_CTX, "num_gpu": 999, "num_thread": 1, "num_batch": 128, "temperature": 0.1})
         self.assertEqual(answer["actions"][0]["op"], "world.query.blocksInRadius")
         self.assertEqual(captured[1]["format"]["properties"]["actions"]["maxItems"], 1)
 
@@ -919,21 +898,21 @@ class ControllerReliabilityTests(unittest.TestCase):
     def test_requester_relative_destructive_goal_replay_requires_live_player(self):
         memory = {
             "activeUserGoal": {"text": "удали источник предметов", "status": "pending"},
-            "recentRequesterChat": [
-                {"playerNamePlain": "ававава", "textPlain": "удали источник предметов"},
-                {"playerNamePlain": "ававава", "textPlain": "рядом со мней"},
-                {"playerNamePlain": "ававава", "textPlain": "мной"},
+            "recentGameplayChat": [
+                {"playerNamePlain": "Pinky", "textPlain": "удали источник предметов"},
+                {"playerNamePlain": "Pinky", "textPlain": "рядом со мней"},
+                {"playerNamePlain": "Pinky", "textPlain": "мной"},
             ],
         }
         self.assertTrue(controller.requester_relative_goal_requires_live_player(memory))
-        memory["recentRequesterChat"] = []
+        memory["recentGameplayChat"] = []
         memory["requesterRelativeTaskConfirmed"] = True
         self.assertTrue(controller.requester_relative_goal_requires_live_player(memory))
         memory.pop("requesterRelativeTaskConfirmed")
-        memory["recentRequesterChat"] = [{"textPlain": "удали источник предметов"}]
+        memory["recentGameplayChat"] = [{"textPlain": "удали источник предметов"}]
         self.assertFalse(controller.requester_relative_goal_requires_live_player(memory))
         memory["activeUserGoal"]["text"] = "построй турель у ядра"
-        memory["recentRequesterChat"].append({"textPlain": "рядом со мной"})
+        memory["recentGameplayChat"].append({"textPlain": "рядом со мной"})
         self.assertFalse(controller.requester_relative_goal_requires_live_player(memory))
 
     def test_destructive_goal_clears_unrelated_schematic_repair_state(self):
@@ -1426,6 +1405,8 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertNotIn('raw worker.list {}', source)
         self.assertIn("SINGLE_AGENT_CYCLE_SUBMITTED", source)
         self.assertIn("WATCHDOG_STARTED", source)
+        self.assertIn('CHAT_MODEL=os.getenv("MLOGLY_CHAT_MODEL","LiquidAI/lfm2.5-2.6b:latest")', pathlib.Path(controller.__file__).read_text(encoding="utf-8"))
+        self.assertIn('MAIN_THINK=os.getenv("MLOGLY_MAIN_THINK","false")', pathlib.Path(controller.__file__).read_text(encoding="utf-8"))
         self.assertNotIn("planner_future", source)
         self.assertNotIn("planner_executor", source)
         allowed = controller.OUTPUT_SCHEMA["properties"]["actions"]["items"]["properties"]["op"]["enum"]
@@ -1442,6 +1423,104 @@ class ControllerReliabilityTests(unittest.TestCase):
             )
         finally:
             controller.WORLD_WIDTH, controller.WORLD_HEIGHT = old
+
+    def test_current_gameplay_message_uses_oldest_pending_message_sender(self):
+        memory = {"recentGameplayChat": [{"playerId": 99, "textPlain": "previous task"}]}
+        pending = [
+            {"playerId": 10, "textPlain": "first queued command"},
+            {"playerId": 20, "textPlain": "second queued command"},
+        ]
+        self.assertEqual(controller.current_gameplay_message(memory, pending)["playerId"], 10)
+        self.assertEqual(controller.current_gameplay_message(memory, [])["playerId"], 99)
+
+    def test_last_seen_requester_position_is_isolated_by_player_id(self):
+        memory = {"requesterPlayerLastSeenPositions": {
+            "10": {"playerId": 10, "tileX": 12, "tileY": 34},
+            "20": {"playerId": 20, "tileX": 56, "tileY": 78},
+        }}
+        self.assertEqual(controller.requester_last_seen_position(memory, 10)["tileX"], 12)
+        self.assertEqual(controller.requester_last_seen_position(memory, 20)["tileX"], 56)
+        self.assertIsNone(controller.requester_last_seen_position(memory, 30))
+
+    def test_pending_relative_gameplay_request_is_detected_without_global_chat_history(self):
+        memory = {"recentRequesterChat": [{"textPlain": "unrelated chat"}], "recentGameplayChat": []}
+        pending = [{"textPlain": "удали блок рядом со мной"}]
+        self.assertTrue(controller.requester_relative_goal_requires_live_player(memory, pending))
+
+    def test_gameplay_context_uses_only_gameplay_lane_messages(self):
+        memory = {
+            "recentRequesterChat": [{"id": "noise", "sequence": 1, "textPlain": "сколько будет 67*67"}],
+            "recentGameplayChat": [{"id": "task", "sequence": 2, "textPlain": "удали эту постройку"}],
+        }
+        pending = [{"id": "followup", "sequence": 3, "textPlain": "рядом с ней"}]
+        rows = controller.gameplay_chat_context(memory, pending, 8)
+        self.assertEqual([x["textPlain"] for x in rows], ["удали эту постройку", "рядом с ней"])
+        self.assertNotIn("сколько будет 67*67", json.dumps(rows, ensure_ascii=False))
+
+    def test_gameplay_lane_never_rehydrates_general_chat_or_replays_old_goal(self):
+        import inspect
+        source = inspect.getsource(controller.main)
+        self.assertIn('memory["recentGameplayChat"]=[]', source)
+        self.assertIn('if str(legacy_key).casefold().startswith("owner") or legacy_key=="recentOwnerChat":', source)
+        self.assertIn('memory.pop("requesterPlayerLastSeenPosition",None)', source)
+        self.assertIn('memory["activeUserGoal"]={}', source)
+        self.assertNotIn("GAMEPLAY_GOAL_RECOVERED_FROM_REQUESTER_HISTORY", source)
+        self.assertNotIn("GAMEPLAY_GOAL_REPLAYED_AFTER_WORLD_READY", source)
+        self.assertIn('recent_gameplay_chat=gameplay_chat_context(memory,main_chat_pending[:1],8)', source)
+        self.assertIn('latest_gameplay_message=current_gameplay_message(memory,main_chat_pending)', source)
+        self.assertIn('active_goal_text=current_player_request or previous_active_goal_text', source)
+        self.assertIn('AUTHORITATIVE NEW PLAYER MESSAGE:', source)
+        self.assertIn('Previous active goal (context only):', source)
+        self.assertIn('if inference_future is None and world_ready and should_infer:', source)
+        self.assertNotIn('if inference_future is None and chat_future is None and world_ready and should_infer:', source)
+        self.assertNotIn('if inference_future is None and chat_future is None and (state_refresh_requested', source)
+        self.assertIn('memory["pendingEvents"]=[]', source)
+        self.assertIn('"chatHistory":recent_gameplay_chat[-8:]', source)
+
+    def test_inference_uses_dedicated_cpu_plain_text_chat_model_and_gpu_gameplay_model(self):
+        captured = []
+        class FakeResponse:
+            def __init__(self, value): self.value = value
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self): return json.dumps(self.value).encode()
+        def fake_urlopen(request, timeout):
+            payload = json.loads(request.data.decode())
+            captured.append(payload)
+            if payload["model"].startswith("LiquidAI/"):
+                content = "67 × 67 = 4489"
+            else:
+                content = json.dumps({"memory": "ok", "actions": [], "workerReports": []})
+            return FakeResponse({"message": {"content": content}})
+        with patch.object(controller.urllib.request, "urlopen", side_effect=fake_urlopen), patch.object(controller, "log"), patch.object(controller, "remember_model_session"):
+            chat = controller.infer({"chatMode": "conversation", "modelChannel": "conversation"}, "chat system", 128, False, "LiquidAI/lfm2.5-2.6b:latest")
+            game = controller.infer({"chatMode": "gameplay"}, "game system", 384, False, "lfm2.5:latest")
+        self.assertEqual(captured[0]["model"], "LiquidAI/lfm2.5-2.6b:latest")
+        self.assertEqual(captured[0]["options"]["num_gpu"], 0)
+        self.assertEqual(captured[0]["options"]["num_thread"], 4)
+        self.assertNotIn("format", captured[0])
+        self.assertEqual(chat["actions"], [{"op": "chat.send", "payload": {"message": "67 × 67 = 4489"}}])
+        self.assertEqual(captured[1]["model"], "lfm2.5:latest")
+        self.assertEqual(captured[1]["options"]["num_gpu"], 999)
+        self.assertIn("format", captured[1])
+        self.assertEqual(game["actions"], [])
+        self.assertFalse(captured[0]["think"])
+        self.assertFalse(captured[1]["think"])
+
+    def test_plain_chat_response_never_turns_text_into_gameplay_actions(self):
+        self.assertEqual(controller.plain_chat_response_actions("Привет! Чем помочь?"), [{"op": "chat.send", "payload": {"message": "Привет! Чем помочь?"}}])
+        self.assertEqual(controller.plain_chat_response_actions("__MLONLY_NO_REPLY__"), [])
+        self.assertEqual(controller.plain_chat_response_actions('{"memory":"x","actions":[{"op":"player.moveTo","payload":{}}]}'), [{"op": "chat.send", "payload": {"message": "На связи. Слушаю."}}])
+
+    def test_model_lane_defaults_reduce_main_reasoning_latency(self):
+        source = pathlib.Path(controller.__file__).read_text(encoding="utf-8")
+        self.assertIn('MAIN_THINK=os.getenv("MLOGLY_MAIN_THINK","false")', source)
+        launcher = (pathlib.Path(controller.__file__).resolve().parents[1] / "scripts" / "mlogly-ai-controller").read_text(encoding="utf-8")
+        self.assertIn('MLOGLY_CHAT_MODEL="${MLOGLY_CHAT_MODEL:-LiquidAI/lfm2.5-2.6b:latest}"', launcher)
+        self.assertIn('MLOGLY_MAIN_THINK="false"', launcher)
+        self.assertIn('MLOGLY_MAIN_NUM_PREDICT="${MLOGLY_MAIN_NUM_PREDICT:-384}"', launcher)
+        self.assertIn('MLOGLY_MAIN_NUM_PREDICT","384"', source)
+        self.assertIn('CHAT_MODEL=os.getenv("MLOGLY_CHAT_MODEL","LiquidAI/lfm2.5-2.6b:latest")', source)
 
     def test_chat_inference_uses_short_generation_budget(self):
         import inspect
