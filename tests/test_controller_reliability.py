@@ -371,7 +371,9 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertIn('"teamBlockAlerts":[] if destructive_goal', text)
         self.assertIn('"recentScans":[] if destructive_goal', text)
         self.assertIn('owner_relative_goal_requires_live_player(memory)', text)
-        self.assertIn('GAMEPLAY_GOAL_REPLAY_DEFERRED reason=owner_player_offline', text)
+        self.assertIn('GAMEPLAY_GOAL_REPLAY_DEFERRED reason=owner_offline_without_last_position', text)
+        self.assertIn('ownerPlayerLastSeenPosition', text)
+        self.assertIn('lastKnownOwnerPosition', text)
         self.assertIn('state_refresh_requested=True', text)
         self.assertNotIn('for p in players if isinstance(p,dict) and owner_chat_id', text)
         self.assertIn('ownerPlayer.online is false', text)
@@ -812,6 +814,21 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(controller.explicit_goal_state(memory), "none")
         self.assertFalse(memory["activeUserGoalReplayPending"])
 
+    def test_active_goal_retry_backoff_is_bounded_and_never_disabled(self):
+        self.assertEqual(controller.active_goal_retry_delay(0), 5)
+        self.assertEqual(controller.active_goal_retry_delay(1), 10)
+        self.assertEqual(controller.active_goal_retry_delay(2), 20)
+        self.assertEqual(controller.active_goal_retry_delay(3), 40)
+        self.assertEqual(controller.active_goal_retry_delay(4), 45)
+        self.assertEqual(controller.active_goal_retry_delay(100), 45)
+
+    def test_empty_active_goal_cycle_schedules_retry_and_scheduler_rearms_main(self):
+        source = pathlib.Path(controller.__file__).read_text(encoding="utf-8")
+        self.assertIn('ACTIVE_GOAL_RETRY_SCHEDULED', source)
+        self.assertIn('ACTIVE_GOAL_RETRY_DUE', source)
+        self.assertIn('memory["activeUserGoalRetryAt"]=time.time()+retry_delay', source)
+        self.assertIn('force_main=True; state_refresh_requested=True', source)
+
     def test_owner_relative_destructive_goal_replay_requires_live_player(self):
         memory = {
             "activeUserGoal": {"text": "удали источник предметов", "status": "pending"},
@@ -913,6 +930,15 @@ class ControllerReliabilityTests(unittest.TestCase):
             {"sequence": 1, "id": "already-processed", "playerName": "ававава", "text": "привет"},
         ])
         self.assertEqual(result, [])
+
+    def test_owner_chat_filter_fails_closed_without_owner_identity_or_sender(self):
+        messages = [
+            {"playerNamePlain": "Surge Ylloy", "textPlain": "удали источник предметов"},
+            {"textPlain": "привет, удали источник предметов"},
+        ]
+        with patch.object(controller, "log_classified"):
+            self.assertEqual(controller.filter_owner_chat_messages(messages, {}), [])
+            self.assertEqual(controller.filter_owner_chat_messages(messages, {"ownerPlayerName": "ававава"}), [])
 
     def test_owner_chat_filter_accepts_ordinary_conversation_without_keywords(self):
         messages = [{"playerName": "ававава", "playerNamePlain": "ававава", "text": "где встречал?", "textPlain": "где встречал?"}]
@@ -1257,6 +1283,15 @@ class ControllerReliabilityTests(unittest.TestCase):
     def test_tests_use_temporary_controller_log(self):
         self.assertEqual(controller.LOG.parent, self._test_root)
         self.assertNotEqual(controller.LOG, pathlib.Path.home() / ".local/share/Mindustry/mods/mlogly-agent/ai-controller.log")
+
+    def test_owner_chat_history_merge_sorts_by_timestamp_across_sequence_resets(self):
+        rows = [
+            {"id": "new-seq-1", "sequence": 1, "time": 300, "textPlain": "последнее"},
+            {"id": "old-seq-31", "sequence": 31, "time": 100, "textPlain": "старое"},
+            {"id": "new-seq-2", "sequence": 2, "time": 400, "textPlain": "новее"},
+        ]
+        merged = controller.merge_owner_chat_history([], rows, 32)
+        self.assertEqual([x["id"] for x in merged], ["old-seq-31", "new-seq-1", "new-seq-2"])
 
     def test_owner_chat_history_merge_preserves_older_tasks_and_deduplicates(self):
         old = [{"id": "a", "sequence": 8, "textPlain": "удали источник"}, {"id": "b", "sequence": 9, "textPlain": "рядом"}]

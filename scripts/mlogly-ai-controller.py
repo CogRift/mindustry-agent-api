@@ -240,6 +240,12 @@ def inference_due(initial_pending, force_main, events, chat, cooldown_remaining,
   return False
  return bool(initial_pending or has_new_input)
 
+
+def active_goal_retry_delay(attempts):
+ # Keep a live owner assignment moving even when the model emits no action.
+ # Exponential backoff bounds load but never silently abandons the assignment.
+ return min(45, 5 * (2 ** max(0, min(4, int(attempts or 0)))))
+
 def worker_goal_mismatch(goal, task):
  # The deterministic surge-production path only knows common-ore mechanical drills.
  # It must never pretend that such a drill advances a thorium-reactor goal.
@@ -1526,7 +1532,10 @@ def merge_owner_chat_history(existing,incoming,limit=32):
   key=str(row.get("id") or (row.get("playerId"),row.get("sequence"),row.get("time")))
   merged[key]=row
  rows=list(merged.values())
- rows.sort(key=lambda m:(int(m.get("sequence",0) or 0),int(m.get("time",0) or 0)))
+ # Chat sequence restarts with each Mindustry/mod session. Sorting by sequence
+ # interleaves old sessions and scrambles the actual conversation chronology.
+ # Timestamp is globally monotonic for persisted messages; sequence is only a tie-breaker.
+ rows.sort(key=lambda m:(int(m.get("time",0) or 0),int(m.get("sequence",0) or 0)))
  return rows[-max(1,int(limit)):]
 
 def normalize_chat_messages(items):
@@ -1551,7 +1560,9 @@ def filter_owner_chat_messages(messages, memory):
   previous=memory.get("lastUserCommand",[])
   if isinstance(previous,list) and previous and isinstance(previous[-1],dict):
    owner=str(previous[-1].get("playerName","")).strip()
- if not owner: return messages
+ if not owner:
+  log_classified("CHAT_NO_OWNER_IDENTITY_DROP", "messages="+str(len(messages) if isinstance(messages,list) else 0), interval=30)
+  return []
  owner_plain=parse_mindustry_text(owner)["plain"].strip().casefold()
  owner_key="".join(ch for ch in owner_plain if ch.isalnum())
  kept=[]
@@ -1559,6 +1570,9 @@ def filter_owner_chat_messages(messages, memory):
   sender=parse_mindustry_text(str(message.get("playerNamePlain",message.get("playerName",""))))["plain"].strip().casefold()
   sender_key="".join(ch for ch in sender if ch.isalnum())
   body=str(message.get("textPlain",message.get("text",""))).strip()
+  if not sender_key:
+   log_classified("CHAT_SENDER_UNKNOWN_IGNORED", "text="+body[:48], interval=30)
+   continue
   # The configured owner is the authorization boundary, not a keyword list.
   # Every owner message is conversational intent; classify gameplay vs chat later.
   if sender_key==owner_key and body:
@@ -2499,6 +2513,14 @@ def main():
        memory["lastUserCommand"]=[{"playerName":m.get("playerNamePlain",m.get("playerName","")),"text":m.get("textPlain",m.get("text",""))} for m in context.get("chat",[])][-3:]
       save_json(MEMORY_FILE,memory)
       idle=not context["events"] and not context["chat"] and not actions
+      if explicit_goal_state(memory)!="none" and not force_main:
+       retry_attempts=int(memory.get("activeUserGoalRetryAttempts",0) or 0)+1
+       retry_delay=active_goal_retry_delay(retry_attempts-1)
+       memory["activeUserGoalRetryAttempts"]=retry_attempts
+       memory["activeUserGoalRetryAt"]=time.time()+retry_delay
+       log("ACTIVE_GOAL_RETRY_SCHEDULED attempt="+str(retry_attempts)+" delay_s="+str(retry_delay)+" reason="+("empty_model_actions" if not actions else "no_accepted_progress"))
+      elif explicit_goal_state(memory)=="none":
+       memory["activeUserGoalRetryAttempts"]=0; memory["activeUserGoalRetryAt"]=0
       log("SINGLE_AGENT_CYCLE_DONE turn="+str(memory["turn"])+" idle="+str(idle)+" events="+str(len(context["events"]))+" chat="+str(len(context["chat"]))+" players="+str(len(context["players"].get("players",[])))+" actions="+str(min(4,len(actions))))
      except Exception as e:
       log("INFERENCE_ERROR "+type(e).__name__+": "+str(e)[:400])
@@ -2538,6 +2560,13 @@ def main():
        main._team_alert_signature=signature
        last_team_block_alerts=alerts[-30:]
       last_team_blocks_at=time.monotonic()
+    if inference_future is None and explicit_goal_state(memory)!="none":
+     retry_at=float(memory.get("activeUserGoalRetryAt",0) or 0)
+     if retry_at>0 and time.time()>=retry_at:
+      memory["activeUserGoalRetryAt"]=0
+      force_main=True; state_refresh_requested=True
+      save_json(MEMORY_FILE,memory)
+      log("ACTIVE_GOAL_RETRY_DUE attempt="+str(memory.get("activeUserGoalRetryAttempts",0))+"; refreshing live state and returning control to Main")
     if inference_future is None and (state_refresh_requested or force_main or main_chat_pending ):
      state_refresh_requested=False
      rows=tty(['raw resources.core {}','raw resources.all {}','raw player.list {}','raw plan.list {}','raw world.info {}'])
@@ -2562,8 +2591,10 @@ def main():
       if replay_owner is None and str(memory.get("ownerPlayerName","")).strip():
        replay_owner_key=canonical_mindustry_name(memory.get("ownerPlayerName",""))
        replay_owner=next((p for p in replay_players if isinstance(p,dict) and replay_owner_key and canonical_mindustry_name(p.get("name",""))==replay_owner_key),None)
-      if owner_relative and replay_owner is None:
-       log("GAMEPLAY_GOAL_REPLAY_DEFERRED reason=owner_player_offline; waiting_for_owner_chat_or_rejoin")
+      last_owner_position=memory.get("ownerPlayerLastSeenPosition") if isinstance(memory.get("ownerPlayerLastSeenPosition"),dict) else None
+      has_last_owner_position=bool(last_owner_position and isinstance(last_owner_position.get("x"),(int,float)) and isinstance(last_owner_position.get("y"),(int,float)))
+      if owner_relative and replay_owner is None and not has_last_owner_position:
+       log("GAMEPLAY_GOAL_REPLAY_DEFERRED reason=owner_offline_without_last_position; waiting_for_owner_chat_or_rejoin")
       elif replay_text:
        replay_name=str(active_goal.get("playerName",""))
        main_chat_pending.append({"playerName":replay_name,"playerNamePlain":parse_mindustry_text(replay_name)["plain"],"text":replay_text,"textPlain":parse_mindustry_text(replay_text)["plain"],"_controllerReceivedMonotonic":time.monotonic()})
@@ -2596,15 +2627,27 @@ def main():
       if isinstance(owner_live.get("x"),(int,float)) and isinstance(owner_live.get("y"),(int,float)):
        owner_player_context["tileX"]=int(float(owner_live["x"])//8)
        owner_player_context["tileY"]=int(float(owner_live["y"])//8)
+       memory["ownerPlayerLastSeenPosition"]={"x":owner_player_context["x"],"y":owner_player_context["y"],"tileX":owner_player_context["tileX"],"tileY":owner_player_context["tileY"],"playerId":owner_player_context.get("playerId"),"seenAt":int(time.time()),"mapName":last_state_payload.get("world.info",{}).get("mapName")}
+       save_json(MEMORY_FILE,memory)
+     elif isinstance(memory.get("ownerPlayerLastSeenPosition"),dict):
+      last_position=memory["ownerPlayerLastSeenPosition"]
+      owner_player_context.update({"lastSeenX":last_position.get("x"),"lastSeenY":last_position.get("y"),"lastSeenTileX":last_position.get("tileX"),"lastSeenTileY":last_position.get("tileY"),"lastSeenAt":last_position.get("seenAt"),"positionIsStale":True})
      owner_conversation="OWNER CHAT, chronological (oldest first):\n"+"\n".join(str(m.get("sequence",""))+". "+str(m.get("textPlain", "")) for m in recent_owner_chat[-32:] if isinstance(m,dict))
      active_goal_record=memory.get("activeUserGoal") if isinstance(memory.get("activeUserGoal"),dict) else {}
      active_goal_text=str(active_goal_record.get("text", "")).strip()
      destructive_goal=is_destructive_goal(active_goal_text)
-     task_anchor=({"source":"ownerPlayer","coordinateSystem":"tile","x":owner_player_context.get("tileX"),"y":owner_player_context.get("tileY"),"radius":20,"playerId":owner_player_context.get("playerId")} if owner_player_context.get("online") and isinstance(owner_player_context.get("tileX"),int) and isinstance(owner_player_context.get("tileY"),int) else {})
+     if owner_player_context.get("online") and isinstance(owner_player_context.get("tileX"),int) and isinstance(owner_player_context.get("tileY"),int):
+      task_anchor={"source":"ownerPlayer","coordinateSystem":"tile","x":owner_player_context.get("tileX"),"y":owner_player_context.get("tileY"),"radius":20,"playerId":owner_player_context.get("playerId"),"stale":False}
+     elif owner_relative_goal_requires_live_player(memory) and isinstance(memory.get("ownerPlayerLastSeenPosition"),dict):
+      last_position=memory["ownerPlayerLastSeenPosition"]
+      task_anchor={"source":"lastKnownOwnerPosition","coordinateSystem":"tile","x":last_position.get("tileX"),"y":last_position.get("tileY"),"radius":20,"playerId":last_position.get("playerId"),"stale":True,"seenAt":last_position.get("seenAt"),"mapName":last_position.get("mapName")}
+     else: task_anchor={}
      if main_chat_pending:
-      goal_prompt=("AUTHORITATIVE ACTIVE OWNER TASK: "+active_goal_text+". Execute this exact task; do not infer a different task from greetings or unrelated old messages. The new chat field contains only the latest task command or clarification. ownerConversation/chatHistory are reference context, not replacement commands. Later greetings, pings, insults, or acknowledgements never replace this task. Preserve the requested verb and target. Choose the exact operation yourself from the API contract and live world state; the controller never generates gameplay operations. For deletion of an item/resource source, use taskAnchor (source=ownerPlayer, coordinateSystem=tile) as the exact center of 'near me'; do not use agentPlayer coordinates, old scan centers, or previous owner positions. Current taskAnchor="+json.dumps(task_anchor,separators=(",",":"))+". Inspect nearby existing buildings with world.query.blocksInRadius using exactly taskAnchor.x/taskAnchor.y and radius <=20; then use world.edit.destroy preview and world.edit.commit only after reviewing previewId. Never use schematic search/place, autodrill, build queue, undo, or redo for this deletion. If taskAnchor is missing or ownerPlayer.online is false, ask for coordinates/rejoin; never substitute agentPlayer position. Never claim success without independent readback.")
+      goal_prompt=("AUTHORITATIVE ACTIVE OWNER TASK: "+active_goal_text+". Execute this exact task; do not infer a different task from greetings or unrelated old messages. ownerConversation/chatHistory are reference context, not replacement commands. Preserve the requested verb and target. Choose the exact operation yourself from the API contract and live world state; the controller never generates gameplay operations. For deletion of an item/resource source, use taskAnchor as the center of 'near me'. A stale lastKnownOwnerPosition is the owner's actual last recorded position, not agentPlayer position; inspect there and clearly treat it as stale. Current taskAnchor="+json.dumps(task_anchor,separators=(",",":"))+". If taskAnchor exists, inspect nearby existing buildings with world.query.blocksInRadius using exactly taskAnchor.x/taskAnchor.y and radius <=20; then use world.edit.destroy preview and world.edit.commit only after reviewing previewId. Never use schematic search/place, autodrill, build queue, undo, or redo for this deletion. If taskAnchor is missing, ask for coordinates/rejoin; never substitute agentPlayer position. Never claim success without independent readback.")
      else:
       goal_prompt=active_user_goal_prompt(memory) or (idle_maintenance_prompt() if idle_maintenance_pending else "You are Main, the only reasoning agent. Wait for events or an owner command; never invent activity.")
+      if destructive_goal:
+       goal_prompt += " The active task is deletion. Use taskAnchor as the center for 'near me': "+json.dumps(task_anchor,separators=(",",":"))+". Exact API call shape: world.query.blocksInRadius payload MUST be {x: taskAnchor.x, y: taskAnchor.y, radius: 20, types: [], chunkSize: 100}. The required keys are x, y, radius; do not emit centerX, centerY, targetBlocks, or invented keys. Inspect the returned blocks for the requested item/resource source, then world.edit.destroy preview and world.edit.commit using the returned previewId. Never use game.autodrill, schematic search/place, build queue, undo or redo for deletion. If the anchor is stale, treat it as the owner's last known location and inspect there; never substitute agentPlayer position. If no anchor exists, ask for coordinates rather than guessing."
      model_memory={"summary":"Follow the authoritative active owner task; ownerConversation is context only.","openTasks":[],"nextStep":"Execute the active owner assignment from goal; use ownerConversation only to resolve references and clarifications.","lastReason":"","blockedGoal":{},"activeUserGoal":{},"lastActions":[],"lastActionResults":[],"gameplayRepairPending":compact_value(memory.get("gameplayRepairPending",{}),250),"gameplayActionRepairAttempts":memory.get("gameplayActionRepairAttempts",0),"turn":memory.get("turn",0)}
      if main_chat_pending:
       log("MODEL_GAMEPLAY_CONTEXT chat_history="+str(len(memory.get("recentOwnerChat",[])))+" owner_online="+str(owner_player_context.get("online"))+" owner_pos="+str((owner_player_context.get("x"),owner_player_context.get("y")))+" history="+json.dumps([{"sequence":m.get("sequence"),"text":str(m.get("textPlain", ""))[:64]} for m in memory.get("recentOwnerChat",[])[-10:] if isinstance(m,dict)],ensure_ascii=False,separators=(",",":")))
