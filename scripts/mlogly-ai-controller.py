@@ -543,7 +543,7 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
    actions=[{"op":"chat.send","payload":{"message":"__MLONLY_NO_REPLY__"}}]
   trace_agent("model_output","conversation",reply)
   log("CHAT_PLAIN_RESPONSE chars="+str(len(reply))+" model="+request_model)
-  return {"memory":reply[:180],"actions":actions,"workerReports":[]}
+  return {"memory":reply[:180],"actions":actions,"workerReports":[],"plainTextConversation":True}
  try:
   content=request_chat(safe_context,system,OUTPUT_SCHEMA)
  except RuntimeError as first_error:
@@ -2555,7 +2555,13 @@ def main():
       chat_answer=chat_future.result()
       model_actions=chat_answer.get("actions",[]) if isinstance(chat_answer,dict) else []
       model_requested_no_reply=any(isinstance(a,dict) and a.get("op")=="chat.send" and isinstance(a.get("payload"),dict) and str(a["payload"].get("message",a["payload"].get("text",a["payload"].get("content","")))).strip()=="__MLONLY_NO_REPLY__" for a in model_actions if isinstance(model_actions,list))
-      chat_actions=filter_chat_turn_actions(model_actions,chat_batch)
+      if isinstance(chat_answer,dict) and chat_answer.get("plainTextConversation"):
+       chat_actions=[a for a in model_actions if isinstance(a,dict) and a.get("op")=="chat.send" and isinstance(a.get("payload"),dict) and str(a["payload"].get("message","")).strip() and str(a["payload"].get("message","")).strip()!="__MLONLY_NO_REPLY__"]
+       incoming_plain={_chat_plain(m.get("textPlain",m.get("text",""))) for m in chat_batch if isinstance(m,dict)}
+       if chat_actions and _chat_plain(chat_actions[0]["payload"].get("message","")) in incoming_plain:
+        chat_actions=[]; log("CHAT_EXACT_ECHO_SUPPRESSED")
+      else:
+       chat_actions=filter_chat_turn_actions(model_actions,chat_batch)
       reply=(chat_actions[0].get("payload",{}) or {}).get("message","") if chat_actions else ""
       if should_suppress_duplicate_chat_reply(reply,model_requested_no_reply):
        chat_actions=[]; log("CHAT_DUPLICATE_REPLY_SUPPRESSED")
