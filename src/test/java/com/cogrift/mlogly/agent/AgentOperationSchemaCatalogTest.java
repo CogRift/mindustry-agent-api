@@ -13,14 +13,15 @@ class AgentOperationSchemaCatalogTest {
     @Test
     void publishesOneVersionedContractForEveryHttpAndWebSocketOperation() {
         Map<String, Object> all = AgentOperationSchemaCatalog.describeAll();
-        assertEquals(171, all.size());
+        assertEquals(173, all.size());
         assertTrue(all.containsKey("core.cancelTask"));
         assertTrue(all.containsKey("core.getTaskStatus"));
-        assertEquals(167, AgentOperationSchemaCatalog.httpOperations().size());
+        assertTrue(all.containsKey("world.query.teamBlocks"));
+        assertEquals(169, AgentOperationSchemaCatalog.httpOperations().size());
         assertTrue(all.keySet().containsAll(AgentOperationSchemaCatalog.httpOperations()));
         assertEquals(1, AgentOperationSchemaCatalog.VERSION);
         assertEquals(7, AgentOperationSchemaCatalog.namespaces().get("debug").size());
-        assertEquals(33, AgentOperationSchemaCatalog.namespaces().get("world").size());
+        assertEquals(35, AgentOperationSchemaCatalog.namespaces().get("world").size());
         assertEquals(4, AgentOperationSchemaCatalog.namespaces().get("config").size());
         assertEquals(2, AgentOperationSchemaCatalog.namespaces().get("display").size());
         assertNotNull(AgentOperationSchemaCatalog.revision());
@@ -114,6 +115,11 @@ class AgentOperationSchemaCatalogTest {
         assertTrue(valid("player.possess", Map.of("playerId", 1, "target", "block", "targetPos", Map.of("x", 5, "y", 7))));
         assertTrue(valid("unit.list", Map.of("team", 1, "radius", 32)));
         assertTrue(valid("unit.command", Map.of("ids", List.of(1, 2), "command", "move", "target", Map.of("x", 5, "y", 7))));
+        assertTrue(valid("unit.command", Map.of("ids", List.of(1), "command", "move", "target", Map.of("kind", "player", "id", 7))));
+        assertTrue(valid("unit.command", Map.of("ids", List.of(1), "command", "move", "target", Map.of("kind", "nearestBlock", "block", "copper-wall", "radius", 24))));
+        Map<String, Object> radarTarget = Map.of("origin", Map.of("kind", "nearestBlock", "block", "copper-wall", "radius", 24), "radius", 20);
+        assertTrue(valid("world.query.radar", radarTarget), () -> AgentOperationSchemaCatalog.validatePayload("world.query.radar", radarTarget).diagnostics().toString());
+        assertTrue(valid("world.query.radar", Map.of("origin", Map.of("kind", "player", "name", "Owner"), "radius", 20)));
         assertTrue(valid("unit.control", Map.of("id", 1, "action", "shoot")));
         assertTrue(valid("unit.controlMultiple", Map.of("ids", List.of(1), "action", "stop", "params", Map.of())));
     }

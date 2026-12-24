@@ -401,7 +401,12 @@ assert schematic_import_preview["status"] == "ok" and schematic_import_preview["
 assert schematic_import["status"] == "ok" and schematic_import["payload"]["committed"] is True, schematic_import
 assert schematic_import["payload"]["libraryFile"].endswith(".msch"), schematic_import
 assert schematic_import_replay["status"] == "ok", schematic_import_replay
-assert schematic_import_replay["payload"]["libraryFile"] == schematic_import["payload"]["libraryFile"], schematic_import_replay
+assert schematic_import_replay["meta"]["idempotencyReplay"] is True, schematic_import_replay
+assert schematic_import_replay["meta"]["responseBodyRetained"] is False, schematic_import_replay
+assert schematic_import_replay["payload"]["operationId"] == schematic_import["requestId"], schematic_import_replay
+assert schematic_import_replay["payload"]["idempotencyKey"] == "smoke-schematic-import-1", schematic_import_replay
+assert schematic_import_replay["payload"]["state"] == "COMPLETED", schematic_import_replay
+assert schematic_import_replay["payload"]["responseHash"], schematic_import_replay
 assert schematic_library_export["status"] == "ok" and schematic_library_export["payload"]["source"] == "library", schematic_library_export
 assert schematic_library_export["payload"]["width"] == schematic_export["payload"]["width"], schematic_library_export
 assert schematic_library_export["payload"]["height"] == schematic_export["payload"]["height"], schematic_library_export
@@ -492,16 +497,24 @@ assert replay["payload"]["committed"] is True, replay
 assert replay["payload"]["libraryFile"].endswith(".msch"), replay
 assert operation_status["status"] == "ok", operation_status
 assert operation_status["payload"]["operation"]["state"] == "COMPLETED", operation_status
-assert operation_status["payload"]["operation"]["payload"]["libraryFile"] == replay["payload"]["libraryFile"], operation_status
+assert operation_status["payload"]["operation"]["op"] == "schematics.importBase64", operation_status
+assert operation_status["payload"]["operation"]["idempotencyKey"] == "smoke-schematic-import-1", operation_status
+assert operation_status["payload"]["operation"]["responseHash"], operation_status
 assert capabilities["status"] == "ok", capabilities
 assert capabilities["payload"]["operationJournal"]["durable"] is True, capabilities
 assert capabilities["payload"]["operationJournal"]["healthy"] is True, capabilities
 assert capabilities["payload"]["traceHistory"]["durable"] is True, capabilities
 assert capabilities["payload"]["traceHistory"]["healthy"] is True, capabilities
-assert memory_replay["status"] == "ok" and memory_replay["payload"]["newValue"] == 42.5, memory_replay
+assert memory_replay["status"] == "ok", memory_replay
+assert memory_replay["meta"]["idempotencyReplay"] is True, memory_replay
+assert memory_replay["meta"]["responseBodyRetained"] is False, memory_replay
+assert memory_replay["payload"]["idempotencyKey"] == "world-smoke-cell-write-1", memory_replay
+assert memory_replay["payload"]["state"] == "COMPLETED", memory_replay
 assert memory_operation_status["status"] == "ok", memory_operation_status
 assert memory_operation_status["payload"]["operation"]["state"] == "COMPLETED", memory_operation_status
-assert memory_operation_status["payload"]["operation"]["payload"]["newValue"] == 42.5, memory_operation_status
+assert memory_operation_status["payload"]["operation"]["op"] == "memory.writeCell", memory_operation_status
+assert memory_operation_status["payload"]["operation"]["idempotencyKey"] == "world-smoke-cell-write-1", memory_operation_status
+assert memory_operation_status["payload"]["operation"]["responseHash"] == memory_replay["payload"]["responseHash"], memory_operation_status
 print("Mindustry restart: durable schematic and memory mutation replay plus trace-history bootstrap OK")
 PY
 
