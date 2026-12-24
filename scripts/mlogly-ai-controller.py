@@ -3045,10 +3045,12 @@ def main():
        chat_actions=[]; log("CHAT_DUPLICATE_REPLY_SUPPRESSED")
       elif reply and model_requested_no_reply:
        log("CHAT_FALLBACK_REPLY_BYPASS_DUPLICATE_GUARD")
+      chat_reply_to=chat_reply_quote({"chat":chat_batch})
+      chat_response_color=chat_reply_color()
       for action in chat_actions:
        if isinstance(action,dict) and isinstance(action.get("payload"),dict):
-        action["payload"].setdefault("_replyTo",chat_reply_quote({"chat":chat_batch}))
-        action["payload"].setdefault("_chatColor",chat_reply_color())
+        action["payload"].setdefault("_replyTo",chat_reply_to)
+        action["payload"].setdefault("_chatColor",chat_response_color)
       chat_results=execute_actions(chat_actions,"single-agent-chat-model",allow_chat=True) if chat_actions else []
       sent=next((x for x in chat_results if x.get("op")=="chat.send" and x.get("status")=="ok"),None)
       log("CHAT_MODEL_DONE elapsed_ms="+str(elapsed_ms)+" actions="+str(len(chat_actions))+" dispatched="+str(bool(sent))+" verified=False pending="+str(len(chat_pending)))
@@ -3109,10 +3111,12 @@ def main():
       memory["lastModelActions"]=[{"op":x.get("op"),"payload":x.get("payload",{})} for x in unsuppressed_actions[:4] if isinstance(x,dict)]
       if context.get("chatMode")=="conversation":
        actions=filter_chat_turn_actions(actions,context.get("chat",[]))
+       conversation_reply_to=chat_reply_quote(context)
+       conversation_response_color=chat_reply_color()
        for action in actions:
         if isinstance(action,dict) and action.get("op")=="chat.send" and isinstance(action.get("payload"),dict):
-         action["payload"].setdefault("_replyTo",chat_reply_quote(context))
-         action["payload"].setdefault("_chatColor",chat_reply_color())
+         action["payload"].setdefault("_replyTo",conversation_reply_to)
+         action["payload"].setdefault("_chatColor",conversation_response_color)
       else:
        gameplay_chat_replies=[]
        # Model chooses follow-up from fresh scan results.
