@@ -362,8 +362,8 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertNotIn('"operationSchemas":model_operation_schemas', text)
         self.assertIn('GAMEPLAY_API_ERROR_REPAIR_SCHEDULED', text)
         self.assertIn('GAMEPLAY_API_ERROR_RECOVERED_FOR_MODEL', text)
-        self.assertIn('previous_status in ("completed","done","cancelled")', text)
-        self.assertIn('GAMEPLAY_CHAT_CONTEXT_APPENDED', text)
+        self.assertIn('status in ("completed", "done", "cancelled")', text)
+        self.assertIn('GAMEPLAY_CHAT_FOLLOWUP', text)
         self.assertNotIn('is_new_goal=command_text.casefold()!=previous_goal.casefold()', text)
         self.assertIn('"ownerPlayer":owner_player_context', text)
         self.assertIn('owner_chat_id is not None and p.get("id")==owner_chat_id', text)
@@ -788,8 +788,31 @@ class ControllerReliabilityTests(unittest.TestCase):
     def test_direct_agent_address_is_not_silenced_by_classifier_sentinel(self):
         actions = [{"op": "chat.send", "payload": {"message": "__MLONLY_NO_REPLY__"}}]
         filtered = controller.filter_chat_turn_actions(actions, [{"text": "@Mlogly привет"}])
-        self.assertEqual(filtered[0]["payload"]["message"], "На связи. Чем помочь?")
+        self.assertEqual(filtered[0]["payload"]["message"], "На связи. Слушаю.")
         self.assertTrue(controller.is_direct_agent_address([{"text": "@Mlogly привет"}]))
+
+    def test_mali_nickname_address_is_not_silenced(self):
+        for message in ("mali, ответь", "Мали, ты тут?", "@Mali привет", "эй, Мали"):
+            self.assertTrue(controller.is_direct_agent_address([{"text": message}]), message)
+            filtered = controller.filter_chat_turn_actions([{"op": "chat.send", "payload": {"message": "__MLONLY_NO_REPLY__"}}], [{"text": message}])
+            self.assertEqual(filtered[0]["payload"]["message"], "На связи. Слушаю.", message)
+
+    def test_implicit_owner_message_defaults_to_reply(self):
+        for message in ("можешь помочь?", "почему не строится?", "что теперь?", "построй реактор"):
+            filtered = controller.filter_chat_turn_actions([{"op": "chat.send", "payload": {"message": "__MLONLY_NO_REPLY__"}}], [{"text": message}])
+            self.assertEqual(filtered[0]["payload"]["message"], "На связи. Слушаю.", message)
+
+    def test_explicit_other_player_mention_may_be_silent(self):
+        filtered = controller.filter_chat_turn_actions([{"op": "chat.send", "payload": {"message": "__MLONLY_NO_REPLY__"}}], [{"text": "@SurgeYlloy, иди сюда"}])
+        self.assertEqual(filtered, [])
+
+    def test_new_owner_gameplay_command_supersedes_stale_goal(self):
+        source = pathlib.Path(controller.__file__).read_text(encoding="utf-8")
+        self.assertIn('should_replace_active_goal(previous_goal,previous_status,command_text)', source)
+        self.assertIn('GAMEPLAY_CHAT_FOLLOWUP', source)
+        self.assertTrue(controller.should_replace_active_goal("удали источник предметов", "pending", "построй ториевый реактор"))
+        self.assertFalse(controller.should_replace_active_goal("построй ториевый реактор", "pending", "построй ториевый реактор"))
+        self.assertTrue(controller.should_replace_active_goal("удали источник предметов", "completed", "удали источник предметов"))
 
     def test_social_greetings_are_never_gameplay_commands(self):
         for value in ("привет", "Привет Артур!", "hello", "hi", "hola", "你好", "алло"):

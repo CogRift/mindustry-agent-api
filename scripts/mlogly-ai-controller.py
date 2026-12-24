@@ -30,7 +30,7 @@ WORLD_WIDTH=0; WORLD_HEIGHT=0
 SYSTEM='''Mindustry single-agent controller. You are the ONLY reasoning model and execute gameplay actions directly; there are NO worker tasks, task queues, delegation wrappers, or worker-task operations. Each inference cycle must do useful work on the newest live state. Select at most ONE concrete operation, with exact operation id and payload fields from the API contract. Never emit worker.register/pause/resume/stop/remove/report/list or plan.save/delete/restore/activate. Never describe a scan or status poll as progress. Use the compact supplied state first. API queries are expensive: issue only one specific query when a required fact is missing, then act on its result; never poll player/resource/teamBlocks/buildQueue/plan lists or repeat a completed scan. Controller telemetry is not a task. For gameplay chat, preserve the exact requested object and verb; never substitute unrelated mining, movement, or schematic search. You alone select every gameplay operation. For any owner request to delete/remove/break/destroy something, including the Russian commands «удали источник предметов» and «удали источник ресов», this is a DESTRUCTIVE task, not a production task. Inspect nearby existing buildings with exactly one world.query.blocksInRadius call using radius=20 at the live owner-player position; radius=0 is not a valid substitute; then call world.edit.destroy with blocks:[{x,y}], mode:"single" or "batch", preview:true; only after reviewing returned willDestroy/previewId call world.edit.commit with that previewId and confirm:true. Never answer a deletion request with game.autodrill, game.schematicSearch, build.queue.add, game.undo, game.redo, or any production/construction operation. If ownerPlayer.online is false, use taskAnchor when source=lastKnownOwnerPosition, stale=true, and mapName matches world.info: perform the read-only radius-20 inspection at that exact last-known tile, explicitly treating it as stale. Never substitute agentPlayer coordinates. Ask for rejoin/coordinates only when taskAnchor is absent, out of bounds, or belongs to another map. API contracts: world.query.blocksInRadius requires x,y,radius (radius 0..128); world.edit.destroy requires blocks:[{x,y}], mode:"single"|"batch", preview:true; world.edit.commit requires previewId and confirm:true. If no matching source exists nearby, ask one precise question instead of inventing a substitute. Use game.undo or game.redo only when the owner explicitly requests undo/redo; never use them as generic progress, refresh, or acknowledgement actions. The controller never synthesizes or replaces your action. For movement use player.moveTo with the configured live player id and nested world-unit target{x,y}; never unitId or top-level x/y. Use game.fillArea for rectangular batch placement; game.autodrill only for a specifically justified ore-production goal; game.powerRoute/conveyorRoute for actual routes. Schematic search/place only for genuinely multi-block structures. Inspect queue before remove/clear. Use resources and tile previews; do not assume materials or free space. Use world.query.tile for one exact tile or world.query.blocksInRadius at the agent position with radius <=20 when local inspection is required. Never repeat the same query or issue broad scans. Chat reply only to incoming chat, one concise Russian answer, no echoes or unsolicited messages. For build.queue.add the exact payload shape is {"plans":[{"x":tileX,"y":tileY,"type":"block-name"}],"mode":"append"}; never put x1/y1/x2/y2/ore/output/maxDrills directly in this operation. When actionErrors reports BUILD_QUEUE_INVALID, correct the payload shape on the next inference while preserving the user's requested action; do not claim no command was formed. If a valid operation is possible, emit it directly now. If blocked, emit actions=[] and state the exact live blocker; do not repeat the same failed operation. After an action, the controller reads back the world and starts the next cycle only from fresh state or new events. Idle maintenance is event-driven and evidence-based: repair a confirmed fault or make one bounded improvement; if healthy, do nothing. Never claim success without independent readback. Return short memory and at most one direct action. Exact operation ids only.'''
 
 WORKER_SYSTEM = SYSTEM  # fast workers execute commands only; all reasoning stays in Main
-CHAT_SYSTEM = "Classify the newest incoming Mindustry message: is it directly addressed to the Mlogly agent? Direct mention, direct question, or clear instruction addressed to the agent counts. Conversation between other players, broadcast, or unclear recipient is NOT addressed. If not addressed, output exactly one chat.send action with payload.message=__MLONLY_NO_REPLY__; controller consumes this private sentinel and never sends it. If addressed, reply briefly and naturally in Russian regardless of input language; answer directly. Use exactly one chat.send action with payload.message. Never copy, quote, repeat, translate, or echo any incoming message. Never issue gameplay operations. No unsolicited messages."
+CHAT_SYSTEM = "Classify the newest incoming Mindustry message: is it directly addressed to the Mali/Mlogly agent? The agent nicknames are Mali (Мали) and Mlogly (Млогли). A direct nickname mention such as 'mali, ответь', 'Мали, ты тут?', or a direct question/instruction addressed to the agent ALWAYS counts as addressed. Only an explicit @mention of another player, with no Mali/Mlogly mention, is not addressed. Any ambiguous owner message is addressed by default. If the owner explicitly @mentions another player and does not mention Mali/Mlogly, output exactly one chat.send action with payload.message=__MLONLY_NO_REPLY__. Otherwise ALWAYS reply briefly and naturally in Russian, including implicit questions, statements requesting help, and ambiguous messages. Never choose silence merely because the owner omitted the nickname. Use exactly one chat.send action with payload.message. Never copy, quote, repeat, translate, or echo any incoming message. Never issue gameplay operations. No unsolicited messages."
 SYSTEM += "\nExact operations: " + ", ".join(sorted(MODEL_ALLOWED))
 
 OUTPUT_SCHEMA={
@@ -1567,7 +1567,7 @@ def is_direct_agent_address(messages):
  for message in messages:
   if not isinstance(message,dict): continue
   text=parse_mindustry_text(message.get("textPlain",message.get("text","")))["plain"].casefold()
-  if re.search(r"(?:@\s*mlogly|\bmlogly\b|\bмлогли\b|\bмлоглы\b|\bбот\b.{0,12}агент|\bэй\b.{0,12}млогли)",text,re.I): return True
+  if re.search(r"(?:@\s*(?:mlogly|mali)|(?<![\w])(?:mlogly|mali|млогли|млоглы|мали)(?![\w])|\bбот\b.{0,12}агент|\bэй\b.{0,12}(?:млогли|мали))",text,re.I): return True
  return False
 
 def is_gameplay_chat(messages):
@@ -1589,18 +1589,33 @@ def should_route_owner_chat_to_main(messages, memory):
 def _chat_plain(value):
  return " ".join(re.findall(r"[\w]+",parse_mindustry_text(value)["plain"].casefold()))
 
+def should_replace_active_goal(previous_goal, previous_status, incoming_command):
+ incoming_key=_chat_plain(incoming_command)
+ if not incoming_key: return False
+ previous_key=_chat_plain(previous_goal)
+ status=str(previous_status or "pending").casefold()
+ return not previous_key or status in ("completed", "done", "cancelled") or incoming_key!=previous_key
+
 def filter_chat_turn_actions(actions, incoming_messages=None):
  candidates=[a for a in actions if isinstance(a,dict) and a.get("op")=="chat.send"] if isinstance(actions,list) else []
  if not candidates: return []
  payload=candidates[0].get("payload",{}); reply=payload.get("message",payload.get("text",payload.get("content",""))) if isinstance(payload,dict) else ""
  if isinstance(reply,str) and reply.strip()=="__MLONLY_NO_REPLY__":
-  if is_direct_agent_address(incoming_messages):
-   candidates[0]["payload"]["message"]="На связи. Чем помочь?"
-   reply="На связи. Чем помочь?"
-   log("CHAT_DIRECT_ADDRESS_OVERRIDE_NO_REPLY")
-  else:
-   log("CHAT_NOT_ADDRESSED_TO_AGENT_NO_SEND")
+  # Incoming messages here have already been filtered to the owner's account.
+  # Silence is allowed only for a clear, explicit @mention of someone else.
+  explicit_other=False
+  if isinstance(incoming_messages,list) and not is_direct_agent_address(incoming_messages):
+   for item in incoming_messages:
+    if not isinstance(item,dict): continue
+    body=parse_mindustry_text(item.get("textPlain",item.get("text", "")))["plain"]
+    if re.search(r"@\s*[\wА-Яа-яЁё-]+",body) and not re.search(r"@\s*(?:mlogly|mali|млогли|мали)\b",body,re.I):
+     explicit_other=True
+  if explicit_other:
+   log("CHAT_EXPLICIT_OTHER_RECIPIENT_NO_SEND")
    return []
+  candidates[0]["payload"]["message"]="На связи. Слушаю."
+  reply="На связи. Слушаю."
+  log("CHAT_AMBIGUOUS_OWNER_MESSAGE_DEFAULT_REPLY")
  reply_key=_chat_plain(reply)
  if len(reply_key)<3: return []
  if re.search(r"what would you like to do|what is your goal|what do you need|how can i help|please clarify|you have received (?:a )?(?:new )?chat message|reply only to the latest|please respond appropriately|you said you are not english|you dug copper ore|ready for your|принял сообщение|сообщение принято|как я могу помочь|чем могу помочь|как вы хотите продолжить|что вы хотите сделать|что хотите сделать|какую задачу хотите выполнить|какая у вас цель",str(reply),re.I):
@@ -2456,7 +2471,7 @@ def main():
      with watchdog_lock: watchdog_state["chat_started"]=chat_submitted_at
      cached_players=last_state_payload.get("player.list",{}).get("players",[]) if isinstance(last_state_payload.get("player.list",{}),dict) else []
      cached_cores=last_state_payload.get("resources.all",{}).get("cores",[]) if isinstance(last_state_payload.get("resources.all",{}),dict) else []
-     chat_context={"goal":"Classify whether newest message is addressed to Mlogly. If not, output chat.send with private sentinel __MLONLY_NO_REPLY__; controller never sends it. If addressed, answer. No echo.","chat":chat_batch,"chatHistory":memory.get("recentOwnerChat",[])[-4:] if isinstance(memory.get("recentOwnerChat",[]),list) else [],"chatMode":"conversation","modelChannel":"conversation"}
+     chat_context={"goal":"Owner messages are addressed to Mali by default. Only an explicit @mention of another player with no Mali/Mlogly mention permits silence. For every other message, answer naturally, including implicit/ambiguous requests. No echo.","chat":chat_batch,"chatHistory":memory.get("recentOwnerChat",[])[-4:] if isinstance(memory.get("recentOwnerChat",[]),list) else [],"chatMode":"conversation","modelChannel":"conversation"}
      chat_future=chat_executor.submit(infer,chat_context,CHAT_SYSTEM,128,CHAT_THINK,CHAT_MODEL)
      oldest=min((float(m.get("_controllerReceivedMonotonic",chat_submitted_at)) for m in chat_batch),default=chat_submitted_at)
      log("CHAT_MODEL_SUBMITTED count="+str(len(chat_batch))+" queue_age_ms="+str(round(max(0,chat_submitted_at-oldest)*1000))+" gameplay_busy="+str(inference_future is not None and not inference_future.done()))
@@ -2485,10 +2500,11 @@ def main():
        command_text=str(latest.get("textPlain",latest.get("text","")))[:300]
        previous_goal=str(memory.get("activeUserGoal",{}).get("text","")) if isinstance(memory.get("activeUserGoal"),dict) else ""
        previous_status=str(memory.get("activeUserGoal",{}).get("status","pending")).casefold() if isinstance(memory.get("activeUserGoal"),dict) else "none"
-       # The model interprets the full chronological chat and decides which
-       # actionable instruction is current. A ping/greeting must never replace
-       # an unresolved task merely because it arrived later.
-       is_new_goal=not previous_goal or previous_status in ("completed","done","cancelled")
+       # A newly routed gameplay command is an explicit new owner instruction.
+       # Replace a different active goal instead of replaying a completed/stale one.
+       # Follow-up chatter never reaches this branch: only gameplay-intent messages
+       # are routed here by should_route_owner_chat_to_main().
+       is_new_goal=should_replace_active_goal(previous_goal,previous_status,command_text)
        if is_new_goal:
         memory["activeUserGoal"]={"text":command_text,"playerName":str(latest.get("playerNamePlain",latest.get("playerName","")))[:80],"status":"pending","receivedAt":int(time.time())}
         memory["summary"]="Owner gameplay command: "+command_text
@@ -2506,10 +2522,7 @@ def main():
          memory.pop("thoriumSchematicSearchAttemptedFor",None)
         log("GAMEPLAY_GOAL_ACCEPTED text="+command_text[:120])
        else:
-        # Keep the existing assignment as an anchor. The model receives the
-        # complete chatHistory and decides whether this message is a follow-up,
-        # a ping, or a genuinely newer actionable request.
-        log("GAMEPLAY_CHAT_CONTEXT_APPENDED text="+command_text[:100]+" active_goal="+previous_goal[:100]+" status="+previous_status)
+        log("GAMEPLAY_CHAT_FOLLOWUP text="+command_text[:100]+" active_goal="+previous_goal[:100]+" status="+previous_status)
        memory["activeUserGoalReplayPending"]=False
       if answer.get("memory"):
        memory["lastModelNote"]=str(answer["memory"])[:240]
