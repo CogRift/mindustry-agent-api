@@ -1602,8 +1602,9 @@ public final class AgentApiV1 {
             flush.setAccessible(true);
             for(BuildPlan plan:plans){
                 if(plan==null)continue;BuildPlan copy=plan.copy();
-                if(copy.block!=null){arc.struct.Seq<BuildPlan> one=new arc.struct.Seq<>();one.add(copy);flush.invoke(input,one);}
-                else if(copy.breaking)unit.plans().addLast(copy);
+                // Preserve breaking intent explicitly across BuildPlan.copy().
+                copy.breaking=plan.breaking;
+                if(copy.block!=null||copy.breaking){arc.struct.Seq<BuildPlan> one=new arc.struct.Seq<>();one.add(copy);flush.invoke(input,one);}
             }
         }catch(ReflectiveOperationException|RuntimeException failure){
             throw new ApiException("BUILD_QUEUE_COMMIT_FAILED","Mindustry rejected the native build queue commit: "+failure.getMessage(),409,false,
@@ -1843,7 +1844,7 @@ public final class AgentApiV1 {
                     }
                     modified.add(AgentJson.object("x",x,"y",y,"submitted",true));
                 }
-            }catch(ApiException failure){failed.add(AgentJson.object("x",x,"y",y,"reason",failure.code));}
+            }catch(ApiException failure){failed.add(AgentJson.object("x",x,"y",y,"reason",failure.code,"message",failure.getMessage(),"details",failure.details));}
         }
         return AgentJson.object("previewId",null,"placed",placed,"destroyed",destroyed,"modified",modified,"failed",failed,"syncState","pending");
     }

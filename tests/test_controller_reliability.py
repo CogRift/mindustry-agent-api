@@ -99,16 +99,12 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertNotIn("plan.activate", controller.FAST_WORKER_DELEGATED_OPS)
         self.assertIn("player.moveTo", controller.FAST_WORKER_DELEGATED_OPS)
 
-    def test_fast_worker_rejects_nested_plan_save_without_api_dispatch(self):
+    def test_fast_worker_task_wrappers_are_disabled(self):
         worker = {"id": "fast-command", "task": json.dumps({"op": "plan.save", "payload": {"code": "PLAN_1"}})}
-        with patch.object(controller, "report_worker") as report, patch.object(controller, "tty") as tty, \
-             patch.object(controller, "execute_actions") as execute, patch.object(controller, "log"):
+        with patch.object(controller, "execute_actions") as execute:
             result = controller.run_worker(worker, {"players": {"players": []}})
-        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["status"], "disabled")
         execute.assert_not_called()
-        self.assertEqual(report.call_args.args[1], "error")
-        self.assertTrue(any("worker.stop" in call.args[0][0] for call in tty.call_args_list))
-
     def test_plan_delete_is_deterministic_and_requires_owner_named_live_plan(self):
         context = {"plans": {"plans": [{"name": "base-defense"}]}}
         self.assertIsNone(controller.deterministic_plan_delete_action(context, [{"text": "привет"}]))
@@ -137,40 +133,26 @@ class ControllerReliabilityTests(unittest.TestCase):
 
     def test_model_operation_enum_allows_chat_workers_but_excludes_hallucinated_operations(self):
         allowed = controller.OUTPUT_SCHEMA["properties"]["actions"]["items"]["properties"]["op"]["enum"]
-        for op in ("build.queue.add", "game.autodrill", "game.conveyorRoute", "chat.send", "worker.register", "worker.pause", "worker.resume", "worker.stop", "worker.remove"):
+        for op in ("build.queue.add", "game.autodrill", "game.conveyorRoute", "chat.send"):
             self.assertIn(op, allowed)
+        for op in ("worker.register", "worker.pause", "worker.resume", "worker.stop", "worker.remove"):
+            self.assertNotIn(op, allowed)
         for op in ("world.query.blocksInRadius", "resources.all", "worker.list", "worker.find", "worker.runnable", "world.query.blocksInRadiusNext"):
             self.assertNotIn(op, allowed)
-    def test_main_coordinator_delegates_to_fast_workers_and_keeps_chat_fast(self):
+    def test_main_coordinator_uses_direct_single_agent_execution(self):
         source = pathlib.Path(controller.__file__).read_text(encoding="utf-8")
-        main_source = source[source.index("def main():"):source.index('if __name__==')]
-        self.assertIn('ThreadPoolExecutor(max_workers=1,thread_name_prefix="mlogly-main")', main_source)
-        self.assertIn('ThreadPoolExecutor(max_workers=1,thread_name_prefix="mlogly-chat-fast")', main_source)
-        self.assertIn('ThreadPoolExecutor(max_workers=2,thread_name_prefix="mlogly-fast-worker")', main_source)
-        self.assertIn("MAIN_COMMAND_DELEGATED", source)
-        self.assertIn("FAST_WORKER_SUBMITTED", source)
-        self.assertIn('raw worker.list {}', main_source)
-        self.assertIn("WATCHDOG_LOOP_STALLED", source)
-        self.assertIn("WATCHDOG_MAIN_INFERENCE_STALLED", source)
-        self.assertIn("WATCHDOG_LOOP_RECOVERY", source)
-        self.assertIn("os._exit(70)", source)
-        self.assertIn("MAIN_THINK", source)
-        self.assertIn("CHAT_SYSTEM", source)
-        self.assertIn("chat_pending[-8:]", main_source)
-        self.assertNotIn("planner_future", main_source)
-        self.assertNotIn("planner_executor", main_source)
-        self.assertIn("Never issue raw tile/radius scans", controller.SYSTEM)
-        self.assertIn("game.autodrill", controller.SYSTEM)
-        self.assertNotIn("Принял сообщение", controller.SYSTEM + source)
-        allowed = controller.OUTPUT_SCHEMA["properties"]["actions"]["items"]["properties"]["op"]["enum"]
-        self.assertIn("worker.register", allowed)
-        self.assertIn("chat.send", allowed)
-    def test_main_can_register_fast_build_queue_command(self):
+        self.assertFalse(controller.WORKERS_ENABLED)
+        self.assertFalse({"worker.register", "worker.pause", "worker.resume", "worker.stop", "worker.remove"} & controller.MODEL_ALLOWED)
+        self.assertIn("MAIN_DIRECT_ACTION", source)
+        self.assertNotIn("MAIN_COMMAND_DELEGATED", source)
+    def test_model_cannot_register_fast_build_queue_command(self):
         task = json.dumps({"op": "build.queue.add", "payload": {"plans": [{"x": 3, "y": 4, "type": "micro-processor"}]}})
-        with patch.object(controller, "tty", return_value=[{"status": "ok", "payload": {"id": "fast-command", "state": "RUNNING"}}]):
-            result = controller.execute_actions([{"op": "worker.register", "payload": {"id": "fast-command", "task": task, "priority": 100, "persistent": False}}], "main-control", allow_build=True, allow_player=True)
-        self.assertEqual(result[0]["status"], "ok")
-
+        action = {"op": "worker.register", "payload": {"id": "fast-command", "task": task, "priority": 100, "persistent": False}}
+        self.assertNotIn("worker.register", controller.MODEL_ALLOWED)
+        with patch.object(controller, "tty") as tty:
+            result = controller.execute_actions([action], "main-control", allow_build=True, allow_player=True)
+        self.assertFalse(any(row.get("status")=="ok" for row in result))
+        tty.assert_not_called()
     def test_fast_command_success_report_requires_world_readback(self):
         audit = [{"action": {"op": "build.queue.add", "payload": {}}, "readback": {"verified": True}, "stateChanged": True}]
         detail = json.dumps({"op": "build.queue.add", "status": "ok", "audit": audit})
@@ -190,16 +172,13 @@ class ControllerReliabilityTests(unittest.TestCase):
         lanes = {controller.WORKER_LANES[name] for name in ("fast-command", "surge-production", "explore", "defense-perimeter")}
         self.assertEqual(lanes, {"world-mutation"})
 
-    def test_stopped_fast_command_never_dispatches_world_action(self):
+    def test_stopped_fast_command_is_disabled_without_dispatch(self):
         import threading
         cancelled = threading.Event(); cancelled.set()
-        task = json.dumps({"op": "build.queue.add", "payload": {"plans": [{"x": 1, "y": 1, "type": "micro-processor"}]}})
-        with patch.object(controller, "execute_actions") as execute, patch.object(controller, "report_worker") as report:
-            result = controller.run_worker({"id": "fast-command", "task": task}, {"players": {"players": []}}, cancelled)
+        with patch.object(controller, "execute_actions") as execute:
+            result = controller.run_worker({"id": "fast-command", "task": "{}"}, {"players": {"players": []}}, cancelled)
+        self.assertEqual(result["status"], "disabled")
         execute.assert_not_called()
-        report.assert_called_once()
-        self.assertEqual(result["status"], "cancelled")
-
     def test_radius_scan_automatically_consumes_pages_and_counts_ore(self):
         with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
             self.isolated(stack, pathlib.Path(td))
@@ -290,19 +269,12 @@ class ControllerReliabilityTests(unittest.TestCase):
             self.assertEqual(request["think"], False)
             self.assertEqual(request["options"], {"num_predict": 128, "num_ctx": controller.MODEL_NUM_CTX, "num_gpu": 999, "num_batch": 128, "temperature": 0.1})
 
-    def test_fast_command_worker_executes_without_model_inference(self):
-        task = json.dumps({"op": "build.queue.add", "payload": {"plans": [{"x": 4, "y": 5, "type": "micro-processor"}]}})
-        result_row = {"op": "build.queue.add", "status": "ok", "verified": True, "readback": {"verified": True}}
-        with patch.object(controller.urllib.request, "urlopen") as urlopen, \
-             patch.object(controller, "execute_actions", return_value=[result_row]) as execute, \
-             patch.object(controller, "report_worker") as report, \
-             patch.object(controller, "tty", return_value=[{"status": "ok", "payload": {}}]):
-            result = controller.run_worker({"id": "fast-command", "task": task}, {"players": {"players": []}})
-        urlopen.assert_not_called()
-        execute.assert_called_once()
-        report.assert_called_once()
-        self.assertEqual(result["status"], "completed")
-        self.assertTrue(result["verified"])
+    def test_fast_command_worker_execution_is_disabled_in_single_agent_mode(self):
+        worker = {"id": "fast-command", "task": json.dumps({"op": "build.queue.add", "payload": {"plans": []}})}
+        with patch.object(controller, "execute_actions") as execute:
+            result = controller.run_worker(worker, {"players": {"players": []}})
+        self.assertEqual(result["status"], "disabled")
+        execute.assert_not_called()
     def test_http400_chat_retry_preserves_message_and_allows_chat_send(self):
         captured = []
         response = {"message": {"content": json.dumps({"memory": "replied", "actions": [{"op": "chat.send", "payload": {"message": "Привет!"}}], "workerReports": []})}}
@@ -360,19 +332,16 @@ class ControllerReliabilityTests(unittest.TestCase):
         client.call("build.queue.add", payload)
         self.assertNotEqual(captured[0]["idempotencyKey"], captured[1]["idempotencyKey"])
 
-    def test_unsupported_worker_is_reported_blocked_without_inference(self):
-        with patch.object(controller, "infer") as infer, patch.object(controller, "report_worker") as report:
-            result = controller.run_worker({"id": "runtime-auditor", "task": "audit"}, {"players": {"players": []}})
-        infer.assert_not_called()
-        report.assert_called_once()
-        self.assertEqual(report.call_args.args[:2], ("runtime-auditor", "blocked"))
-        self.assertEqual(result["status"], "blocked")
-    def test_routine_worker_fastpath_reports_no_action_without_model(self):
-        with patch.object(controller, "infer") as infer, patch.object(controller, "report_worker") as report:
-            result = controller.run_worker({"id": "explore", "task": "explore"}, {"players": {"players": []}, "coreLocations": []})
-        infer.assert_not_called()
-        report.assert_called_once()
-        self.assertEqual(result["status"], "error")
+    def test_unsupported_worker_is_ignored_in_single_agent_mode(self):
+        with patch.object(controller, "execute_actions") as execute:
+            result = controller.run_worker({"id": "unknown", "task": "audit"}, {"players": {"players": []}})
+        self.assertEqual(result["status"], "disabled")
+        execute.assert_not_called()
+    def test_routine_worker_execution_is_disabled(self):
+        with patch.object(controller, "execute_actions") as execute:
+            result = controller.run_worker({"id": "surge-production", "task": "produce"}, {"players": {"players": []}})
+        self.assertEqual(result["status"], "disabled")
+        execute.assert_not_called()
     def test_api_error_classes(self):
         self.assertEqual(controller.classify_api_error("NETWORK_ERROR"), "api_unreachable")
         self.assertEqual(controller.classify_api_error("PROVIDER_RESTARTED"), "rebootstrap")
@@ -407,6 +376,15 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(result, [action])
         self.assertEqual(controller.explicit_goal_state(memory), "blocked")
 
+
+    def test_destructive_thorium_goal_never_uses_build_fallback(self):
+        memory = {"activeUserGoal": {"text": "удали все задания и сломай ториевый реактор", "status": "in_progress"}}
+        context = {"players": {"players": [{"name": "Surge Ylloy", "x": 800, "y": 800}]}, "chat": [], "buildQueue": {"plans": []}}
+        action = {"op": "build.queue.add", "payload": {"plans": [{"x": 100, "y": 100, "type": "thorium-reactor"}]}}
+        with patch.object(controller, "log"), patch.object(controller, "tty") as tty:
+            self.assertIsNone(controller.deterministic_thorium_reactor_build_action(context, memory, []))
+            self.assertEqual(controller.reject_goal_misaligned_builds([action], memory), [])
+        tty.assert_not_called()
 
     def test_thorium_reactor_direct_fallback_queues_one_block_after_preview(self):
         memory = {"activeUserGoal": {"text": "построй ториевый реактор", "status": "pending"}}
@@ -702,6 +680,16 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(result, [])
         self.assertNotIn("lastProgressFallbackAt", memory)
         autodrill.assert_not_called()
+
+    def test_main_loop_has_no_periodic_idle_or_worker_task_scheduler_and_continues_direct_actions(self):
+        import inspect
+        source = inspect.getsource(controller.main)
+        self.assertNotIn("idle_maintenance_due(", source)
+        self.assertNotIn("raw worker.list {}", source)
+        self.assertNotIn("worker_executor", source)
+        self.assertIn("MAIN_CYCLE_CONTINUE", source)
+        self.assertIn("read_only_chain_limit", source)
+        self.assertIn("IDLE_MAINTENANCE_EVENT_WAKE", source)
 
     def test_idle_maintenance_runs_only_without_an_explicit_goal_or_busy_work(self):
         self.assertTrue(controller.idle_maintenance_due(120, 0, 60, {"activeUserGoal": None}))
@@ -1154,21 +1142,19 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertTrue(all(x["error"]["code"] == "TEST_MUTATION_DISABLED" for x in result))
         self.assertEqual(calls, [])
 
-    def test_main_chat_and_fast_worker_executors_are_separate(self):
+    def test_main_and_chat_use_separate_executors_without_worker_executor(self):
         import inspect
         source = inspect.getsource(controller.main)
         self.assertIn('ThreadPoolExecutor(max_workers=1,thread_name_prefix="mlogly-main")', source)
         self.assertIn('ThreadPoolExecutor(max_workers=1,thread_name_prefix="mlogly-chat-fast")', source)
-        self.assertIn('ThreadPoolExecutor(max_workers=2,thread_name_prefix="mlogly-fast-worker")', source)
-        self.assertIn("worker_futures", source)
-        self.assertIn('raw worker.list {}', source)
+        self.assertNotIn('mlogly-fast-worker', source)
+        self.assertNotIn('raw worker.list {}', source)
         self.assertIn("SINGLE_AGENT_CYCLE_SUBMITTED", source)
         self.assertIn("WATCHDOG_STARTED", source)
-        self.assertIn("os._exit(70)", source)
         self.assertNotIn("planner_future", source)
         self.assertNotIn("planner_executor", source)
         allowed = controller.OUTPUT_SCHEMA["properties"]["actions"]["items"]["properties"]["op"]["enum"]
-        self.assertIn("worker.register", allowed)
+        self.assertNotIn("worker.register", allowed)
         self.assertIn("chat.send", allowed)
         self.assertNotIn("Принял сообщение", controller.SYSTEM + source)
     def test_world_unit_coordinates_are_converted_to_tile_coordinates_for_tile_queries(self):
@@ -1342,12 +1328,11 @@ class ControllerReliabilityTests(unittest.TestCase):
             self.assertEqual(result[0]["status"], "blocked")
             self.assertEqual(result[0]["error"]["code"], "UNVERIFIED_SESSION_CLAIM")
 
-    def test_worker_scan_without_mutation_is_reported_as_error(self):
-        with patch.dict(controller.ACTIVE_POSSESSIONS, {}, clear=True), patch.object(controller, "infer") as infer, patch.object(controller, "report_worker") as report:
-            result = controller.run_worker({"id": "explore", "task": "scan"}, {"players": {"players": []}, "coreLocations": []})
-        infer.assert_not_called()
-        report.assert_called_once()
-        self.assertEqual(result["status"], "error")
+    def test_worker_scan_task_is_disabled(self):
+        with patch.object(controller, "execute_actions") as execute:
+            result = controller.run_worker({"id": "fast-command", "task": json.dumps({"op": "game.schematicSearch", "payload": {"query": "reactor"}})}, {"players": {"players": []}})
+        self.assertEqual(result["status"], "disabled")
+        execute.assert_not_called()
     def test_build_readback_accepts_completed_tile_when_queue_has_drained(self):
         def fake_tty(lines, **kwargs):
             if "build.queue.list" in lines[0]:
@@ -1387,12 +1372,11 @@ class ControllerReliabilityTests(unittest.TestCase):
         payload = controller.normalize_action_payload("unit.list", {"teamId": 1, "typeFilter": "worker", "radius": 120})
         self.assertEqual(payload, {"team": 1, "radius": 120})
 
-    def test_worker_without_action_reports_error_not_success(self):
-        with patch.dict(controller.ACTIVE_POSSESSIONS, {}, clear=True), patch.object(controller, "infer") as infer, patch.object(controller, "report_worker") as report:
-            result = controller.run_worker({"id": "explore", "task": "scan", "priority": 1}, {"players": {"players": []}, "coreLocations": []})
-        infer.assert_not_called()
-        report.assert_called_once()
-        self.assertEqual(result["status"], "error")
+    def test_worker_without_action_is_disabled(self):
+        with patch.object(controller, "execute_actions") as execute:
+            result = controller.run_worker({"id": "fast-command", "task": "{}"}, {"players": {"players": []}})
+        self.assertEqual(result["status"], "disabled")
+        execute.assert_not_called()
     def test_player_move_readback_requires_coordinate_delta_toward_target(self):
         with ExitStack() as stack:
             stack.enter_context(patch.object(controller, "tty", return_value=[{"status": "ok", "payload": {"id": 7, "x": 18.0, "y": 20.0}}]))
