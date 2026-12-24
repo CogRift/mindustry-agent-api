@@ -27,7 +27,7 @@ EVENT_SEEN={}
 CHAT_DEDUPE_WINDOW=300.0
 CHAT_ID_DEDUPE_WINDOW=1800.0
 WORLD_WIDTH=0; WORLD_HEIGHT=0
-SYSTEM='''Mindustry single-agent controller. You are the ONLY reasoning model and execute gameplay actions directly; there are NO worker tasks, task queues, delegation wrappers, or worker-task operations. Each inference cycle must do useful work on the newest live state. Select at most ONE concrete operation, with exact operation id and payload fields from the API contract. Never emit worker.register/pause/resume/stop/remove/report/list or plan.save/delete/restore/activate. Never describe a scan or status poll as progress. Use live world/API data, not stale memory. For gameplay chat, preserve the exact requested object and verb; never substitute unrelated mining, movement, or schematic search. You alone select every gameplay operation. For any owner request to delete/remove/break/destroy something, including the Russian commands «удали источник предметов» and «удали источник ресов», this is a DESTRUCTIVE task, not a production task. Inspect nearby existing buildings with world.query.blocksInRadius (radius <=20) at the live owner-player position; then call world.edit.destroy with blocks:[{x,y}], mode:"single" or "batch", preview:true; only after reviewing returned willDestroy/previewId call world.edit.commit with that previewId and confirm:true. Never answer a deletion request with game.autodrill, game.schematicSearch, build.queue.add, game.undo, game.redo, or any production/construction operation. If ownerPlayer.online is false, or ownerPlayer is missing, never substitute agentPlayer coordinates for «рядом со мной»; ask the owner to rejoin or provide exact coordinates. API contracts: world.query.blocksInRadius requires x,y,radius (radius 0..128); world.edit.destroy requires blocks:[{x,y}], mode:"single"|"batch", preview:true; world.edit.commit requires previewId and confirm:true. If no matching source exists nearby, ask one precise question instead of inventing a substitute. The controller never synthesizes or replaces your action. For movement use player.moveTo with the configured live player id and nested world-unit target{x,y}; never unitId or top-level x/y. Use game.fillArea for rectangular batch placement; game.autodrill only for a specifically justified ore-production goal; game.powerRoute/conveyorRoute for actual routes. Schematic search/place only for genuinely multi-block structures. Inspect queue before remove/clear. Use resources and tile previews; do not assume materials or free space. Use world.query.tile for one exact tile or world.query.blocksInRadius at the agent position with radius <=20 when local inspection is required. Never repeat the same query or issue broad scans. Chat reply only to incoming chat, one concise Russian answer, no echoes or unsolicited messages. For build.queue.add the exact payload shape is {"plans":[{"x":tileX,"y":tileY,"type":"block-name"}],"mode":"append"}; never put x1/y1/x2/y2/ore/output/maxDrills directly in this operation. When actionErrors reports BUILD_QUEUE_INVALID, correct the payload shape on the next inference while preserving the user's requested action; do not claim no command was formed. If a valid operation is possible, emit it directly now. If blocked, emit actions=[] and state the exact live blocker; do not repeat the same failed operation. After an action, the controller reads back the world and starts the next cycle only from fresh state or new events. Idle maintenance is event-driven and evidence-based: repair a confirmed fault or make one bounded improvement; if healthy, do nothing. Never claim success without independent readback. Return short memory and at most one direct action. Exact operation ids only.'''
+SYSTEM='''Mindustry single-agent controller. You are the ONLY reasoning model and execute gameplay actions directly; there are NO worker tasks, task queues, delegation wrappers, or worker-task operations. Each inference cycle must do useful work on the newest live state. Select at most ONE concrete operation, with exact operation id and payload fields from the API contract. Never emit worker.register/pause/resume/stop/remove/report/list or plan.save/delete/restore/activate. Never describe a scan or status poll as progress. Use live world/API data, not stale memory. For gameplay chat, preserve the exact requested object and verb; never substitute unrelated mining, movement, or schematic search. You alone select every gameplay operation. For any owner request to delete/remove/break/destroy something, including the Russian commands «удали источник предметов» and «удали источник ресов», this is a DESTRUCTIVE task, not a production task. Inspect nearby existing buildings with world.query.blocksInRadius (radius <=20) at the live owner-player position; then call world.edit.destroy with blocks:[{x,y}], mode:"single" or "batch", preview:true; only after reviewing returned willDestroy/previewId call world.edit.commit with that previewId and confirm:true. Never answer a deletion request with game.autodrill, game.schematicSearch, build.queue.add, game.undo, game.redo, or any production/construction operation. If ownerPlayer.online is false, or ownerPlayer is missing, never substitute agentPlayer coordinates for «рядом со мной»; ask the owner to rejoin or provide exact coordinates. API contracts: world.query.blocksInRadius requires x,y,radius (radius 0..128); world.edit.destroy requires blocks:[{x,y}], mode:"single"|"batch", preview:true; world.edit.commit requires previewId and confirm:true. If no matching source exists nearby, ask one precise question instead of inventing a substitute. Use game.undo or game.redo only when the owner explicitly requests undo/redo; never use them as generic progress, refresh, or acknowledgement actions. The controller never synthesizes or replaces your action. For movement use player.moveTo with the configured live player id and nested world-unit target{x,y}; never unitId or top-level x/y. Use game.fillArea for rectangular batch placement; game.autodrill only for a specifically justified ore-production goal; game.powerRoute/conveyorRoute for actual routes. Schematic search/place only for genuinely multi-block structures. Inspect queue before remove/clear. Use resources and tile previews; do not assume materials or free space. Use world.query.tile for one exact tile or world.query.blocksInRadius at the agent position with radius <=20 when local inspection is required. Never repeat the same query or issue broad scans. Chat reply only to incoming chat, one concise Russian answer, no echoes or unsolicited messages. For build.queue.add the exact payload shape is {"plans":[{"x":tileX,"y":tileY,"type":"block-name"}],"mode":"append"}; never put x1/y1/x2/y2/ore/output/maxDrills directly in this operation. When actionErrors reports BUILD_QUEUE_INVALID, correct the payload shape on the next inference while preserving the user's requested action; do not claim no command was formed. If a valid operation is possible, emit it directly now. If blocked, emit actions=[] and state the exact live blocker; do not repeat the same failed operation. After an action, the controller reads back the world and starts the next cycle only from fresh state or new events. Idle maintenance is event-driven and evidence-based: repair a confirmed fault or make one bounded improvement; if healthy, do nothing. Never claim success without independent readback. Return short memory and at most one direct action. Exact operation ids only.'''
 
 WORKER_SYSTEM = SYSTEM  # fast workers execute commands only; all reasoning stays in Main
 CHAT_SYSTEM = "Reply briefly and naturally in Russian to ONLY the newest incoming Mindustry chat message, regardless of the input language. Answer the actual question directly; do not ask generic follow-up questions such as what the user wants or what their goal is. Use exactly one chat.send action with payload.message. Never copy, quote, repeat, translate, or echo any incoming message, even partially; respond to its intent instead. Never issue gameplay or worker operations. No unsolicited messages. Do not claim the session ended, the player disconnected, or request a world/game restart; chat context is not authoritative live session state."
@@ -212,6 +212,7 @@ def actionable_event(event):
 def explicit_goal_state(memory):
  goal=memory.get("activeUserGoal",{}) if isinstance(memory,dict) else {}
  if not isinstance(goal,dict) or not str(goal.get("text","")).strip(): return "none"
+ if is_social_chat_message(goal.get("text","")): return "none"
  status=str(goal.get("status","pending")).casefold()
  return status if status in ("pending","in_progress","blocked") else "none"
 
@@ -278,6 +279,9 @@ def compact_inference_context(context):
   "goal":str(context.get("goal",""))[:1200],
   "chatMode":context.get("chatMode"),
   "agentPlayer":{k:agent.get(k) for k in ("id","team","x","y","tileX","tileY","unitId")},
+  "ownerPlayer":{k:context.get("ownerPlayer",{}).get(k) for k in ("online","playerId","name","x","y","tileX","tileY","team","dead","health")} if isinstance(context.get("ownerPlayer"),dict) else {},
+  "taskAnchor":compact_value(context.get("taskAnchor",{}),240),
+  "ownerConversation":str(context.get("ownerConversation", ""))[-1500:],
 
   "coreLocations":[{k:c.get(k) for k in ("x","y","teamId")} for c in cores[:24] if isinstance(c,dict)],
   "resources":context.get("resources",{}),
@@ -383,13 +387,14 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
   thinking=str(message.get("thinking","") or "")
   if effective_think and allow_reasoning_finalize and (not content.strip() or "{" not in content):
    final_context={}
-   for key in ("goal","chatMode","agentPlayer","ownerPlayer","ownerConversation","coreLocations","resources","buildCapability","buildQueue","building","plans","chat","chatHistory","memory","actionErrors"):
+   for key in ("goal","chatMode","agentPlayer","ownerPlayer","taskAnchor","ownerConversation","coreLocations","resources","buildCapability","buildQueue","building","plans","chat","chatHistory","memory","actionErrors"):
     if key not in request_context: continue
     value=request_context[key]
     if key=="goal": final_context[key]=str(value)[:700]
     elif key=="chat": final_context[key]=value[-1:] if isinstance(value,list) else []
     elif key=="chatHistory": final_context[key]=value[-12:] if isinstance(value,list) else []
-    elif key=="ownerPlayer": final_context[key]=compact_value(value,240)
+    elif key=="ownerPlayer": final_context[key]=compact_value(value,320)
+    elif key=="taskAnchor": final_context[key]=compact_value(value,180)
     elif key=="ownerConversation": final_context[key]=str(value)[-1200:]
     elif key=="coreLocations": final_context[key]=value[:6] if isinstance(value,list) else []
     elif key in ("resources","buildQueue","building","plans","memory","actionErrors"): final_context[key]=compact_value(value,500 if key in ("resources","memory") else 350)
@@ -1354,6 +1359,63 @@ def parse_mindustry_text(value):
   segments.append({"text":tail,"color":color or "default"}); plain.append(tail)
  return {"raw":raw,"plain":"".join(plain),"segments":segments}
 
+def canonical_mindustry_name(value):
+ plain=parse_mindustry_text(value)["plain"].strip().casefold()
+ return "".join(ch for ch in plain if ch.isalnum())
+
+def is_social_chat_message(value):
+ if isinstance(value,dict): raw=value.get("textPlain",value.get("text",value.get("message","")))
+ else: raw=value
+ plain=parse_mindustry_text(raw)["plain"].strip().casefold()
+ words=" ".join(re.findall(r"[\w]+",plain,flags=re.UNICODE))
+ if not words: return False
+ return bool(re.fullmatch(r"(?:привет|прив|здравствуй|здравствуйте|доброе утро|добрый день|добрый вечер|ку|здарова|ало|алло|hello|hi|hey|hola|bonjour|ciao|你好|嗨|приветствую)(?:\s+[\w-]{1,24})?",words,re.UNICODE))
+
+def repair_social_active_goal(memory):
+ if not isinstance(memory,dict): return None
+ goal=memory.get("activeUserGoal")
+ if not isinstance(goal,dict) or not is_social_chat_message(goal.get("text","")): return None
+ history=memory.get("recentOwnerChat",[])
+ candidate=next((m for m in reversed(history if isinstance(history,list) else []) if isinstance(m,dict) and not is_social_chat_message(m) and is_gameplay_chat([m])),None)
+ if candidate:
+  text=str(candidate.get("textPlain",candidate.get("text",""))).strip()
+  memory["activeUserGoal"]={"text":text,"playerName":str(candidate.get("playerNamePlain",candidate.get("playerName",goal.get("playerName",""))))[:80],"status":"pending","recoveredFromSocialGoal":True}
+  memory["activeUserGoalReplayPending"]=True
+  return text
+ memory["activeUserGoal"]={}
+ memory["activeUserGoalReplayPending"]=False
+ return "cleared"
+
+DELETE_REPAIR_OPERATIONS={"world.query.blocksInRadius","world.edit.destroy","world.edit.commit"}
+
+def is_destructive_goal(value):
+ if isinstance(value,dict): value=value.get("textPlain",value.get("text",""))
+ text=parse_mindustry_text(value)["plain"].casefold()
+ return bool(re.search(r"удал|убери|снес|разруш|сломай|уничтож|\b(delete|remove|destroy|demolish|break)\b",text,re.I))
+
+def clear_unrelated_gameplay_repair(memory):
+ if not isinstance(memory,dict): return False
+ goal=memory.get("activeUserGoal") if isinstance(memory.get("activeUserGoal"),dict) else {}
+ pending=memory.get("gameplayRepairPending") if isinstance(memory.get("gameplayRepairPending"),dict) else None
+ if not pending or not is_destructive_goal(goal): return False
+ op=str(pending.get("op", ""))
+ if op in DELETE_REPAIR_OPERATIONS: return False
+ memory.pop("gameplayRepairPending",None)
+ memory["gameplayActionRepairAttempts"]=0
+ return True
+
+def relevant_gameplay_action_errors(memory, feedback):
+ if not isinstance(feedback,dict) or not isinstance(feedback.get("actionErrors"),list): return []
+ pending=memory.get("gameplayRepairPending") if isinstance(memory,dict) else None
+ if not isinstance(pending,dict): return []
+ goal=memory.get("activeUserGoal") if isinstance(memory.get("activeUserGoal"),dict) else {}
+ op=str(pending.get("op", ""))
+ if is_destructive_goal(goal) and op not in DELETE_REPAIR_OPERATIONS: return []
+ for row in reversed(feedback["actionErrors"]):
+  if isinstance(row,dict) and row.get("op")==op:
+   return [row]
+ return []
+
 def fast_chat_reply(messages):
  if not isinstance(messages,list) or len(messages)!=1: return None
  value=str(messages[0].get("textPlain", parse_mindustry_text(messages[0].get("text", ""))["plain"])).strip().casefold()
@@ -1388,9 +1450,19 @@ def fast_chat_reply(messages):
 
 def is_gameplay_chat(messages):
  if not isinstance(messages,list): return False
- text=" ".join(str(m.get("textPlain",m.get("text",""))) for m in messages if isinstance(m,dict)).casefold()
+ valid_messages=[m for m in messages if isinstance(m,dict)]
+ if valid_messages and all(is_social_chat_message(m) for m in valid_messages): return False
+ text=" ".join(str(m.get("textPlain",m.get("text",""))) for m in valid_messages).casefold()
  patterns=(r"постро|строительств|поставь|установи|размести|заполн|сделай|создай|добавь|убери|удали|отмени|откат|повтори|перемест|передвин|двигай|иди к|езжай|атак|защит|исслед|проскан|найди|добы|бур|скваж|копай|копать|свинец|медь|титан|торий|уголь|графит|бериллий|конвейер|лента|мост|питан|энерг|электр|турел|башн|схем|чертеж|план|запусти|подключ|пролож|почини|исправь|проверь|поставк",r"\b(build|place|put|fill|make|create|add|remove|delete|undo|redo|move|go to|attack|defend|explore|scan|find|mine|dig|lead|copper|titanium|thorium|coal|graphite|beryllium|drill|conveyor|belt|bridge|power|turret|schematic|blueprint|plan|connect|route|repair|fix|check)\b",r"почему.{0,30}(не стро|не двига|не работа|не действ)|что с (агент|строительств|баз)|заставь.{0,30}(стро|двиг|добы)")
  return any(re.search(pattern,text,re.I) for pattern in patterns)
+
+def should_route_owner_chat_to_main(messages, memory):
+ if not isinstance(messages,list) or not messages: return False
+ # Greetings/pings are conversation, not follow-up gameplay instructions;
+ # they must not repeatedly restart the active gameplay inference cycle.
+ if all(is_social_chat_message(m) for m in messages if isinstance(m,dict)):
+  return False
+ return is_gameplay_chat(messages) or explicit_goal_state(memory)!="none"
 
 def _chat_plain(value):
  return " ".join(re.findall(r"[\w]+",parse_mindustry_text(value)["plain"].casefold()))
@@ -1781,7 +1853,7 @@ def active_user_goal_prompt(memory):
  if not isinstance(goal,dict): return ""
  status=str(goal.get("status","pending")).casefold()
  text=str(goal.get("text","")).strip()
- if not text or status not in ("pending","in_progress","blocked"): return ""
+ if not text or is_social_chat_message(text) or status not in ("pending","in_progress","blocked"): return ""
  return "Continue executing the owner's explicit active assignment: "+text+". This assignment has priority even if an earlier attempt marked it blocked. Re-check the live world and retry only after a fresh preview/state read; do not switch to unrelated maintenance. Never repeat a schematic search for a native single block. "
 
 def active_plan_requested(plan_state, memory, incoming_messages=None):
@@ -2128,12 +2200,22 @@ def main():
    log("OWNER_CHAT_HISTORY_HYDRATED count="+str(len(memory["recentOwnerChat"])))
   except Exception as history_error:
    log("OWNER_CHAT_HISTORY_HYDRATE_FAILED error="+type(history_error).__name__)
- if not memory.get("activeUserGoal") and not (isinstance(memory.get("blockedGoal"),dict) and memory["blockedGoal"].get("status")=="BLOCKED") and previous_commands and isinstance(previous_commands[-1],dict):
-  previous=previous_commands[-1]; previous_text=str(previous.get("text","")).strip()
-  if previous_text and is_gameplay_chat([{"text":previous_text}]):
-   memory["activeUserGoal"]={"text":previous_text,"playerName":str(previous.get("playerName","")),"status":"pending"}
+ social_goal_repair=repair_social_active_goal(memory)
+ if social_goal_repair is not None:
+  if social_goal_repair=="cleared": log("SOCIAL_MESSAGE_REMOVED_FROM_ACTIVE_GOAL; no gameplay task remains in chat history")
+  else: log("GAMEPLAY_GOAL_RECOVERED_AFTER_SOCIAL_GOAL text="+social_goal_repair[:120])
+ if not memory.get("activeUserGoal") and not (isinstance(memory.get("blockedGoal"),dict) and memory["blockedGoal"].get("status")=="BLOCKED"):
+  history=memory.get("recentOwnerChat",[]) if isinstance(memory.get("recentOwnerChat",[]),list) else []
+  previous=next((m for m in reversed(history) if isinstance(m,dict) and not is_social_chat_message(m) and is_gameplay_chat([m])),None)
+  if previous is None:
+   previous=next((m for m in reversed(previous_commands) if isinstance(m,dict) and not is_social_chat_message(m) and is_gameplay_chat([{"text":m.get("text","")} ])),None)
+  if previous:
+   previous_text=str(previous.get("textPlain",previous.get("text",""))).strip()
+   memory["activeUserGoal"]={"text":previous_text,"playerName":str(previous.get("playerNamePlain",previous.get("playerName",""))),"status":"pending","recoveredFromHistory":True}
    memory["activeUserGoalReplayPending"]=True
-   log("GAMEPLAY_GOAL_RECOVERED_FROM_LAST_COMMAND text="+previous_text[:120])
+   log("GAMEPLAY_GOAL_RECOVERED_FROM_OWNER_HISTORY text="+previous_text[:120])
+ if clear_unrelated_gameplay_repair(memory):
+  log("GAMEPLAY_REPAIR_CONTEXT_DROPPED reason=operation_does_not_match_destructive_goal")
  save_json(MEMORY_FILE,memory); snapshot_cursor=load_json(SNAPSHOT_FILE,{}).get("snapshotId")
  watchdog_state={"heartbeat":time.monotonic(),"main_started":None,"chat_started":None}
  watchdog_lock=threading.RLock()
@@ -2232,7 +2314,7 @@ def main():
      recent_owner_chat=memory.get("recentOwnerChat",[])
      if not isinstance(recent_owner_chat,list): recent_owner_chat=[]
      memory["recentOwnerChat"]=merge_owner_chat_history(recent_owner_chat,[{k:m.get(k) for k in ("id","time","sequence","playerId","playerNamePlain","textPlain")} for m in new_feed_chat if isinstance(m,dict)],32)
-     if is_gameplay_chat(new_feed_chat) or explicit_goal_state(memory)!="none":
+     if should_route_owner_chat_to_main(new_feed_chat,memory):
       main_chat_pending.extend(new_feed_chat); main_chat_pending=main_chat_pending[-8:]
       state_refresh_requested=True; force_main=True
       log("CHAT_ROUTED_MAIN count="+str(len(new_feed_chat))+" reason=gameplay_command")
@@ -2486,22 +2568,35 @@ def main():
      live_player_rows=last_state_payload.get("player.list",{}).get("players",[]) if isinstance(last_state_payload.get("player.list",{}),dict) else []
      owner_live=next((p for p in live_player_rows if isinstance(p,dict) and owner_chat_id is not None and p.get("id")==owner_chat_id),None)
      if owner_live is None and str(memory.get("ownerPlayerName","")).strip():
-      owner_plain=str(memory.get("ownerPlayerName","")).strip().casefold()
-      owner_live=next((p for p in live_player_rows if isinstance(p,dict) and parse_mindustry_text(p.get("name", ""))["plain"].strip().casefold()==owner_plain),None)
+      owner_key=canonical_mindustry_name(memory.get("ownerPlayerName",""))
+      owner_live=next((p for p in live_player_rows if isinstance(p,dict) and owner_key and canonical_mindustry_name(p.get("name", ""))==owner_key),None)
+     if owner_live and isinstance(owner_live.get("id"),int): memory["ownerPlayerId"]=owner_live["id"]
      owner_player_context={"online":bool(owner_live),"playerId":owner_live.get("id") if owner_live else owner_chat_id,"name":memory.get("ownerPlayerName","")}
      if owner_live:
       owner_player_context.update({k:owner_live.get(k) for k in ("x","y","team","dead","health")})
+      if isinstance(owner_live.get("x"),(int,float)) and isinstance(owner_live.get("y"),(int,float)):
+       owner_player_context["tileX"]=int(float(owner_live["x"])//8)
+       owner_player_context["tileY"]=int(float(owner_live["y"])//8)
      owner_conversation="OWNER CHAT, chronological (oldest first):\n"+"\n".join(str(m.get("sequence",""))+". "+str(m.get("textPlain", "")) for m in recent_owner_chat[-32:] if isinstance(m,dict))
-     model_memory={"summary":"Interpret ownerConversation; ignore stale goal anchors.","openTasks":[],"nextStep":"Use the newest actionable owner instruction from ownerConversation.","lastReason":"","blockedGoal":{},"activeUserGoal":{},"lastActions":[],"lastActionResults":[],"gameplayRepairPending":compact_value(memory.get("gameplayRepairPending",{}),250),"gameplayActionRepairAttempts":memory.get("gameplayActionRepairAttempts",0),"turn":memory.get("turn",0)}
+     active_goal_record=memory.get("activeUserGoal") if isinstance(memory.get("activeUserGoal"),dict) else {}
+     active_goal_text=str(active_goal_record.get("text", "")).strip()
+     destructive_goal=is_destructive_goal(active_goal_text)
+     task_anchor=({"source":"ownerPlayer","coordinateSystem":"tile","x":owner_player_context.get("tileX"),"y":owner_player_context.get("tileY"),"radius":20,"playerId":owner_player_context.get("playerId")} if owner_player_context.get("online") and isinstance(owner_player_context.get("tileX"),int) and isinstance(owner_player_context.get("tileY"),int) else {})
+     if main_chat_pending:
+      goal_prompt=("AUTHORITATIVE ACTIVE OWNER TASK: "+active_goal_text+". Execute this exact task; do not infer a different task from greetings or unrelated old messages. The new chat field contains only the latest task command or clarification. ownerConversation/chatHistory are reference context, not replacement commands. Later greetings, pings, insults, or acknowledgements never replace this task. Preserve the requested verb and target. Choose the exact operation yourself from the API contract and live world state; the controller never generates gameplay operations. For deletion of an item/resource source, use taskAnchor (source=ownerPlayer, coordinateSystem=tile) as the exact center of 'near me'; do not use agentPlayer coordinates, old scan centers, or previous owner positions. Current taskAnchor="+json.dumps(task_anchor,separators=(",",":"))+". Inspect nearby existing buildings with world.query.blocksInRadius using exactly taskAnchor.x/taskAnchor.y and radius <=20; then use world.edit.destroy preview and world.edit.commit only after reviewing previewId. Never use schematic search/place, autodrill, build queue, undo, or redo for this deletion. If taskAnchor is missing or ownerPlayer.online is false, ask for coordinates/rejoin; never substitute agentPlayer position. Never claim success without independent readback.")
+     else:
+      goal_prompt=active_user_goal_prompt(memory) or (idle_maintenance_prompt() if idle_maintenance_pending else "You are Main, the only reasoning agent. Wait for events or an owner command; never invent activity.")
+     model_memory={"summary":"Follow the authoritative active owner task; ownerConversation is context only.","openTasks":[],"nextStep":"Execute the active owner assignment from goal; use ownerConversation only to resolve references and clarifications.","lastReason":"","blockedGoal":{},"activeUserGoal":{},"lastActions":[],"lastActionResults":[],"gameplayRepairPending":compact_value(memory.get("gameplayRepairPending",{}),250),"gameplayActionRepairAttempts":memory.get("gameplayActionRepairAttempts",0),"turn":memory.get("turn",0)}
      if main_chat_pending:
       log("MODEL_GAMEPLAY_CONTEXT chat_history="+str(len(memory.get("recentOwnerChat",[])))+" owner_online="+str(owner_player_context.get("online"))+" owner_pos="+str((owner_player_context.get("x"),owner_player_context.get("y")))+" history="+json.dumps([{"sequence":m.get("sequence"),"text":str(m.get("textPlain", ""))[:64]} for m in memory.get("recentOwnerChat",[])[-10:] if isinstance(m,dict)],ensure_ascii=False,separators=(",",":")))
      context={
       "ownerPlayer":owner_player_context,
       "ownerConversation":owner_conversation,
-      "goal":(("Read ownerConversation as plain user-authored text, chronologically; do not interpret API/context JSON as the user's message. Identify the most recent actionable owner instruction. Later pings, insults, or acknowledgements do not replace an earlier task; short location corrections and pronouns clarify the task they follow. The replayed chat item may be older than chatHistory, so do not treat it as the sole or newest instruction. Preserve the owner's requested verb and target. Choose the operation yourself from the explicit API contracts in system instructions and live world state; the controller never creates gameplay operations. For «удали источник предметов/ресурсов», interpret «рядом со мной» as ownerPlayer coordinates only when ownerPlayer.online is true. If ownerPlayer is offline, ask for coordinates/rejoin; never use agentPlayer position. Inspect nearby existing item-producing structures for deletion. If ambiguous, inspect locally or ask one precise question. Never claim success without independent readback.") if main_chat_pending else active_user_goal_prompt(memory) or (idle_maintenance_prompt() if idle_maintenance_pending else "You are Main, the only reasoning agent. Wait for events or an owner command; never invent activity."))+"Use live world/API data. Reuse supplied bounded teamBlocks and alerts; never rescan the same sector or repeat a completed operation. Scanning is a prerequisite only, never completed work. Never claim success without independent world readback.",
-      "events":[compact_event(x) for x in pending_for_context],
-      "teamBlocks":last_team_blocks[-50:],
-      "teamBlockAlerts":last_team_block_alerts[-20:],
+      "goal":goal_prompt+" Use live world/API data. Reuse supplied bounded teamBlocks and alerts; never rescan the same sector or repeat a completed operation. Scanning is a prerequisite only, never completed work. Never claim success without independent world readback.",
+      "events":[] if destructive_goal else [compact_event(x) for x in pending_for_context],
+      "teamBlocks":[] if destructive_goal else last_team_blocks[-50:],
+      "teamBlockAlerts":[] if destructive_goal else last_team_block_alerts[-20:],
+      "taskAnchor":task_anchor,
       "snapshot":[],
       "_pendingEventSnapshot":pending_for_context,
       "_immediate_followup":bool(force_main),
@@ -2513,10 +2608,10 @@ def main():
       "building":compact_value(last_state_payload.get("build.queue.status",{}),300),
       "buildQueue":compact_value(last_state_payload.get("build.queue.list",{}),700),
       "buildCapability":{"available":bool(last_state_payload.get("build.queue.status")) and not bool(last_state_payload.get("build.queue.status.error")),"buildingSpeed":(last_state_payload.get("build.queue.status",{}) or {}).get("buildingSpeed",0),"updateBuilding":(last_state_payload.get("build.queue.status",{}) or {}).get("updateBuilding",False),"error":last_state_payload.get("build.queue.status.error",{})},
-      "actionErrors":[{"op":e.get("op"),"code":(e.get("error") or {}).get("code"),"message":str((e.get("error") or {}).get("message", ""))[:180],"details":compact_value((e.get("error") or {}).get("details",{}),300),"localReason":str(e.get("localReason") or "")[:240],"payload":e.get("payload",{})} for e in (load_json(FEEDBACK_FILE,{"actionErrors":[]}).get("actionErrors",[])[-1:] if isinstance(memory.get("gameplayRepairPending"),dict) else load_json(FEEDBACK_FILE,{"actionErrors":[]}).get("actionErrors",[])[-3:]) if isinstance(e,dict)],
-      "recentScans":compact_value(load_json(FEEDBACK_FILE,{"recentScans":[]}).get("recentScans",[])[-5:],650),
+      "actionErrors":[{"op":e.get("op"),"code":(e.get("error") or {}).get("code"),"message":str((e.get("error") or {}).get("message", ""))[:180],"details":compact_value((e.get("error") or {}).get("details",{}),300),"localReason":str(e.get("localReason") or "")[:240],"payload":e.get("payload",{})} for e in relevant_gameplay_action_errors(memory,load_json(FEEDBACK_FILE,{"actionErrors":[]})) if isinstance(e,dict)],
+      "recentScans":[] if destructive_goal else compact_value(load_json(FEEDBACK_FILE,{"recentScans":[]}).get("recentScans",[])[-5:],650),
       "chat":main_chat_pending[:8],
-      "chatHistory":[] if main_chat_pending else memory.get("recentOwnerChat",[])[-16:] if isinstance(memory.get("recentOwnerChat",[]),list) else [],
+      "chatHistory":memory.get("recentOwnerChat",[])[-16:] if isinstance(memory.get("recentOwnerChat",[]),list) else [],
       "chatMode":"gameplay" if main_chat_pending else None,
       "maintenanceMode":"idle" if idle_maintenance_pending and not main_chat_pending and explicit_goal_state(memory)=="none" else "explicit_goal" if explicit_goal_state(memory)!="none" else None,
       "memory":model_memory
@@ -2529,7 +2624,7 @@ def main():
      main_chat_batch=main_chat_pending[:8]
      if main_chat_batch:
       del main_chat_pending[:len(main_chat_batch)]
-      context["chat"]=[{k:m.get(k) for k in ("id","time","sequence","playerNamePlain","textPlain")} for m in recent_owner_chat[-32:] if isinstance(m,dict)] or main_chat_batch
+      context["chat"]=[{k:m.get(k) for k in ("id","time","sequence","playerNamePlain","textPlain")} for m in main_chat_batch if isinstance(m,dict)]
       context["chatMode"]="gameplay"
      chat_count=len(main_chat_batch)
      has_new_input=bool(context["events"]) or bool(context.get("chat")) or bool(force_main)

@@ -351,7 +351,10 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertNotIn('A Mindustry thorium reactor is one block', text)
         self.assertNotIn('GAMEPLAY_NOOP_BLOCKED', text)
         self.assertIn('"ownerConversation":owner_conversation', text)
-        self.assertIn('"chatHistory":[] if main_chat_pending', text)
+        self.assertIn('"chatHistory":memory.get("recentOwnerChat",[])[-16:]', text)
+        self.assertIn('for m in main_chat_batch if isinstance(m,dict)', text)
+        self.assertIn('AUTHORITATIVE ACTIVE OWNER TASK:', text)
+        self.assertIn('context["chat"]=[{k:m.get(k) for k in ("id","time","sequence","playerNamePlain","textPlain")} for m in main_chat_batch', text)
         self.assertIn('OWNER CHAT, chronological (oldest first)', text)
         self.assertNotIn('"operationSchemas":model_operation_schemas', text)
         self.assertIn('GAMEPLAY_API_ERROR_REPAIR_SCHEDULED', text)
@@ -361,7 +364,12 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertNotIn('is_new_goal=command_text.casefold()!=previous_goal.casefold()', text)
         self.assertIn('"ownerPlayer":owner_player_context', text)
         self.assertIn('owner_chat_id is not None and p.get("id")==owner_chat_id', text)
-        self.assertIn('parse_mindustry_text(p.get("name", ""))["plain"].strip().casefold()==owner_plain', text)
+        self.assertIn('canonical_mindustry_name(p.get("name", ""))==owner_key', text)
+        self.assertIn('memory["ownerPlayerId"]=owner_live["id"]', text)
+        self.assertIn('"taskAnchor":compact_value(context.get("taskAnchor",{}),240)', text)
+        self.assertIn('"ownerPlayer":{k:context.get("ownerPlayer",{}).get(k)', text)
+        self.assertIn('"teamBlockAlerts":[] if destructive_goal', text)
+        self.assertIn('"recentScans":[] if destructive_goal', text)
         self.assertNotIn('for p in players if isinstance(p,dict) and owner_chat_id', text)
         self.assertIn('ownerPlayer.online is false', text)
         self.assertIn('playerId","playerNamePlain"', text)
@@ -768,6 +776,73 @@ class ControllerReliabilityTests(unittest.TestCase):
             result = controller.reject_goal_misaligned_builds(actions, memory)
         self.assertEqual(result, [])
         self.assertIn("WORKER_GOAL_MISMATCH", memory["blockedGoal"]["reason"])
+
+    def test_social_greetings_are_never_gameplay_commands(self):
+        for value in ("привет", "Привет Артур!", "hello", "hi", "hola", "你好", "алло"):
+            self.assertTrue(controller.is_social_chat_message(value), value)
+            self.assertFalse(controller.is_gameplay_chat([{"text": value}]), value)
+        self.assertTrue(controller.is_gameplay_chat([{"text": "удали источник предметов"}]))
+
+    def test_social_greeting_does_not_wake_main_for_active_goal(self):
+        memory = {"activeUserGoal": {"text": "удали источник предметов", "status": "pending"}}
+        self.assertFalse(controller.should_route_owner_chat_to_main([{"text": "привет"}], memory))
+        self.assertTrue(controller.should_route_owner_chat_to_main([{"text": "рядом со мной"}], memory))
+        self.assertTrue(controller.should_route_owner_chat_to_main([{"text": "удали источник предметов"}], memory))
+
+    def test_social_goal_recovery_restores_latest_actionable_owner_message(self):
+        memory = {
+            "activeUserGoal": {"text": "привет", "playerName": "ававава", "status": "pending"},
+            "recentOwnerChat": [
+                {"sequence": 15, "textPlain": "удали источник предметов", "playerNamePlain": "ававава"},
+                {"sequence": 17, "textPlain": "даун?", "playerNamePlain": "ававава"},
+                {"sequence": 24, "textPlain": "привет", "playerNamePlain": "ававава"},
+            ],
+        }
+        self.assertEqual(controller.repair_social_active_goal(memory), "удали источник предметов")
+        self.assertEqual(memory["activeUserGoal"]["text"], "удали источник предметов")
+        self.assertTrue(memory["activeUserGoalReplayPending"])
+        self.assertEqual(controller.explicit_goal_state(memory), "pending")
+
+    def test_social_goal_without_prior_task_is_cleared(self):
+        memory = {"activeUserGoal": {"text": "привет", "status": "pending"}, "recentOwnerChat": [{"textPlain": "hello"}]}
+        self.assertEqual(controller.repair_social_active_goal(memory), "cleared")
+        self.assertEqual(controller.explicit_goal_state(memory), "none")
+        self.assertFalse(memory["activeUserGoalReplayPending"])
+
+    def test_destructive_goal_clears_unrelated_schematic_repair_state(self):
+        memory = {
+            "activeUserGoal": {"text": "удали источник предметов", "status": "pending"},
+            "gameplayRepairPending": {"op": "game.schematicPlace", "code": "SCHEMATIC_NOT_FOUND"},
+            "gameplayActionRepairAttempts": 1,
+        }
+        self.assertTrue(controller.clear_unrelated_gameplay_repair(memory))
+        self.assertNotIn("gameplayRepairPending", memory)
+        self.assertEqual(memory["gameplayActionRepairAttempts"], 0)
+
+    def test_destructive_goal_keeps_relevant_destroy_repair_state(self):
+        memory = {
+            "activeUserGoal": {"text": "удали источник ресов", "status": "pending"},
+            "gameplayRepairPending": {"op": "world.edit.destroy", "code": "DESTROY_PREVIEW_FAILED"},
+            "gameplayActionRepairAttempts": 1,
+        }
+        self.assertFalse(controller.clear_unrelated_gameplay_repair(memory))
+        self.assertEqual(memory["gameplayRepairPending"]["op"], "world.edit.destroy")
+
+    def test_destructive_goal_receives_only_destructive_action_errors(self):
+        memory = {
+            "activeUserGoal": {"text": "удали источник предметов"},
+            "gameplayRepairPending": {"op": "world.edit.destroy", "code": "DESTROY_PREVIEW_FAILED"},
+        }
+        feedback = {"actionErrors": [
+            {"op": "game.schematicPlace", "error": {"code": "SCHEMATIC_NOT_FOUND"}},
+            {"op": "game.autodrill", "error": {"code": "INVALID_PAYLOAD"}},
+            {"op": "world.edit.destroy", "error": {"code": "DESTROY_PREVIEW_FAILED"}},
+        ]}
+        self.assertEqual([x["op"] for x in controller.relevant_gameplay_action_errors(memory, feedback)], ["world.edit.destroy"])
+
+    def test_colored_live_player_name_matches_owner_name(self):
+        self.assertEqual(controller.canonical_mindustry_name("[gray][94892][] ававава"), "ававава")
+        self.assertEqual(controller.canonical_mindustry_name(" ававава "), "ававава")
 
     def test_colloquial_lead_mining_command_is_gameplay(self):
         self.assertTrue(controller.is_gameplay_chat([{"text": "копай свинец бля"}]))
@@ -1243,6 +1318,24 @@ class ControllerReliabilityTests(unittest.TestCase):
         with patch.object(controller, "AGENT_PLAYER_NAME", "Surge Ylloy"):
             self.assertTrue(controller.is_agent_player({"name": "[gray][1111][] [gold]Surge Ylloy", "team": 1}))
             self.assertFalse(controller.is_agent_player({"name": "OtherPlayer", "team": 1}))
+
+    def test_compact_context_preserves_live_owner_and_task_anchor(self):
+        context = {
+            "goal": "delete the item source near me",
+            "ownerPlayer": {"online": True, "playerId": 26641026, "name": "ававава", "x": 2250.115, "y": 2987.601, "tileX": 281, "tileY": 373, "team": 1, "dead": False},
+            "taskAnchor": {"source": "ownerPlayer", "coordinateSystem": "tile", "x": 281, "y": 373, "radius": 20},
+            "ownerConversation": "удали источник предметов\nрядом со мной",
+            "chat": [{"textPlain": "удали источник предметов"}],
+            "chatHistory": [{"textPlain": "рядом со мной"}],
+        }
+        compact = controller.compact_inference_context(context)
+        self.assertEqual(compact["ownerPlayer"]["playerId"], 26641026)
+        self.assertEqual(compact["ownerPlayer"]["tileX"], 281)
+        self.assertEqual(compact["taskAnchor"]["x"], 281)
+        self.assertEqual(compact["taskAnchor"]["y"], 373)
+        self.assertIn("рядом со мной", compact["ownerConversation"])
+        self.assertEqual(compact["chat"][0]["textPlain"], "удали источник предметов")
+        self.assertEqual(compact["chatHistory"][0]["textPlain"], "рядом со мной")
 
     def test_compact_context_contains_task_and_deltas_not_world_snapshots(self):
         context = {
