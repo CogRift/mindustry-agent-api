@@ -1840,21 +1840,55 @@ class ControllerReliabilityTests(unittest.TestCase):
         filtered = controller.filter_chat_turn_actions(actions, [{"text": "построй генератор"}])
         self.assertEqual(filtered[0]["payload"]["message"], "Сейчас проверю постройку.")
 
-    def test_chat_reply_format_keeps_paragraphs_color_and_first_reply_quote(self):
-        chunks = controller.format_chat_response_chunks("Первый абзац.\\n\\nВторой абзац.", "Исходное сообщение", "#DCE8F2")
+    def test_chat_reply_format_uses_sender_nickname_single_newline_and_per_block_colors(self):
+        pinky_color = controller.chat_reply_color("Pinky")
+        seed = "chat-message-123"
+        chunks = controller.format_chat_response_chunks(
+            "Первый абзац." + chr(10)*2 + "Второй абзац.",
+            "Исходное сообщение", pinky_color, "Pinky", seed
+        )
         self.assertEqual(len(chunks), 1)
-        self.assertTrue(chunks[0].startswith("[#DCE8F2][gray]reply: «Исходное сообщение»[]"))
-        self.assertIn("Первый абзац.\\n\\nВторой абзац.", chunks[0])
-        long_text = ("Первое предложение. " * 9) + ("Второе предложение. " * 9)
-        split = controller.format_chat_response_chunks(long_text, "Вопрос", "#DCE8F2")
+        self.assertTrue(chunks[0].startswith(f"["))
+        self.assertIn("[gray]Pinky: «Исходное сообщение»[]" + chr(10), chunks[0])
+        self.assertNotIn("reply:", chunks[0])
+        self.assertNotIn("»[]" + chr(10)*2, chunks[0])
+        self.assertIn("Первый абзац.", chunks[0])
+        self.assertIn("Второй абзац.", chunks[0])
+
+        long_text = ("Первое предложение. " * 18) + ("Второе предложение. " * 18)
+        split = controller.format_chat_response_chunks(
+            long_text, "Вопрос", pinky_color, "Pinky", seed
+        )
         self.assertGreater(len(split), 1)
-        self.assertTrue(all(row.startswith("[#DCE8F2]") for row in split))
-        self.assertEqual(sum("reply:" in row for row in split), 1)
+        colors = [row[1:row.index("]")] for row in split]
+        self.assertGreater(len(set(colors)), 1)
+        self.assertTrue(all(len(color) == 7 and color.startswith("#") for color in colors))
+        self.assertEqual(controller.chat_reply_color("Pinky"), pinky_color)
+        self.assertNotEqual(controller.chat_reply_color("Pinky"), controller.chat_reply_color("Alice"))
+        self.assertEqual(sum("Pinky: «Вопрос»" in row for row in split), 1)
         self.assertTrue(all(controller.mindustry_chat_units(row) <= controller.MINDUSTRY_CHAT_MAX_UNITS for row in split))
+
+        no_reply = controller.format_chat_response_chunks("Ответ без цитаты.", "", pinky_color, "", seed)
+        self.assertEqual(len(no_reply), 1)
+        self.assertTrue(no_reply[0].startswith("["))
+        self.assertNotIn("[gray]", no_reply[0])
+        self.assertNotIn("reply:", no_reply[0])
+
+    def test_chat_reply_prefix_requires_sender_and_message(self):
+        self.assertEqual(controller.chat_reply_prefix("", ""), "")
+        self.assertEqual(controller.chat_reply_prefix("текст без автора", ""), "")
+        self.assertEqual(controller.chat_reply_prefix("", "Pinky"), "")
+        self.assertEqual(controller.chat_reply_prefix("текст", "Pinky"), "[gray]Pinky: «текст»[]" + chr(10))
+        context = {"chat": [{"id": "m1", "playerNamePlain": "Pinky", "textPlain": "Привет"}]}
+        self.assertEqual(controller.chat_reply_sender_name(context), "Pinky")
+        self.assertEqual(controller.chat_reply_quote(context), "Привет")
+        self.assertEqual(controller.chat_reply_color_seed(context), "m1")
+        self.assertEqual(controller.chat_reply_target({"chat": []}), ("", ""))
 
     def test_chat_stream_emits_completed_oversized_sentences_incrementally(self):
         state = {"buffer": "", "pending": "", "pendingAt": 0.0, "sent": 0,
-                 "color": "#DCE8F2", "reply": "Исходное сообщение", "first": True, "disabled": False}
+                 "color": controller.chat_reply_color("Pinky"), "reply": "Исходное сообщение",
+                 "replySender": "Pinky", "colorSeed": "stream-message-1", "first": True, "disabled": False}
         sent_messages = []
         def fake_execute(actions, label, **kwargs):
             sent_messages.append(actions[0]["payload"]["message"])
@@ -1863,9 +1897,32 @@ class ControllerReliabilityTests(unittest.TestCase):
             controller.feed_chat_stream(state, ("Первое предложение содержит достаточно текста для отдельной отправки. " * 3)
                                          + ("Второе предложение также содержит достаточно текста для отправки. " * 3))
         self.assertTrue(sent_messages)
-        self.assertIn("reply:", sent_messages[0])
-        self.assertTrue(all("[#DCE8F2]" in message for message in sent_messages))
+        self.assertIn("[gray]Pinky: «Исходное сообщение»[]" + chr(10), sent_messages[0])
+        self.assertEqual(sum("Pinky: «Исходное сообщение»" in message for message in sent_messages), 1)
+        self.assertNotIn("reply:", sent_messages[0])
+        self.assertNotIn("»[]" + chr(10)*2, sent_messages[0])
+        colors = [message[1:message.index("]")] for message in sent_messages]
+        self.assertGreater(len(set(colors)), 1)
         self.assertEqual(state["sent"], len(sent_messages))
+
+    def test_chat_stream_without_incoming_message_starts_without_reply_prefix(self):
+        state = {"buffer": "", "pending": "", "pendingAt": 0.0, "sent": 0,
+                 "color": controller.chat_reply_color("Pinky"), "reply": "",
+                 "replySender": "", "colorSeed": "", "first": True, "disabled": False}
+        sent_messages = []
+        def fake_execute(actions, label, **kwargs):
+            sent_messages.append(actions[0]["payload"]["message"])
+            return [{"op": "chat.send", "status": "ok"}]
+        with patch.object(controller, "execute_actions", side_effect=fake_execute), patch.object(controller, "trace_agent"):
+            controller.feed_chat_stream(state, "Ответ без предыдущего сообщения." + chr(10)*2)
+            self.assertEqual(len(sent_messages), 1)
+            self.assertEqual(state["pending"], "")
+            controller.feed_chat_stream(state, "", final=True)
+        self.assertEqual(len(sent_messages), 1)
+        prefix, body = sent_messages[0].split("]", 1)
+        self.assertTrue(prefix.startswith("[#"))
+        self.assertEqual(body, "Ответ без предыдущего сообщения.")
+        self.assertNotIn("reply:", sent_messages[0])
 
     def test_long_chat_response_continues_after_model_token_limit_without_losing_tail(self):
         requests = []
@@ -1897,7 +1954,8 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(answer["actions"], [])
         self.assertIn("Первый абзац заканчивается здесь.", sent[0])
         self.assertIn("Второй абзац завершает ответ полностью.", sent[0])
-        self.assertEqual(sent[0].count("reply:"), 1)
+        self.assertEqual(sent[0].count("[gray]User: «расскажи подробно»[]"), 1)
+        self.assertNotIn("reply:", sent[0])
         self.assertEqual(sent[0].count("[#"), 1)
 
     def test_live_chat_trace_is_aggregated_and_has_a_distinct_direction(self):

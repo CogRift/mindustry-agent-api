@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Persistent local Mlogly controller. Agent API traffic is exclusively through agent-tty batch files."""
-import json, os, pathlib, subprocess, time, threading, urllib.request, urllib.error, uuid, sys, re, difflib, concurrent.futures, math, secrets
+import json, os, pathlib, subprocess, time, threading, urllib.request, urllib.error, uuid, sys, re, difflib, concurrent.futures, math, secrets, hashlib, colorsys
 ROOT=pathlib.Path.home()/".local/share/Mindustry/mods/mlogly-agent"
 LOG=ROOT/"ai-controller.log"; TRACE_FILE=ROOT/"ai-agent-trace.jsonl"; MODEL_SESSIONS_FILE=ROOT/"model-chat-sessions.json"; MODEL_SESSIONS_LOCK=threading.RLock(); MODEL_SESSIONS={}; STOP=ROOT/"ai-controller.stop"; PID=ROOT/"ai-controller.pid"; MEMORY_FILE=ROOT/"ai-memory.json"; SNAPSHOT_FILE=ROOT/"snapshot-cursor.json"; FEEDBACK_FILE=ROOT/"action-feedback.json"; FEEDBACK_LOCK=threading.RLock()
 MODEL=os.getenv("MLOGLY_MODEL","lfm2.5:latest"); CHAT_MODEL=os.getenv("MLOGLY_CHAT_MODEL","LiquidAI/lfm2.5-2.6b:latest"); MAIN_THINK=os.getenv("MLOGLY_MAIN_THINK","false").casefold() not in ("0","false","no","off"); CHAT_THINK=False; OLLAMA=os.getenv("OLLAMA_HOST","http://127.0.0.1:11435")
@@ -339,7 +339,7 @@ def compact_inference_context(context):
   "requesterPlayer":{k:requester.get(k) for k in ("online","playerId","name","x","y","tileX","tileY","team","dead") if requester.get(k) is not None},
   "taskAnchor":compact_value(context.get("taskAnchor",{}),180),
   "events":[{ "type":str(e.get("type","event"))[:48], "data":compact_value(e.get("data",{}),160)} for e in context.get("events",[])[-1:] if isinstance(e,dict)] if isinstance(context.get("events",[]),list) else [],
-  "chat":[{k:str(m.get(k,""))[:240] for k in ("id","sequence","playerId","playerNamePlain","textPlain") if m.get(k) is not None} for m in context.get("chat",[])[-1:] if isinstance(m,dict)] if isinstance(context.get("chat",[]),list) else [],
+  "chat":[{k:str(m.get(k,""))[:240] for k in ("id","sequence","time","playerId","playerNamePlain","playerName","textPlain","text") if m.get(k) is not None} for m in context.get("chat",[])[-1:] if isinstance(m,dict)] if isinstance(context.get("chat",[]),list) else [],
   "actionErrors":[compact_value(e,260) for e in context.get("actionErrors",[])[-1:] if isinstance(e,dict)] if isinstance(context.get("actionErrors",[]),list) else [],
   "memory":{
    "summary":str(memory.get("summary",""))[:180],
@@ -441,19 +441,71 @@ def mindustry_chat_prefix(value, max_units=150):
  chunks=split_mindustry_chat(text,max_units)
  return chunks[0] if len(chunks)<=1 and chunks else text
 
-CHAT_REPLY_COLORS=("#DCE8F2","#E7E0D4","#DCE9DF","#E5DFF0","#DDE8E9","#EADFD9","#E3E7D7","#DDE3F0")
+def chat_reply_identity(player_name=""):
+ name=re.sub(r"\s+", " ", strip_markdown_chat(player_name)).strip().casefold()
+ return name or "unknown-player"
 
-def chat_reply_color():
- return secrets.choice(CHAT_REPLY_COLORS)
+def chat_reply_color(player_name=""):
+ # Stable base hue derived from the sender nickname.
+ digest=hashlib.sha256(chat_reply_identity(player_name).encode("utf-8",errors="replace")).digest()
+ hue=int.from_bytes(digest[:2],"big")/65536.0
+ red,green,blue=colorsys.hls_to_rgb(hue,0.76,0.78)
+ return "#%02X%02X%02X"%(round(red*255),round(green*255),round(blue*255))
 
-def chat_reply_quote(context):
+def chat_reply_block_color(player_name="", block_index=0, block_seed="", base_color=None):
+ # Each sent text block gets a separate shade around the sender's nickname hue.
+ identity=chat_reply_identity(player_name)
+ digest=hashlib.sha256(identity.encode("utf-8",errors="replace")).digest()
+ hue=int.from_bytes(digest[:2],"big")/65536.0
+ if isinstance(base_color,str) and re.fullmatch(r"#[0-9A-Fa-f]{6}",base_color):
+  red,green,blue=(int(base_color[i:i+2],16)/255.0 for i in (1,3,5))
+  hue=colorsys.rgb_to_hls(red,green,blue)[0]
+ seed=hashlib.sha256(str(block_seed or identity).encode("utf-8",errors="replace")).digest()
+ phase=int.from_bytes(seed[:2],"big")/65536.0
+ slot=(phase+max(0,int(block_index))*0.38196601125)%1.0
+ hue=(hue+(slot-0.5)*0.24)%1.0
+ red,green,blue=colorsys.hls_to_rgb(hue,0.74,0.82)
+ return "#%02X%02X%02X"%(round(red*255),round(green*255),round(blue*255))
+
+def chat_reply_target(context):
  rows=context.get("chat",[]) if isinstance(context,dict) and isinstance(context.get("chat"),list) else []
- latest=next((m for m in reversed(rows) if isinstance(m,dict) and str(m.get("textPlain",m.get("text",m.get("message","")))).strip()),None)
- if not latest: return ""
- quote=strip_markdown_chat(str(latest.get("textPlain",latest.get("text",latest.get("message","")))))
+ latest=next((m for m in reversed(rows) if isinstance(m,dict)
+              and str(m.get("playerNamePlain") or m.get("playerName") or "").strip()
+              and str(m.get("textPlain") or m.get("text") or m.get("message") or "").strip()),None)
+ if not latest: return "", ""
+ sender=strip_markdown_chat(str(latest.get("playerNamePlain") or latest.get("playerName") or ""))
+ sender=re.sub(r"\[[^]\r\n]{1,24}\]", "", sender)
+ sender=re.sub(r"\s+", " ", sender).strip()
+ quote=strip_markdown_chat(str(latest.get("textPlain") or latest.get("text") or latest.get("message") or ""))
  quote=re.sub(r"\[[^]\r\n]{1,24}\]", "", quote)
  quote=re.sub(r"\s+", " ", quote).strip()
- return quote[:61].rstrip()+"…" if len(quote)>64 else quote
+ if not sender or not quote: return "", ""
+ return sender, (quote[:61].rstrip()+"…" if len(quote)>64 else quote)
+
+def chat_sender_name(context):
+ return chat_reply_target(context)[0]
+
+def chat_reply_sender_name(context):
+ return chat_reply_target(context)[0]
+
+def chat_reply_quote(context):
+ return chat_reply_target(context)[1]
+
+def chat_reply_color_seed(context):
+ rows=context.get("chat",[]) if isinstance(context,dict) and isinstance(context.get("chat"),list) else []
+ latest=next((m for m in reversed(rows) if isinstance(m,dict)
+              and str(m.get("textPlain") or m.get("text") or m.get("message") or "").strip()),None)
+ if not latest: return ""
+ return str(latest.get("id") or latest.get("sequence") or latest.get("time") or latest.get("textPlain") or latest.get("text") or "")
+
+def chat_reply_prefix(reply_to="", reply_sender=""):
+ quote=strip_markdown_chat(reply_to)
+ sender=strip_markdown_chat(reply_sender)
+ sender=re.sub(r"\[[^]\r\n]{1,24}\]", "", sender)
+ sender=re.sub(r"\s+", " ", sender).strip()
+ quote=re.sub(r"\[[^]\r\n]{1,24}\]", "", quote)
+ quote=re.sub(r"\s+", " ", quote).strip()
+ return f"[gray]{sender}: «{quote}»[]\n" if sender and quote else ""
 
 def chat_response_body_chunks(value, max_units):
  text=strip_markdown_chat(value)
@@ -477,20 +529,20 @@ def chat_response_body_chunks(value, max_units):
  if current: chunks.append(current)
  return chunks
 
-def format_chat_response_chunks(value, reply_to="", color=None):
- color=color or chat_reply_color()
- tag=f"[{color}]"
- quote=strip_markdown_chat(reply_to)
- reply=(f"[gray]reply: «{quote}»[]\n\n" if quote else "")
- first=max(24,MINDUSTRY_CHAT_MAX_UNITS-mindustry_chat_units(tag+reply))
- later=max(24,MINDUSTRY_CHAT_MAX_UNITS-mindustry_chat_units(tag))
+def format_chat_response_chunks(value, reply_to="", color=None, reply_sender="", color_seed=""):
+ reply=chat_reply_prefix(reply_to,reply_sender)
+ first=max(24,MINDUSTRY_CHAT_MAX_UNITS-mindustry_chat_units("[#FFFFFF]"+reply))
+ later=max(24,MINDUSTRY_CHAT_MAX_UNITS-mindustry_chat_units("[#FFFFFF]"))
  bodies=chat_response_body_chunks(value,first)
  result=[]
  for i,body in enumerate(bodies):
   prefix=reply if i==0 and not result else ""
   budget=first if i==0 else later
   parts=[body] if mindustry_chat_units(body)<=budget else split_mindustry_chat(body,budget)
-  for part in parts: result.append(tag+prefix+part); prefix=""
+  for part in parts:
+   block_color=chat_reply_block_color(reply_sender,len(result),color_seed,color)
+   result.append(f"[{block_color}]"+prefix+part)
+   prefix=""
  return result
 
 def strip_markdown_chat(value):
@@ -607,7 +659,7 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
   try:
    with urllib.request.urlopen(req,timeout=180) as r:
     message={"content":"","thinking":""}; data={}; emitted={"thinking":0,"content":0}; pending={"thinking":"","content":""}; last_emit=time.monotonic()
-    stream_state=shared_stream_state if isinstance(shared_stream_state,dict) else {"buffer":"","pending":"","pendingAt":0.0,"sent":0,"color":chat_reply_color(),"reply":chat_reply_quote(request_context),"first":True,"disabled":False}
+    stream_state=shared_stream_state if isinstance(shared_stream_state,dict) else {"buffer":"","pending":"","pendingAt":0.0,"sent":0,"color":chat_reply_color(chat_sender_name(request_context)),"reply":chat_reply_quote(request_context),"replySender":chat_reply_sender_name(request_context),"colorSeed":chat_reply_color_seed(request_context),"first":True,"disabled":False}
     chat_stream_enabled=lane=="conversation" and bool(request_context.get("chat"))
     def consume_chunk(chunk):
      nonlocal data,last_emit
@@ -1083,7 +1135,7 @@ def execute_actions(actions, label, allow_chat=False, allow_build=False, allow_p
    if candidate_payload.get("_chatFormatted") is True:
     chunks=split_mindustry_chat(candidate_message)
    else:
-    chunks=format_chat_response_chunks(candidate_message,str(candidate_payload.get("_replyTo","")),candidate_payload.get("_chatColor"))
+    chunks=format_chat_response_chunks(candidate_message,str(candidate_payload.get("_replyTo","")),candidate_payload.get("_chatColor"),str(candidate_payload.get("_replySender","")),str(candidate_payload.get("_chatColorSeed","")))
    if len(chunks)>1:
     log("CHAT_REPLY_SPLIT chunks="+str(len(chunks))+" original_units="+str(mindustry_chat_units(candidate_message))+" max_units="+str(MINDUSTRY_CHAT_MAX_UNITS))
    for index,chunk in enumerate(chunks):
@@ -1922,12 +1974,13 @@ def send_stream_chat_piece(state, value):
   piece=re.sub(r"^(?:привет|здравствуй(?:те)?)[!,. ]+", "", piece, flags=re.I)
  piece=piece.strip()
  if not piece: return
- reply=(f"[gray]reply: «{state['reply']}»[]\n\n" if state.get("first") and state.get("reply") else "")
- tag=f"[{state['color']}]"
- budget=max(24,MINDUSTRY_CHAT_MAX_UNITS-mindustry_chat_units(reply+tag))
+ reply=chat_reply_prefix(state.get("reply",""),state.get("replySender","")) if state.get("first") else ""
+ budget=max(24,MINDUSTRY_CHAT_MAX_UNITS-mindustry_chat_units(reply+"[#FFFFFF]"))
  for body in chat_response_body_chunks(piece,budget):
   if state["sent"]: time.sleep(MINDUSTRY_CHAT_CHUNK_DELAY_SECONDS)
-  message=tag+reply+body
+  block_prefix=chat_reply_prefix(state.get("reply",""),state.get("replySender","")) if state.get("first") else ""
+  block_color=chat_reply_block_color(state.get("replySender",""),state["sent"],state.get("colorSeed",""),state.get("color"))
+  message=f"[{block_color}]"+block_prefix+body
   result=execute_actions([{"op":"chat.send","payload":{"message":message,"_chatFormatted":True},"_chatChunkIndex":state["sent"]}],"single-agent-chat-stream",allow_chat=True)
   if any(row.get("op")=="chat.send" and row.get("status")=="ok" for row in result):
    state["sent"]+=1; state["first"]=False
@@ -1943,8 +1996,13 @@ def feed_chat_stream(state, fragment="", final=False):
  def queue(segment, separator):
   segment=segment.strip()
   if not segment: return
-  reply=(f"[gray]reply: «{state['reply']}»[]\n\n" if state["first"] and state["reply"] else "")
-  budget=max(24,MINDUSTRY_CHAT_MAX_UNITS-mindustry_chat_units(reply+f"[{state['color']}]"))
+  reply=chat_reply_prefix(state.get("reply",""),state.get("replySender","")) if state["first"] else ""
+  if state.get("first") and not reply:
+   # Without a new incoming message there is no quote to wait for; emit the first
+   # completed paragraph/sentence as soon as it is ready.
+   send_stream_chat_piece(state,segment)
+   return
+  budget=max(24,MINDUSTRY_CHAT_MAX_UNITS-mindustry_chat_units(reply+"[#FFFFFF]"))
   candidate=(state["pending"]+separator+segment).strip() if state["pending"] else segment
   if mindustry_chat_units(candidate)<=budget:
    if not state["pending"]: state["pendingAt"]=time.monotonic()
@@ -2200,7 +2258,8 @@ def is_unsupported_session_claim(message):
 def try_fast_chat_reply(messages, memory=None):
  reply=fast_chat_reply(messages,memory)
  if not reply: return False
- results=execute_actions([{"op":"chat.send","payload":{"message":reply,"_replyTo":chat_reply_quote({"chat":messages}),"_chatColor":chat_reply_color()}}],"single-agent-chat-fast-reply",allow_chat=True)
+ chat_context={"chat":messages}
+ results=execute_actions([{"op":"chat.send","payload":{"message":reply,"_replyTo":chat_reply_quote(chat_context),"_replySender":chat_reply_sender_name(chat_context),"_chatColor":chat_reply_color(chat_sender_name(chat_context)),"_chatColorSeed":chat_reply_color_seed(chat_context)}}],"single-agent-chat-fast-reply",allow_chat=True)
  sent=next((x for x in results if x.get("op")=="chat.send" and x.get("status")=="ok"),None)
  verified=bool(sent and readback_action(sent).get("verified"))
  if verified and len(messages)==1 and is_social_chat_message(messages[0]):
@@ -3046,11 +3105,15 @@ def main():
       elif reply and model_requested_no_reply:
        log("CHAT_FALLBACK_REPLY_BYPASS_DUPLICATE_GUARD")
       chat_reply_to=chat_reply_quote({"chat":chat_batch})
-      chat_response_color=chat_reply_color()
+      chat_reply_sender=chat_reply_sender_name({"chat":chat_batch})
+      chat_response_color=chat_reply_color(chat_sender_name({"chat":chat_batch}))
+      chat_response_color_seed=chat_reply_color_seed({"chat":chat_batch})
       for action in chat_actions:
        if isinstance(action,dict) and isinstance(action.get("payload"),dict):
         action["payload"].setdefault("_replyTo",chat_reply_to)
+        action["payload"].setdefault("_replySender",chat_reply_sender)
         action["payload"].setdefault("_chatColor",chat_response_color)
+        action["payload"].setdefault("_chatColorSeed",chat_response_color_seed)
       chat_results=execute_actions(chat_actions,"single-agent-chat-model",allow_chat=True) if chat_actions else []
       sent=next((x for x in chat_results if x.get("op")=="chat.send" and x.get("status")=="ok"),None)
       log("CHAT_MODEL_DONE elapsed_ms="+str(elapsed_ms)+" actions="+str(len(chat_actions))+" dispatched="+str(bool(sent))+" verified=False pending="+str(len(chat_pending)))
@@ -3112,11 +3175,15 @@ def main():
       if context.get("chatMode")=="conversation":
        actions=filter_chat_turn_actions(actions,context.get("chat",[]))
        conversation_reply_to=chat_reply_quote(context)
-       conversation_response_color=chat_reply_color()
+       conversation_reply_sender=chat_reply_sender_name(context)
+       conversation_response_color=chat_reply_color(chat_sender_name(context))
+       conversation_response_color_seed=chat_reply_color_seed(context)
        for action in actions:
         if isinstance(action,dict) and action.get("op")=="chat.send" and isinstance(action.get("payload"),dict):
          action["payload"].setdefault("_replyTo",conversation_reply_to)
+         action["payload"].setdefault("_replySender",conversation_reply_sender)
          action["payload"].setdefault("_chatColor",conversation_response_color)
+         action["payload"].setdefault("_chatColorSeed",conversation_response_color_seed)
       else:
        gameplay_chat_replies=[]
        # Model chooses follow-up from fresh scan results.
