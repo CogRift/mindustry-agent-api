@@ -895,6 +895,17 @@ class ControllerReliabilityTests(unittest.TestCase):
         invalid_worker = {"op": "worker.register", "payload": {"id": "fast-command", "task": json.dumps({"op": "plan.save", "payload": {"code": "PLAN_1"}})}}
         self.assertFalse(controller.gameplay_action_is_progress(invalid_worker))
 
+    def test_malformed_build_queue_records_exact_repair_feedback(self):
+        action = {"op": "build.queue.add", "payload": {"x1": 10, "y1": 11, "x2": 12, "y2": 13, "ore": "thorium"}}
+        memory = {}
+        with patch.object(controller, "log"), patch.object(controller, "metric_add"):
+            self.assertEqual(controller.reject_malformed_build_queue_actions([action], "main", memory), [])
+        feedback = controller.load_json(controller.FEEDBACK_FILE, {})
+        error = feedback["actionErrors"][-1]
+        self.assertEqual(error["error"]["code"], "BUILD_QUEUE_INVALID")
+        self.assertIn("payload.plans", error["localReason"])
+        self.assertEqual(error["payload"]["ore"], "thorium")
+
     def test_build_queue_plan_name_without_explicit_plans_is_rejected(self):
         action = {"op": "worker.register", "payload": {"id": "fast-command", "task": json.dumps({"op": "build.queue.add", "payload": {"targetType": "thorium", "planName": "mlogly-thorium-reactor-source"}})}}
         with patch.object(controller, "remember_action_error"), patch.object(controller, "log"):

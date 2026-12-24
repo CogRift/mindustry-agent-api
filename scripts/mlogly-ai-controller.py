@@ -27,7 +27,7 @@ EVENT_SEEN={}
 CHAT_DEDUPE_WINDOW=300.0
 CHAT_ID_DEDUPE_WINDOW=1800.0
 WORLD_WIDTH=0; WORLD_HEIGHT=0
-SYSTEM='''Mindustry single-agent controller. You are the ONLY reasoning model and execute gameplay actions directly; there are NO worker tasks, task queues, delegation wrappers, or worker-task operations. Each inference cycle must do useful work on the newest live state. Select at most ONE concrete operation, with exact operation id and schema. Never emit worker.register/pause/resume/stop/remove/report/list or plan.save/delete/restore/activate. Never describe a scan or status poll as progress. Use live world/API data, not stale memory. For gameplay chat, preserve the exact requested object and verb; never substitute unrelated mining, movement, or schematic search. A thorium reactor is one native block (thorium-reactor, 3x3), not a schematic: preview one legal tile, then build.queue.add exactly one block. For movement use player.moveTo with the configured live player id and nested world-unit target{x,y}; never unitId or top-level x/y. Use game.fillArea for rectangular batch placement; game.autodrill only for a specifically justified ore-production goal; game.powerRoute/conveyorRoute for actual routes. Schematic search/place only for genuinely multi-block structures. Inspect queue before remove/clear. Use resources and tile previews; do not assume materials or free space. Never issue raw repetitive tile/radius scans; use supplied bounded context. Chat reply only to incoming chat, one concise Russian answer, no echoes or unsolicited messages. If a valid operation is possible, emit it directly now. If blocked, emit actions=[] and state the exact live blocker; do not repeat the same failed operation. After an action, the controller reads back the world and starts the next cycle only from fresh state or new events. Idle maintenance is event-driven and evidence-based: repair a confirmed fault or make one bounded improvement; if healthy, do nothing. Never claim success without independent readback. Return short memory and at most one direct action. Exact operation ids only.'''
+SYSTEM='''Mindustry single-agent controller. You are the ONLY reasoning model and execute gameplay actions directly; there are NO worker tasks, task queues, delegation wrappers, or worker-task operations. Each inference cycle must do useful work on the newest live state. Select at most ONE concrete operation, with exact operation id and schema. Never emit worker.register/pause/resume/stop/remove/report/list or plan.save/delete/restore/activate. Never describe a scan or status poll as progress. Use live world/API data, not stale memory. For gameplay chat, preserve the exact requested object and verb; never substitute unrelated mining, movement, or schematic search. A thorium reactor is one native block (thorium-reactor, 3x3), not a schematic: preview one legal tile, then build.queue.add exactly one block. For movement use player.moveTo with the configured live player id and nested world-unit target{x,y}; never unitId or top-level x/y. Use game.fillArea for rectangular batch placement; game.autodrill only for a specifically justified ore-production goal; game.powerRoute/conveyorRoute for actual routes. Schematic search/place only for genuinely multi-block structures. Inspect queue before remove/clear. Use resources and tile previews; do not assume materials or free space. Never issue raw repetitive tile/radius scans; use supplied bounded context. Chat reply only to incoming chat, one concise Russian answer, no echoes or unsolicited messages. For build.queue.add the exact payload shape is {"plans":[{"x":tileX,"y":tileY,"type":"block-name"}],"mode":"append"}; never put x1/y1/x2/y2/ore/output/maxDrills directly in this operation. When actionErrors reports BUILD_QUEUE_INVALID, correct the payload shape on the next inference while preserving the user's requested action; do not claim no command was formed. If a valid operation is possible, emit it directly now. If blocked, emit actions=[] and state the exact live blocker; do not repeat the same failed operation. After an action, the controller reads back the world and starts the next cycle only from fresh state or new events. Idle maintenance is event-driven and evidence-based: repair a confirmed fault or make one bounded improvement; if healthy, do nothing. Never claim success without independent readback. Return short memory and at most one direct action. Exact operation ids only.'''
 
 WORKER_SYSTEM = SYSTEM  # fast workers execute commands only; all reasoning stays in Main
 CHAT_SYSTEM = "Reply briefly and naturally in Russian to ONLY the newest incoming Mindustry chat message, regardless of the input language. Answer the actual question directly; do not ask generic follow-up questions such as what the user wants or what their goal is. Use exactly one chat.send action with payload.message. Never copy, quote, repeat, translate, or echo any incoming message, even partially; respond to its intent instead. Never issue gameplay or worker operations. No unsolicited messages. Do not claim the session ended, the player disconnected, or request a world/game restart; chat context is not authoritative live session state."
@@ -1793,6 +1793,12 @@ def reject_malformed_build_queue_actions(actions, label="single-agent", memory=N
   reason="BUILD_QUEUE_INVALID: build.queue.add requires a non-empty plans array with explicit tile coordinates and block types; planName/targetType alone is not a construction order."
   if isinstance(memory,dict):
    memory["actionErrors"]=[e for e in memory.get("actionErrors",[]) if not (isinstance(e,dict) and e.get("op")=="build.queue.add" and (e.get("error",{}) or {}).get("code")=="BUILD_QUEUE_INVALID")]
+  validation_error={"code":"BUILD_QUEUE_INVALID","message":"payload.plans is required and must be a non-empty array; each plan needs explicit tile x, y and block type.","details":{"receivedKeys":sorted(payload.keys())}}
+  feedback_error={"op":"build.queue.add","label":str(label),"payload":payload,"error":validation_error,"localReason":"BUILD_QUEUE_INVALID: model emitted build.queue.add without payload.plans; correct the JSON shape and preserve the requested operation."}
+  with FEEDBACK_LOCK:
+   feedback=load_json(FEEDBACK_FILE,{"actionErrors":[],"recentScans":[]})
+   errors=feedback.setdefault("actionErrors",[]); errors.append(feedback_error); del errors[:-8]
+   save_json(FEEDBACK_FILE,feedback)
   metric_add("blocked")
   log("BUILD_QUEUE_REJECTED_MISSING_PLANS wrapped="+str(target is not action)+" keys="+",".join(sorted(payload.keys())))
  return kept
@@ -2253,6 +2259,8 @@ def main():
         memory["actionErrors"]=[]
         memory["defenseDuoBuilt"]=False
         memory["activeUserGoalReplayAttempts"]=0
+        memory["gameplayFormatRepairAttempts"]=0
+        clear_action_error("build.queue.add")
         if str(memory.get("thoriumSchematicSearchAttemptedFor", "")).casefold()!=command_text.casefold():
          memory.pop("thoriumSchematicSearchAttemptedFor",None)
         log("GAMEPLAY_GOAL_ACCEPTED text="+command_text[:120])
@@ -2303,20 +2311,32 @@ def main():
         if fallback:
          actions=[fallback]
        if context.get("chatMode")=="gameplay" and not gameplay_chat_replies and not any(gameplay_action_is_progress(a) for a in actions):
-        user_text=" ".join(str(m.get("textPlain",m.get("text",""))) for m in context.get("chat",[]) if isinstance(m,dict)).casefold()
-        reason="модель не сформировала исполнимую команду; мир не изменён"
-        recent_errors=memory.get("actionErrors",[]) if isinstance(memory.get("actionErrors"),list) else []
-        if recent_errors:
-         last=recent_errors[-1]
-         detail=str((last.get("error") or {}).get("message") or (last.get("error") or {}).get("code") or last.get("localReason") or "")[:180]
-         if detail: reason+=". Последняя ошибка API: "+detail
-        reply="Не выполнено: "+reason+". Задание оставлено заблокированным; повторять пустые циклы не буду."
-        execute_actions([{"op":"chat.send","payload":{"message":reply}}],"gameplay-noop-blocked",allow_chat=True)
-        memory["activeUserGoalReplayPending"]=False
-        if isinstance(memory.get("activeUserGoal"),dict): memory["activeUserGoal"]["status"]="blocked"
-        memory["blockedGoal"]={"status":"BLOCKED","goal":user_text[:240],"reason":reason,"at":int(time.time())}
-        log("GAMEPLAY_NOOP_BLOCKED attempts=0 reason=no_executable_action")
-        actions=[]
+        user_text=" ".join(str(m.get("textPlain",m.get("text",""))) for m in context.get("chat",[]) if isinstance(m,dict)).strip()
+        feedback=load_json(FEEDBACK_FILE,{"actionErrors":[]})
+        recent_errors=feedback.get("actionErrors",[]) if isinstance(feedback.get("actionErrors"),list) else []
+        format_error=next((e for e in reversed(recent_errors) if isinstance(e,dict) and e.get("op")=="build.queue.add" and str(e.get("localReason") or "").startswith("BUILD_QUEUE_INVALID")),None)
+        repair_attempts=int(memory.get("gameplayFormatRepairAttempts",0) or 0)
+        if format_error and repair_attempts<2 and user_text:
+         memory["gameplayFormatRepairAttempts"]=repair_attempts+1
+         memory["activeUserGoalReplayPending"]=False
+         if isinstance(memory.get("activeUserGoal"),dict): memory["activeUserGoal"]["status"]="pending"
+         main_chat_pending.append({"playerName":str(context.get("chat",[{}])[-1].get("playerNamePlain",context.get("chat",[{}])[-1].get("playerName",""))),"playerNamePlain":str(context.get("chat",[{}])[-1].get("playerNamePlain",context.get("chat",[{}])[-1].get("playerName",""))),"text":user_text,"textPlain":user_text,"_controllerReceivedMonotonic":time.monotonic()})
+         main_chat_pending=main_chat_pending[-8:]
+         force_main=True; state_refresh_requested=True
+         log("GAMEPLAY_FORMAT_REPAIR_SCHEDULED attempt="+str(repair_attempts+1)+"/2 op=build.queue.add reason=missing_plans")
+         actions=[]
+        else:
+         if format_error:
+          detail="Команда была сформирована, но дважды отклонена валидатором: build.queue.add требует payload.plans — массив блоков с координатами x/y и type. Мир не изменён."
+         else:
+          detail="В этом цикле не получено исполнимого игрового действия; мир не изменён."
+         reply="Не выполнено: "+detail+" Задание остаётся активным; цикл не будет бесконечно повторять пустой запрос."
+         execute_actions([{"op":"chat.send","payload":{"message":reply}}],"gameplay-noop-blocked",allow_chat=True)
+         memory["activeUserGoalReplayPending"]=False
+         if isinstance(memory.get("activeUserGoal"),dict): memory["activeUserGoal"]["status"]="blocked"
+         memory["blockedGoal"]={"status":"BLOCKED","goal":user_text[:240],"reason":detail,"at":int(time.time())}
+         log("GAMEPLAY_NOOP_BLOCKED attempts="+str(repair_attempts)+" reason="+("format_repair_exhausted" if format_error else "no_executable_action"))
+         actions=[]
        actions=actions[:1]
        if actions:
         log("MAIN_DIRECT_ACTION op="+str(actions[0].get("op")))
@@ -2337,6 +2357,7 @@ def main():
         log("MAIN_CYCLE_PAUSED reason=read_only_chain_limit count="+str(read_only_cycles)+"; waiting_for_new_world_event_or_chat")
       if context.get("chatMode")=="gameplay" and any(gameplay_action_is_progress(a) for a in actions):
        memory["activeUserGoalReplayAttempts"]=0
+       memory["gameplayFormatRepairAttempts"]=0
       verified_build=next((x for x in action_results if x.get("op")=="build.queue.add" and x.get("verified") is True),None)
       if verified_build and memory.get("activeUserGoal"):
        memory["activeUserGoal"]["status"]="in_progress"
