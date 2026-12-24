@@ -1309,11 +1309,13 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual([x["id"] for x in merged], ["a", "b", "c"])
         self.assertEqual(merged[1]["textPlain"], "рядом уточнение")
 
-    def test_chat_replies_are_never_authored_by_controller_fast_rules(self):
+    def test_simple_chat_uses_fast_path_before_model_or_gameplay_routing(self):
         source = pathlib.Path(controller.__file__).read_text(encoding="utf-8")
-        self.assertNotIn("quick_reply=fast_chat_reply(new_feed_chat)", source)
-        self.assertNotIn("CHAT_FAST_RULE_REPLY", source)
+        self.assertIn("fast_replied=try_fast_chat_reply(new_feed_chat)", source)
+        self.assertIn("if fast_replied:", source)
         self.assertIn("chat_future=chat_executor.submit(infer,chat_context,CHAT_SYSTEM", source)
+        self.assertEqual(controller.fast_chat_reply([{"text": "привет"}]), "Привет! На связи.")
+        self.assertEqual(controller.fast_chat_reply([{"text": "сколько будет 2+2"}]), "4")
 
     def test_test_label_cannot_send_chat_or_move_player(self):
         calls = []

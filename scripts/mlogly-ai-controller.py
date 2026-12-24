@@ -2338,7 +2338,12 @@ def main():
      recent_owner_chat=memory.get("recentOwnerChat",[])
      if not isinstance(recent_owner_chat,list): recent_owner_chat=[]
      memory["recentOwnerChat"]=merge_owner_chat_history(recent_owner_chat,[{k:m.get(k) for k in ("id","time","sequence","playerId","playerNamePlain","textPlain")} for m in new_feed_chat if isinstance(m,dict)],32)
-     if should_route_owner_chat_to_main(new_feed_chat,memory):
+     # Simple social messages and arithmetic use the existing bounded fast path;
+     # they must not wait behind the slow reasoning model or enter gameplay routing.
+     fast_replied=try_fast_chat_reply(new_feed_chat)
+     if fast_replied:
+      log("CHAT_FASTPATH_HANDLED count="+str(len(new_feed_chat)))
+     elif should_route_owner_chat_to_main(new_feed_chat,memory):
       main_chat_pending.extend(new_feed_chat); main_chat_pending=main_chat_pending[-8:]
       state_refresh_requested=True; force_main=True
       log("CHAT_ROUTED_MAIN count="+str(len(new_feed_chat))+" reason=gameplay_command")
