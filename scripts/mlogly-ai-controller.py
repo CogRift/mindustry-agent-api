@@ -1438,6 +1438,16 @@ def try_fast_chat_reply(messages):
  log("SINGLE_AGENT_CHAT_FASTPATH verified="+str(verified)+" messages="+str(len(messages) if isinstance(messages,list) else 0))
  return verified
 
+def merge_owner_chat_history(existing,incoming,limit=32):
+ merged={}
+ for row in list(existing or [])+list(incoming or []):
+  if not isinstance(row,dict): continue
+  key=str(row.get("id") or (row.get("playerId"),row.get("sequence"),row.get("time")))
+  merged[key]=row
+ rows=list(merged.values())
+ rows.sort(key=lambda m:(int(m.get("sequence",0) or 0),int(m.get("time",0) or 0)))
+ return rows[-max(1,int(limit)):]
+
 def normalize_chat_messages(items):
  normalized=[]
  for item in items if isinstance(items,list) else []:
@@ -2113,7 +2123,8 @@ def main():
    history_payload=history_rows[0].get("payload",{}) if history_rows and isinstance(history_rows[0],dict) and history_rows[0].get("status")=="ok" else {}
    history_messages=normalize_chat_messages(history_payload.get("messages",[]) if isinstance(history_payload,dict) else [])
    owner_history=filter_owner_chat_messages(history_messages,memory)
-   memory["recentOwnerChat"]=[{k:m.get(k) for k in ("id","time","sequence","playerId","playerNamePlain","textPlain")} for m in owner_history[-16:]]
+   incoming_history=[{k:m.get(k) for k in ("id","time","sequence","playerId","playerNamePlain","textPlain")} for m in owner_history]
+   memory["recentOwnerChat"]=merge_owner_chat_history(memory.get("recentOwnerChat",[]),incoming_history,32)
    log("OWNER_CHAT_HISTORY_HYDRATED count="+str(len(memory["recentOwnerChat"])))
   except Exception as history_error:
    log("OWNER_CHAT_HISTORY_HYDRATE_FAILED error="+type(history_error).__name__)
@@ -2220,8 +2231,7 @@ def main():
     if new_feed_chat:
      recent_owner_chat=memory.get("recentOwnerChat",[])
      if not isinstance(recent_owner_chat,list): recent_owner_chat=[]
-     recent_owner_chat.extend([{k:m.get(k) for k in ("id","time","sequence","playerId","playerNamePlain","textPlain")} for m in new_feed_chat if isinstance(m,dict)])
-     memory["recentOwnerChat"]=recent_owner_chat[-16:]
+     memory["recentOwnerChat"]=merge_owner_chat_history(recent_owner_chat,[{k:m.get(k) for k in ("id","time","sequence","playerId","playerNamePlain","textPlain")} for m in new_feed_chat if isinstance(m,dict)],32)
      if is_gameplay_chat(new_feed_chat) or explicit_goal_state(memory)!="none":
       main_chat_pending.extend(new_feed_chat); main_chat_pending=main_chat_pending[-8:]
       state_refresh_requested=True; force_main=True
@@ -2481,7 +2491,7 @@ def main():
      owner_player_context={"online":bool(owner_live),"playerId":owner_live.get("id") if owner_live else owner_chat_id,"name":memory.get("ownerPlayerName","")}
      if owner_live:
       owner_player_context.update({k:owner_live.get(k) for k in ("x","y","team","dead","health")})
-     owner_conversation="OWNER CHAT, chronological (oldest first):\n"+"\n".join(str(m.get("sequence",""))+". "+str(m.get("textPlain", "")) for m in recent_owner_chat[-16:] if isinstance(m,dict))
+     owner_conversation="OWNER CHAT, chronological (oldest first):\n"+"\n".join(str(m.get("sequence",""))+". "+str(m.get("textPlain", "")) for m in recent_owner_chat[-32:] if isinstance(m,dict))
      model_memory={"summary":"Interpret ownerConversation; ignore stale goal anchors.","openTasks":[],"nextStep":"Use the newest actionable owner instruction from ownerConversation.","lastReason":"","blockedGoal":{},"activeUserGoal":{},"lastActions":[],"lastActionResults":[],"gameplayRepairPending":compact_value(memory.get("gameplayRepairPending",{}),250),"gameplayActionRepairAttempts":memory.get("gameplayActionRepairAttempts",0),"turn":memory.get("turn",0)}
      if main_chat_pending:
       log("MODEL_GAMEPLAY_CONTEXT chat_history="+str(len(memory.get("recentOwnerChat",[])))+" owner_online="+str(owner_player_context.get("online"))+" owner_pos="+str((owner_player_context.get("x"),owner_player_context.get("y")))+" history="+json.dumps([{"sequence":m.get("sequence"),"text":str(m.get("textPlain", ""))[:64]} for m in memory.get("recentOwnerChat",[])[-10:] if isinstance(m,dict)],ensure_ascii=False,separators=(",",":")))
@@ -2519,7 +2529,7 @@ def main():
      main_chat_batch=main_chat_pending[:8]
      if main_chat_batch:
       del main_chat_pending[:len(main_chat_batch)]
-      context["chat"]=[{k:m.get(k) for k in ("id","time","sequence","playerNamePlain","textPlain")} for m in recent_owner_chat[-16:] if isinstance(m,dict)] or main_chat_batch
+      context["chat"]=[{k:m.get(k) for k in ("id","time","sequence","playerNamePlain","textPlain")} for m in recent_owner_chat[-32:] if isinstance(m,dict)] or main_chat_batch
       context["chatMode"]="gameplay"
      chat_count=len(main_chat_batch)
      has_new_input=bool(context["events"]) or bool(context.get("chat")) or bool(force_main)

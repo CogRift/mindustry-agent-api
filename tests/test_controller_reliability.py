@@ -1164,6 +1164,13 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(controller.LOG.parent, self._test_root)
         self.assertNotEqual(controller.LOG, pathlib.Path.home() / ".local/share/Mindustry/mods/mlogly-agent/ai-controller.log")
 
+    def test_owner_chat_history_merge_preserves_older_tasks_and_deduplicates(self):
+        old = [{"id": "a", "sequence": 8, "textPlain": "удали источник"}, {"id": "b", "sequence": 9, "textPlain": "рядом"}]
+        new = [{"id": "b", "sequence": 9, "textPlain": "рядом уточнение"}, {"id": "c", "sequence": 24, "textPlain": "привет"}]
+        merged = controller.merge_owner_chat_history(old, new, 32)
+        self.assertEqual([x["id"] for x in merged], ["a", "b", "c"])
+        self.assertEqual(merged[1]["textPlain"], "рядом уточнение")
+
     def test_chat_replies_are_never_authored_by_controller_fast_rules(self):
         source = pathlib.Path(controller.__file__).read_text(encoding="utf-8")
         self.assertNotIn("quick_reply=fast_chat_reply(new_feed_chat)", source)
