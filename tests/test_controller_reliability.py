@@ -133,11 +133,11 @@ class ControllerReliabilityTests(unittest.TestCase):
 
     def test_model_operation_enum_allows_chat_workers_but_excludes_hallucinated_operations(self):
         allowed = controller.OUTPUT_SCHEMA["properties"]["actions"]["items"]["properties"]["op"]["enum"]
-        for op in ("build.queue.add", "game.autodrill", "game.conveyorRoute", "chat.send"):
+        for op in ("build.queue.add", "game.autodrill", "game.conveyorRoute", "world.edit.destroy", "world.edit.commit", "chat.send"):
             self.assertIn(op, allowed)
         for op in ("worker.register", "worker.pause", "worker.resume", "worker.stop", "worker.remove"):
             self.assertNotIn(op, allowed)
-        for op in ("world.query.blocksInRadius", "resources.all", "worker.list", "worker.find", "worker.runnable", "world.query.blocksInRadiusNext"):
+        for op in ("resources.all", "worker.list", "worker.find", "worker.runnable", "world.query.blocksInRadiusNext", "world.query.blocksInRect"):
             self.assertNotIn(op, allowed)
     def test_main_coordinator_uses_direct_single_agent_execution(self):
         source = pathlib.Path(controller.__file__).read_text(encoding="utf-8")
@@ -343,6 +343,15 @@ class ControllerReliabilityTests(unittest.TestCase):
         text = Path(source).read_text(encoding="utf-8")
         self.assertNotIn('actions=reject_goal_misaligned_builds(actions,memory,"main"', text)
         self.assertNotIn('actions=reject_goal_misaligned_actions(actions,memory,"main"', text)
+        self.assertNotIn('deterministic_action=deterministic_mining_action(context)', text)
+        self.assertNotIn('deterministic_action=deterministic_defense_action(context)', text)
+        self.assertNotIn('requested_plan_delete=deterministic_plan_delete_action(context', text)
+        self.assertNotIn('fallback=deterministic_thorium_reactor_build_action(context', text)
+        self.assertIn('"chatHistory":memory.get("recentOwnerChat",[])[-16:]', text)
+        self.assertNotIn('A Mindustry thorium reactor is one block', text)
+        self.assertNotIn('GAMEPLAY_NOOP_BLOCKED', text)
+        self.assertIn('"operationSchemas":model_operation_schemas', text)
+        self.assertIn('operation_help("world.edit.destroy")', text)
 
     def test_routine_worker_execution_is_disabled(self):
         with patch.object(controller, "execute_actions") as execute:
@@ -849,6 +858,10 @@ class ControllerReliabilityTests(unittest.TestCase):
         with patch.object(controller, "remember_action_error"), patch.object(controller, "log"):
             self.assertEqual(controller.reject_unrequested_plan_restore_actions([action], memory), [])
 
+    def test_model_selected_world_edit_actions_count_as_gameplay_progress(self):
+        for op in ("world.edit.destroy", "world.edit.commit", "world.query.tile", "world.query.blocksInRadius"):
+            self.assertTrue(controller.gameplay_action_is_progress({"op": op, "payload": {}}))
+
     def test_gameplay_goal_text_preserves_exact_chat_and_persistent_goal(self):
         memory = {"activeUserGoal": {"text": "построй ториевый реактор"}}
         incoming = [{"textPlain": "построй ториевый реактор"}]
@@ -1138,15 +1151,11 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(controller.LOG.parent, self._test_root)
         self.assertNotEqual(controller.LOG, pathlib.Path.home() / ".local/share/Mindustry/mods/mlogly-agent/ai-controller.log")
 
-    def test_chat_fastpath_executes_chat_send_without_model(self):
-        calls = []
-        with patch.object(controller, "tty", side_effect=lambda lines, **kwargs: calls.append(lines) or [{"status": "ok", "payload": {}}]):
-            reply = controller.fast_chat_reply([{"text": "привет"}])
-            result = controller.execute_actions([{"op": "chat.send", "payload": {"message": reply}}], "chat-interrupt", allow_chat=True)
-        self.assertEqual(result[0]["status"], "ok")
-        self.assertTrue(calls[0][0].startswith("raw chat.send "))
-        payload = json.loads(calls[0][0][len("raw chat.send "):])
-        self.assertIn("Привет!", payload["message"])
+    def test_chat_replies_are_never_authored_by_controller_fast_rules(self):
+        source = pathlib.Path(controller.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("quick_reply=fast_chat_reply(new_feed_chat)", source)
+        self.assertNotIn("CHAT_FAST_RULE_REPLY", source)
+        self.assertIn("chat_future=chat_executor.submit(infer,chat_context,CHAT_SYSTEM", source)
 
     def test_test_label_cannot_send_chat_or_move_player(self):
         calls = []
