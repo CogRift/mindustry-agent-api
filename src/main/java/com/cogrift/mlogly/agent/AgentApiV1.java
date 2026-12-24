@@ -1604,7 +1604,8 @@ public final class AgentApiV1 {
                 if(plan==null)continue;BuildPlan copy=plan.copy();
                 // Preserve breaking intent explicitly across BuildPlan.copy().
                 copy.breaking=plan.breaking;
-                if(copy.block!=null||copy.breaking){arc.struct.Seq<BuildPlan> one=new arc.struct.Seq<>();one.add(copy);flush.invoke(input,one);}
+                if(copy.block!=null){arc.struct.Seq<BuildPlan> one=new arc.struct.Seq<>();one.add(copy);flush.invoke(input,one);}
+                else if(copy.breaking){unit.addBuild(copy);}
             }
         }catch(ReflectiveOperationException|RuntimeException failure){
             throw new ApiException("BUILD_QUEUE_COMMIT_FAILED","Mindustry rejected the native build queue commit: "+failure.getMessage(),409,false,
@@ -1817,8 +1818,9 @@ public final class AgentApiV1 {
                     placed.add(AgentJson.object("x",x,"y",y,"type",block.name,"rotation",plan.rotation,"submitted",true));
                 }else if("destroy".equals(action)){
                     if(tile.build==null)throw new ApiException("BUILDING_NOT_FOUND","No building at requested tile",404,false);
-                    BuildPlan plan=new BuildPlan(x,y);plan.breaking=true;submitBuildPlan(plan);
-                    destroyed.add(AgentJson.object("x",x,"y",y,"destroyed",true,"submitted",true));
+                    // Server-authoritative deconstruction; break BuildPlans are not retained by Unit.plans() here.
+                    mindustry.world.Build.beginBreak(player.unit(),player.team(),x,y);
+                    destroyed.add(AgentJson.object("x",x,"y",y,"destroyed",true,"submitted",true,"mode","server-deconstruction"));
                 }else if("config".equals(action)){
                     if(tile.build==null)throw new ApiException("BUILDING_NOT_FOUND","No building at requested tile",404,false);
                     Object config=resolveConfig(tile.build.block,item.get("config"));Call.tileConfig(player,tile.build,config);
