@@ -12,7 +12,7 @@ MAIN_CONTEXT_CHARS=max(1800,int(os.getenv("MLOGLY_CONTEXT_CHARS","2400")))
 CHAT_CONTEXT_CHARS=max(1600,int(os.getenv("MLOGLY_CHAT_CONTEXT_CHARS","2000")))
 WORKER_CAPABILITIES={"fast-command":"one-shot command selected by Main", "surge-production":"deterministic common-ore production", "explore":"player exploration movement", "defense-perimeter":"player defense patrol"}
 WORKER_LANES={"fast-command":"world-mutation", "surge-production":"world-mutation", "explore":"world-mutation", "defense-perimeter":"world-mutation"}
-OPS=pathlib.Path("/tmp/ops.txt"); SUMMARY_SECONDS=2; SNAPSHOT_SECONDS=3600; API_MIN_INTERVAL=0.25; LAST_API_CALL=0.0; API_LOCK=threading.RLock(); OPERATION_HELP_CACHE={}
+OPS=pathlib.Path("/tmp/ops.txt"); SUMMARY_SECONDS=2; SNAPSHOT_SECONDS=3600; IDLE_MAINTENANCE_INTERVAL=60.0; API_MIN_INTERVAL=0.25; LAST_API_CALL=0.0; API_LOCK=threading.RLock(); OPERATION_HELP_CACHE={}
 AGENT_PLAYER_NAME=os.getenv("MLOGLY_AGENT_PLAYER_NAME","Surge Ylloy")
 ALLOWED={"game.fillArea","game.autodrill","game.powerRoute","game.conveyorRoute","game.schematicSearch","game.schematicPlace","game.undo","game.redo","unit.list","unit.getState","unit.command","unit.control","unit.controlMultiple","player.possess","player.unpossess","player.moveTo","build.queue.add","build.queue.list","build.queue.status","build.queue.remove","build.queue.clear","resources.core","resources.all","player.list","world.info","world.query.tile","world.query.blocksInRadius","world.query.teamBlocks","world.query.blocksInRadiusNext","world.query.blocksInRect","world.query.worldSnapshot","world.query.links","worker.register","worker.pause","worker.resume","worker.stop","worker.remove","worker.report","worker.list","plan.list","plan.get","plan.save","plan.delete","plan.restore","plan.pause","plan.resume","plan.activate","chat.send"}
 MODEL_ALLOWED={"build.queue.add","game.fillArea","game.autodrill","game.powerRoute","game.conveyorRoute","game.schematicSearch","game.schematicPlace","game.undo","game.redo","build.queue.remove","build.queue.clear","player.moveTo","chat.send","worker.register","worker.pause","worker.resume","worker.stop","worker.remove"}
@@ -27,7 +27,7 @@ EVENT_SEEN={}
 CHAT_DEDUPE_WINDOW=300.0
 CHAT_ID_DEDUPE_WINDOW=1800.0
 WORLD_WIDTH=0; WORLD_HEIGHT=0
-SYSTEM='''Mindustry Main coordinator. You are the ONLY model that reasons about gameplay. Choose one useful task per turn, then delegate its execution to fast workers that perform no inference. Delegate one-shot actions using worker.register id=fast-command, persistent=false, task as compact JSON {"op":"exactOperationId","payload":{...}}. fast-command executes exactly one action, verifies it with independent readback, then stops. For recurring tasks use only surge-production, explore, or defense-perimeter. Workers never call a model. Worker status and reports are supplied by the controller; never call worker.list. Use worker.pause/resume/stop/remove only when explicitly needed. Never issue gameplay mutations directly when they can be delegated. If plans.plans is empty and plans.active is null, NEVER emit plan.delete, plan.restore, plan.activate, or any plan operation; do not infer a phantom PLAN_1 from memory or old errors. Never claim success until worker readback confirms it. Never issue raw tile/radius scans; use the bounded spatial context and server-side actions. When chatMode is gameplay, the newest incoming chat text is the authoritative user command: preserve its requested object/action, never substitute an unrelated drill, resource task, or movement. If it cannot be executed safely, return no mutation and report the exact blocker. For player.moveTo, use only the live configured agent player id in players.players; never invent a guessed id. Prefer game.fillArea for rectangular batch placement {x1,y1,x2,y2,type}; game.autodrill for ore-driven drill placement {x1,y1,x2,y2,ore?,output?,maxDrills?}; its result includes drill outputX/outputY; then route output to an empty tile beside a core with game.conveyorRoute and allowBridges:true. game.powerRoute for node routes {from:{x,y},to:{x,y},nodeType?}; game.conveyorRoute for belt/bridge routes {start:{x,y},end:{x,y},type,allowBridges?}; game.schematicSearch {query?} then game.schematicPlace {name,x,y}. These are server-side batch actions with resource preflight. game.undo/game.redo revert the last build-queue edit (not already completed world construction). Use supplied resources and queue; never assume unlimited materials. Named plans are disposable snapshots. The controller handles plan deletion deterministically only when the owner explicitly requests deletion of an exact name present in live plans.plans. The model must NEVER emit plan.save, plan.delete, plan.restore, or plan.activate. If plans.plans is empty, do not emit any plan operation. Never restore or activate a named plan; any world mutation invalidates the selected plan automatically. Queue remove/clear only after inspecting supplied queue. Movement uses player.moveTo ONLY with payload {playerId: agentPlayer.id, mode:"to", target:{x:<world-unit-number>,y:<world-unit-number>}}. Use the live player id (not unitId); target coordinates are world units from live player/event context (not tile indices). Never send top-level x/y, unitId, or a guessed coordinate. Do not issue unit-level control operations. Chat reply only to incoming chat, payload {message}. No unsolicited messages. Never claim success without readback; return short memory and only one worker-control action now. Exact op IDs only; no aliases.'''
+SYSTEM='''Mindustry Main coordinator. You are the ONLY model that reasons about gameplay. Choose one useful task per turn, then delegate its execution to fast workers that perform no inference. Delegate one-shot actions using worker.register id=fast-command, persistent=false, task as compact JSON {"op":"exactOperationId","payload":{...}}. fast-command executes exactly one action, verifies it with independent readback, then stops. For recurring tasks use only surge-production, explore, or defense-perimeter. Workers never call a model. Worker status and reports are supplied by the controller; never call worker.list. Use worker.pause/resume/stop/remove only when explicitly needed. Never issue gameplay mutations directly when they can be delegated. If plans.plans is empty and plans.active is null, NEVER emit plan.delete, plan.restore, plan.activate, or any plan operation; do not infer a phantom PLAN_1 from memory or old errors. Never claim success until worker readback confirms it. Never issue raw tile/radius scans; use the bounded spatial context and server-side actions. When chatMode is gameplay, the newest incoming chat text is the authoritative user command: preserve its requested object/action, never substitute an unrelated drill, resource task, or movement. If it cannot be executed safely, return no mutation and report the exact blocker. For player.moveTo, use only the live configured agent player id in players.players; never invent a guessed id. Prefer game.fillArea for rectangular batch placement {x1,y1,x2,y2,type}; game.autodrill for ore-driven drill placement {x1,y1,x2,y2,ore?,output?,maxDrills?}; its result includes drill outputX/outputY; then route output to an empty tile beside a core with game.conveyorRoute and allowBridges:true. game.powerRoute for node routes {from:{x,y},to:{x,y},nodeType?}; game.conveyorRoute for belt/bridge routes {start:{x,y},end:{x,y},type,allowBridges?}; game.schematicSearch {query?} then game.schematicPlace {name,x,y} only for genuinely multi-block schematics. A thorium reactor is one native block (type thorium-reactor, 3x3 footprint): place it directly with build.queue.add after one build.queue.preview; NEVER search or place a schematic for it. game.undo/game.redo revert the last build-queue edit (not already completed world construction). Use supplied resources and queue; never assume unlimited materials. Named plans are disposable snapshots. The controller handles plan deletion deterministically only when the owner explicitly requests deletion of an exact name present in live plans.plans. The model must NEVER emit plan.save, plan.delete, plan.restore, or plan.activate. If plans.plans is empty, do not emit any plan operation. Never restore or activate a named plan; any world mutation invalidates the selected plan automatically. Queue remove/clear only after inspecting supplied queue. Movement uses player.moveTo ONLY with payload {playerId: agentPlayer.id, mode:"to", target:{x:<world-unit-number>,y:<world-unit-number>}}. Use the live player id (not unitId); target coordinates are world units from live player/event context (not tile indices). Never send top-level x/y, unitId, or a guessed coordinate. Do not issue unit-level control operations. Chat reply only to incoming chat, payload {message}. No unsolicited messages. When context.maintenanceMode is idle, run autonomous infrastructure maintenance rather than waiting for an owner task: audit health first, then make one evidence-backed improvement per cycle; prefer repairs and bottlenecks over speculative expansion, and do not repeat a completed/blocked action. An explicit activeUserGoal always has priority over idle maintenance and must be pursued until verified complete or explicitly blocked; never switch to unrelated maintenance while it is pending/in_progress/blocked. Never claim success without readback; return short memory and only one worker-control action now. Exact op IDs only; no aliases.'''
 WORKER_SYSTEM = SYSTEM  # fast workers execute commands only; all reasoning stays in Main
 CHAT_SYSTEM = "Reply briefly and naturally in Russian to ONLY the newest incoming Mindustry chat message, regardless of the input language. Answer the actual question directly; do not ask generic follow-up questions such as what the user wants or what their goal is. Use exactly one chat.send action with payload.message. Never copy, quote, repeat, translate, or echo any incoming message, even partially; respond to its intent instead. Never issue gameplay or worker operations. No unsolicited messages. Do not claim the session ended, the player disconnected, or request a world/game restart; chat context is not authoritative live session state."
 SYSTEM += "\nExact operations: " + ", ".join(sorted(MODEL_ALLOWED))
@@ -208,8 +208,32 @@ def actionable_event(event):
   return isinstance(data,dict) and str(data.get("status",""))!="NOT_COLLECTED"
  return False
 
-def inference_due(initial_pending, force_main, events, chat, cooldown_remaining):
- has_new_input=bool(events) or bool(chat) or bool(force_main)
+def explicit_goal_state(memory):
+ goal=memory.get("activeUserGoal",{}) if isinstance(memory,dict) else {}
+ if not isinstance(goal,dict) or not str(goal.get("text","")).strip(): return "none"
+ status=str(goal.get("status","pending")).casefold()
+ return status if status in ("pending","in_progress","blocked") else "none"
+
+
+def idle_maintenance_due(now, last_run, interval, memory, events=None, chat=None, workers_busy=False):
+ if explicit_goal_state(memory)!="none": return False
+ if events or chat or workers_busy: return False
+ try: return float(now)-float(last_run)>=max(10.0,float(interval))
+ except (TypeError,ValueError): return False
+
+
+def idle_maintenance_prompt():
+ return ("AUTONOMOUS IDLE MAINTENANCE: there is no active owner assignment. First audit the supplied live state: "
+  "teamBlocks/teamBlockAlerts, core resources, production, power, item transport, build queue and defenses. "
+  "If anything is damaged, unpowered, starved, jammed or threatened, fix that verified fault first. "
+  "Otherwise choose one safe, high-value infrastructure improvement (production throughput, missing resource chain, "
+  "power capacity/redundancy, transport bottleneck, or defense coverage). Make one bounded change, delegate it to fast-command, "
+  "and require independent readback. Do not idle, ask for a task, repeat scans, rebuild healthy structures, or invent a fault. "
+  "If the audit is healthy and no safe improvement is supported by evidence, return actions=[] and state what was checked.")
+
+
+def inference_due(initial_pending, force_main, events, chat, cooldown_remaining, idle_maintenance=False):
+ has_new_input=bool(events) or bool(chat) or bool(force_main) or bool(idle_maintenance)
  if float(cooldown_remaining or 0)>0 and not has_new_input:
   return False
  return bool(initial_pending or has_new_input)
@@ -1367,7 +1391,7 @@ def filter_chat_turn_actions(actions, incoming_messages=None):
  payload=candidates[0].get("payload",{}); reply=payload.get("message",payload.get("text",payload.get("content",""))) if isinstance(payload,dict) else ""
  reply_key=_chat_plain(reply)
  if len(reply_key)<3: return []
- if re.search(r"what would you like to do|what is your goal|what do you need|how can i help|please clarify|you have received (?:a )?(?:new )?chat message|reply only to the latest|please respond appropriately|you said you are not english|you dug copper ore|ready for your|принял сообщение|сообщение принято|как я могу помочь|чем могу помочь|как вы хотите продолжить|что вы хотите сделать|что хотите сделать|какая у вас цель",str(reply),re.I):
+ if re.search(r"what would you like to do|what is your goal|what do you need|how can i help|please clarify|you have received (?:a )?(?:new )?chat message|reply only to the latest|please respond appropriately|you said you are not english|you dug copper ore|ready for your|принял сообщение|сообщение принято|как я могу помочь|чем могу помочь|как вы хотите продолжить|что вы хотите сделать|что хотите сделать|какую задачу хотите выполнить|какая у вас цель",str(reply),re.I):
   log("CHAT_GENERIC_OR_PROMPT_REPLY_REJECTED")
   return []
  if isinstance(incoming_messages,list):
@@ -1737,8 +1761,8 @@ def active_user_goal_prompt(memory):
  if not isinstance(goal,dict): return ""
  status=str(goal.get("status","pending")).casefold()
  text=str(goal.get("text","")).strip()
- if not text or status not in ("pending","in_progress"): return ""
- return "Continue executing the user's explicit active assignment: "+text+". Do not switch to unrelated autonomous work. Continue from verified worker reports and live world state; if blocked, state the exact blocker. "
+ if not text or status not in ("pending","in_progress","blocked"): return ""
+ return "Continue executing the owner's explicit active assignment: "+text+". This assignment has priority even if an earlier attempt marked it blocked. Re-check the live world and retry only after a fresh preview/state read; do not switch to unrelated maintenance. Never repeat a schematic search for a native single block. "
 
 def active_plan_requested(plan_state, memory, incoming_messages=None):
  active=plan_state.get("active") if isinstance(plan_state,dict) else None
@@ -1829,11 +1853,6 @@ def reject_goal_misaligned_builds(actions, memory, label="single-agent", incomin
  if not isinstance(actions,list) or not isinstance(memory,dict): return actions
  goal=gameplay_goal_text(memory,incoming_messages)
  if not re.search(r"thorium|reactor|торий|реактор",goal,re.I): return actions
- active=memory.get("activeUserGoal",{}) if isinstance(memory.get("activeUserGoal"),dict) else {}
- blocked=memory.get("blockedGoal",{}) if isinstance(memory.get("blockedGoal"),dict) else {}
- if str(active.get("status","pending")).casefold()=="blocked" and blocked.get("status")=="BLOCKED":
-  log("THORIUM_GOAL_ACTIONS_SUPPRESSED reason=goal_already_blocked")
-  return []
  kept=[]
  for action in actions:
   target=unwrap_fast_worker_action(action)
@@ -1841,55 +1860,60 @@ def reject_goal_misaligned_builds(actions, memory, label="single-agent", incomin
    kept.append(action); continue
   op=target.get("op"); payload=target.get("payload",{}) if isinstance(target.get("payload"),dict) else {}
   plans=payload.get("plans",[]) if isinstance(payload.get("plans"),list) else []
-  if op=="game.autodrill":
-   ore=payload.get("ore") or payload.get("oreItem")
-   # A drill is never the requested reactor. Mining thorium is a separate task;
-   # do not silently substitute it for construction of the reactor itself.
-   bad=[{"type":"game.autodrill","ore":ore,"reason":"drill is not a thorium reactor"}]
-  elif op=="game.schematicSearch":
-   query=str(payload.get("query","")).strip()
-   if not query:
-    payload["query"]="thorium reactor"
-    payload.setdefault("limit",20)
-    log("THORIUM_SCHEMATIC_QUERY_REPAIRED label="+str(label)+" reason=missing_query")
-    query=payload["query"]
-   bad=[{"type":"schematic-search","query":query}] if not re.search(r"thorium|reactor|торий|реактор",query,re.I) else []
-  elif op=="game.schematicPlace":
-   name=str(payload.get("name",""))
-   bad=[{"type":"schematic-place","name":name}] if not re.search(r"thorium|reactor|торий|реактор",name,re.I) else []
+  bad=[]
+  if op=="build.queue.add":
+   bad=[plan for plan in plans if not isinstance(plan,dict) or plan.get("type")!="thorium-reactor"]
+   if len(plans)!=1: bad=bad or [{"type":"invalid-plan-count"}]
   else:
-   bad=[plan for plan in plans if isinstance(plan,dict) and (plan.get("type")!="thorium-reactor" or payload.get("ore")=="titanium" or payload.get("oreItem")=="titanium")]
+   bad=[{"type":op,"reason":"thorium-reactor is one native 3x3 block, not a schematic or drill"}]
   if not bad:
    kept.append(action); continue
-  failed_types=sorted({str(plan.get("type")) for plan in bad if plan.get("type")})
-  reason="WORKER_GOAL_MISMATCH: a drill is not a thorium reactor; the requested build requires a matching schematic or a validated reactor footprint."
-  existing=memory.get("blockedGoal",{}) if isinstance(memory.get("blockedGoal"),dict) else {}
-  if existing.get("reason")!=reason or existing.get("failedTypes")!=failed_types:
-   remember_action_error(op,payload,{"error":{"code":"WORKER_GOAL_MISMATCH","message":reason,"retryable":False}},label,reason,{"type":failed_types,"ore":payload.get("ore") or payload.get("oreItem"),"goal":goal[:180]})
-  memory["blockedGoal"]={"status":"BLOCKED","goal":goal[:180],"reason":reason,"failedTypes":failed_types,"at":int(time.time())}
+  reason="WORKER_GOAL_MISMATCH: build exactly one native thorium-reactor block with one preview-validated build.queue.add; no drills or schematics."
+  remember_action_error(op,payload,{"error":{"code":"WORKER_GOAL_MISMATCH","message":reason,"retryable":False}},label,reason,{"goal":goal[:180]})
+  memory["blockedGoal"]={"status":"BLOCKED","goal":goal[:180],"reason":reason,"at":int(time.time())}
   memory["lastReason"]=reason
-  memory["nextStep"]="Use a matching thorium-reactor schematic or a placement-validated reactor footprint; never substitute a drill."
-  metric_add("blocked")
-  log("GOAL_BUILD_REJECTED label="+str(label)+" goal=thorium-reactor types="+",".join(failed_types)+" ore="+str(payload.get("ore") or payload.get("oreItem") or "unspecified")+" wrapped="+str(target is not action))
+  memory["nextStep"]="Preview one native thorium-reactor block (3x3) and queue exactly one build.queue.add."
+  log("GOAL_BUILD_REJECTED label="+str(label)+" op="+str(op)+" reason=native_single_block")
  return kept
 
-def deterministic_thorium_schematic_search_action(memory, actions=None):
- if not isinstance(memory,dict): return None
- goal=gameplay_goal_text(memory,[])
+def deterministic_thorium_reactor_build_action(context, memory, actions=None):
+ """Queue the single thorium-reactor block directly; it is not a schematic."""
+ goal=gameplay_goal_text(memory,context.get("chat",[]) if isinstance(context,dict) else [])
  if not re.search(r"thorium|reactor|торий|реактор",goal,re.I): return None
- attempted=str(memory.get("thoriumSchematicSearchAttemptedFor", ""))
- if attempted.casefold()==goal.casefold(): return None
  for action in actions if isinstance(actions,list) else []:
   target=unwrap_fast_worker_action(action)
-  if not isinstance(target,dict): continue
-  op=target.get("op"); payload=target.get("payload",{}) if isinstance(target.get("payload"),dict) else {}
-  if op=="game.schematicSearch" and re.search(r"thorium|reactor|торий|реактор",str(payload.get("query", "")),re.I): return None
-  if op in ("game.schematicPlace", "build.queue.add") and gameplay_action_is_progress(action): return None
- task=json.dumps({"op":"game.schematicSearch","payload":{"query":"thorium reactor","limit":20}},separators=(",",":"))
- memory["thoriumSchematicSearchAttemptedFor"]=goal
- memory["nextStep"]="Search the in-game schematic library for a thorium reactor; inspect returned matches before placement."
- log("THORIUM_SCHEMATIC_SEARCH_FALLBACK dispatched=true")
- return {"op":"worker.register","payload":{"id":"fast-command","task":task,"priority":100,"persistent":False}}
+  if isinstance(target,dict) and target.get("op")=="build.queue.add":
+   plans=target.get("payload",{}).get("plans",[]) if isinstance(target.get("payload"),dict) else []
+   if any(isinstance(plan,dict) and plan.get("type")=="thorium-reactor" for plan in plans): return None
+ players=context.get("players",{}).get("players",[]) if isinstance(context.get("players"),dict) else []
+ agent=next((player for player in players if is_agent_player(player)),None)
+ if not isinstance(agent,dict):
+  log("THORIUM_REACTOR_BLOCKED reason=agent_player_missing")
+  return None
+ px=int(float(agent.get("x",0))/8); py=int(float(agent.get("y",0))/8)
+ width=WORLD_WIDTH or 350; height=WORLD_HEIGHT or 350
+ queued=context.get("buildQueue",{}) if isinstance(context.get("buildQueue"),dict) else {}
+ building=context.get("building",{}) if isinstance(context.get("building"),dict) else {}
+ existing=queued.get("plans",[]) if isinstance(queued.get("plans"),list) else []
+ active=building.get("activePlan") if isinstance(building.get("activePlan"),dict) else {}
+ if active.get("type")=="thorium-reactor" or any(isinstance(plan,dict) and plan.get("type")=="thorium-reactor" for plan in existing):
+  log("THORIUM_REACTOR_SKIP reason=already_queued")
+  return None
+ for dx,dy in [(0,0),(3,0),(-3,0),(0,3),(0,-3),(4,4),(-4,4),(4,-4),(-4,-4),(6,0),(-6,0),(0,6),(0,-6)]:
+  x,y=px+dx,py+dy
+  if x<0 or y<0 or x+2>=width or y+2>=height: continue
+  plan={"x":x,"y":y,"type":"thorium-reactor","rotation":0}
+  rows=tty(["raw build.queue.preview "+json.dumps({"plans":[plan]},separators=(",",":"))])
+  row=rows[0] if rows and isinstance(rows[0],dict) else {}
+  payload=row.get("payload",{}) if isinstance(row.get("payload"),dict) else {}
+  valid=payload.get("valid",[]) if isinstance(payload.get("valid"),list) else []
+  if row.get("status")!="ok" or not valid: continue
+  selected=valid[0]
+  result={"op":"build.queue.add","payload":{"plans":[{"x":selected.get("x",x),"y":selected.get("y",y),"type":"thorium-reactor","rotation":0}],"mode":"append"}}
+  log("THORIUM_REACTOR_DIRECT_BUILD x="+str(x)+" y="+str(y)+" footprint=3x3 schematic=false")
+  return result
+ log("THORIUM_REACTOR_BLOCKED reason=no_preview_valid_3x3_tile_near_builder")
+ return None
 
 
 def reject_goal_misaligned_actions(actions, memory, label="single-agent", incoming_messages=None):
@@ -1911,42 +1935,8 @@ def reject_goal_misaligned_actions(actions, memory, label="single-agent", incomi
  return kept
 
 def apply_thorium_schematic_search_report(memory, reports):
- if not isinstance(memory,dict) or not isinstance(reports,list): return False
- goal_obj=memory.get("activeUserGoal",{})
- if not isinstance(goal_obj,dict) or str(goal_obj.get("status","pending")).casefold() not in ("pending","in_progress"): return False
- goal=str(goal_obj.get("text", "")).strip()
- if not re.search(r"thorium|reactor|торий|реактор",goal,re.I): return False
- last_seen=int(memory.get("lastThoriumSearchReportAt",0) or 0)
- for report in reversed(reports):
-  if not isinstance(report,dict): continue
-  at=int(report.get("time",0) or 0)
-  if at<=last_seen: continue
-  try: detail=json.loads(str(report.get("detail", "{}")))
-  except (TypeError,ValueError): continue
-  if not isinstance(detail,dict) or detail.get("op")!="game.schematicSearch" or detail.get("status")!="ok": continue
-  response=detail.get("response",{}) if isinstance(detail.get("response"),dict) else {}
-  matches=response.get("matches",[]) if isinstance(response.get("matches"),list) else []
-  total=response.get("total",len(matches))
-  memory["lastThoriumSearchReportAt"]=at
-  if matches:
-   memory["thoriumSchematicMatches"]=matches[:10]
-   memory["nextStep"]="Place one of the returned thorium-reactor schematics after checking its footprint and resources."
-   log("THORIUM_SCHEMATIC_SEARCH_MATCHES count="+str(len(matches)))
-   return False
-  if total==0 or not matches:
-   reason="SCHEMATIC_NOT_FOUND: the in-game schematic library returned zero thorium-reactor matches; no safe placement plan is available."
-   goal_obj["status"]="blocked"
-   memory["activeUserGoalReplayPending"]=False
-   memory["activeUserGoalReplayAttempts"]=0
-   memory["blockedGoal"]={"status":"BLOCKED","goal":goal[:180],"reason":reason,"at":int(time.time())}
-   memory["lastReason"]=reason
-   memory["nextStep"]="Wait for a thorium-reactor schematic or an explicit alternative build location; do not retry empty actions."
-   memory["thoriumSchematicSearchAttemptedFor"]=goal
-   execute_actions([{"op":"chat.send","payload":{"message":"Не выполнено: библиотека схем Mindustry вернула 0 схем ториевого реактора. Бур вместо реактора больше не подставляю; повторные пустые попытки остановлены."}}],"thorium-schematic-search-blocked",allow_chat=True)
-   log("THORIUM_GOAL_BLOCKED reason=schematic_library_empty total="+str(total))
-   return True
+ # Old reports cannot block a native single-block thorium reactor goal.
  return False
-
 
 def clear_recovered_bounds_block(memory, width, height):
  if not isinstance(memory,dict): return False
@@ -2040,8 +2030,14 @@ def main():
  global API_UNREACHABLE,API_RETRY_AT,snapshot_cursor,PLAYER_UNAVAILABLE_LOGGED,WORLD_WIDTH,WORLD_HEIGHT
  ROOT.mkdir(parents=True,exist_ok=True); STOP.unlink(missing_ok=True); PID.write_text(str(os.getpid()))
  # Bounds are never restored from stale feedback: validate coordinates against the live world tile API.
- last_snapshot=0; last_state=0; last_build_readback=0; last_team_blocks_at=0.0; last_team_blocks=[]; last_team_block_state={}; last_team_block_alerts=[]; enemy_alert_until=0.0; last_state_payload={}; failures=0; inference_executor=concurrent.futures.ThreadPoolExecutor(max_workers=1,thread_name_prefix="mlogly-main"); inference_future=None; chat_executor=concurrent.futures.ThreadPoolExecutor(max_workers=1,thread_name_prefix="mlogly-chat-fast"); chat_future=None; worker_executor=concurrent.futures.ThreadPoolExecutor(max_workers=2,thread_name_prefix="mlogly-fast-worker"); worker_futures={}; worker_cancel_events={}; worker_next_run={}; worker_started={}; worker_status_cache={}; last_worker_poll=0.0; worker_poll_requested=True; chat_pending=[]; chat_batch=[]; main_chat_pending=[]; main_chat_batch=[]; chat_submitted_at=0.0; CHAT_SEEN.clear(); CHAT_REPLY_SEEN.clear(); pending_context=None; force_main=False; initial_inference_pending=False; state_refresh_requested=True; memory=load_json(MEMORY_FILE,{"summary":"Fresh start","openTasks":[],"nextStep":"Wait for an explicit task","recentEvents":[],"pendingEvents":[],"turn":0}); recover_pending_chat(memory)
+ last_snapshot=0; last_state=0; last_build_readback=0; last_team_blocks_at=0.0; last_team_blocks=[]; last_team_block_state={}; last_team_block_alerts=[]; enemy_alert_until=0.0; last_state_payload={}; failures=0; inference_executor=concurrent.futures.ThreadPoolExecutor(max_workers=1,thread_name_prefix="mlogly-main"); inference_future=None; chat_executor=concurrent.futures.ThreadPoolExecutor(max_workers=1,thread_name_prefix="mlogly-chat-fast"); chat_future=None; worker_executor=concurrent.futures.ThreadPoolExecutor(max_workers=2,thread_name_prefix="mlogly-fast-worker"); worker_futures={}; worker_cancel_events={}; worker_next_run={}; worker_started={}; worker_status_cache={}; last_worker_poll=0.0; last_idle_maintenance_at=0.0; idle_maintenance_pending=False; worker_poll_requested=True; chat_pending=[]; chat_batch=[]; main_chat_pending=[]; main_chat_batch=[]; chat_submitted_at=0.0; CHAT_SEEN.clear(); CHAT_REPLY_SEEN.clear(); pending_context=None; force_main=False; initial_inference_pending=False; state_refresh_requested=True; memory=load_json(MEMORY_FILE,{"summary":"Fresh start","openTasks":[],"nextStep":"Wait for an explicit task","recentEvents":[],"pendingEvents":[],"turn":0}); recover_pending_chat(memory)
  mark_out_of_bounds_goal(memory)
+ if isinstance(memory.get("activeUserGoal"),dict) and re.search(r"thorium|reactor|торий|реактор",str(memory["activeUserGoal"].get("text","")),re.I) and "SCHEMATIC_NOT_FOUND" in str((memory.get("blockedGoal") or {}).get("reason", "")):
+  memory["activeUserGoal"]["status"]="pending"; memory["blockedGoal"]=None
+  memory["activeUserGoalReplayPending"]=True; memory["activeUserGoalReplayAttempts"]=0
+  memory["nextStep"]="Place one native thorium-reactor block (3x3) using build.queue.preview and build.queue.add; no schematic search."
+  memory["lastReason"]=""
+  log("THORIUM_GOAL_RECOVERED_FROM_OBSOLETE_SCHEMATIC_BLOCK")
  memory.pop("plannedTask",None)
  stale_plan_loop=any(token in (str(memory.get(k,""))).casefold() for k in ("summary","lastReason","nextStep") for token in ("invalid_payload", "plan_1", "plan.delete", "deleting plan", "failed to delete a plan"))
  if stale_plan_loop:
@@ -2120,6 +2116,11 @@ def main():
    try:
     now=time.monotonic()
     with watchdog_lock: watchdog_state["heartbeat"]=now
+    pending_events_now=[e for e in memory.get("pendingEvents",[]) if actionable_event(e)] if isinstance(memory.get("pendingEvents",[]),list) else []
+    if not idle_maintenance_pending and idle_maintenance_due(now,last_idle_maintenance_at,IDLE_MAINTENANCE_INTERVAL,memory,pending_events_now,main_chat_pending,bool(worker_futures) or inference_future is not None or chat_future is not None):
+     idle_maintenance_pending=True
+     state_refresh_requested=True
+     log("IDLE_MAINTENANCE_SCHEDULED interval_s="+str(int(IDLE_MAINTENANCE_INTERVAL))+" goal=none")
     if API_UNREACHABLE:
      if now<API_RETRY_AT:
       time.sleep(min(2.0,max(0.25,API_RETRY_AT-now))); continue
@@ -2241,8 +2242,9 @@ def main():
         # and terminal state; resetting here caused an infinite no-op/replay loop.
         log("GAMEPLAY_GOAL_RESUMED attempts="+str(memory.get("activeUserGoalReplayAttempts",0))+" status="+str(memory.get("activeUserGoal",{}).get("status","pending")))
        memory["activeUserGoalReplayPending"]=False
-      if answer.get("memory"): memory["summary"]=str(answer["memory"])[:600]
-      memory["lastReason"]=str(answer.get("reason",answer.get("memory","")))[:1000]
+      if answer.get("memory"):
+       memory["lastModelNote"]=str(answer["memory"])[:240]
+       log("MODEL_NOTE_QUARANTINED chars="+str(len(str(answer["memory"]))))
       if "thorium source failed" in (str(memory.get("summary","")).casefold()+" "+str(memory.get("lastReason","")).casefold()):
        memory["summary"]="Three mechanical drills verified on lead (363,469), copper (363,462), and coal (363,476). The previous Thorium-source attempt at (256,459) hit core-nucleus; do not retry it."
        memory["lastReason"]="Known blocked Thorium-source coordinates are historical; select a new task and do not repeat tile inspection."
@@ -2278,8 +2280,9 @@ def main():
        actions=reject_unrequested_plan_restore_actions(actions,memory,"main",context.get("chat",[]))
        actions=reject_invalid_plan_delete_actions(actions,context,memory,"main")
        actions=reject_out_of_bounds_actions(actions,"main")
-       if context.get("chatMode")=="gameplay" and not gameplay_chat_replies and not any(gameplay_action_is_progress(a) for a in actions):
-        fallback=deterministic_thorium_schematic_search_action(memory,actions)
+       explicit_assignment=context.get("maintenanceMode")=="explicit_goal" or context.get("chatMode")=="gameplay"
+       if explicit_assignment and not gameplay_chat_replies and not any(gameplay_action_is_progress(a) for a in actions):
+        fallback=deterministic_thorium_reactor_build_action(context,memory,actions)
         if fallback:
          actions=[fallback]
        if context.get("chatMode")=="gameplay" and not gameplay_chat_replies and not any(gameplay_action_is_progress(a) for a in actions):
@@ -2412,7 +2415,7 @@ def main():
      # Prefer the newest events; a FIFO backlog can otherwise keep replaying stale events forever.
      pending_for_context=[e for e in memory.get("pendingEvents",[]) if actionable_event(e) and e.get("type")!="teamBlockHealthAudit"][-4:]
      context={
-      "goal":(("EXECUTE THIS USER COMMAND: "+str(main_chat_pending[-1].get("textPlain",main_chat_pending[-1].get("text","")))+". Preserve the exact requested object and action. Do not answer with worker.list, player.list, resource-only scans, or unrelated movement. Choose one operation that directly advances this command; delegate world mutations through fast-command and require readback. If impossible, report the exact live blocker; never substitute another build. ") if main_chat_pending else active_user_goal_prompt(memory) or "You are Main, the only reasoning agent. Continue only the explicitly active task or a high-priority event; never invent activity or repeat a completed/blocked operation. ")+"Inspect teamBlocks and teamBlockAlerts first: repair damaged structures, restore missing power/item input, and avoid rebuilding healthy blocks. Reuse this 50-building sample; never rescan the same sector or repeat a completed operation. Scanning is a prerequisite only, never a completed task; deduplicate areas and keep scan time under 10%. Scan-budget exhaustion prohibits only additional scans; it does not block building, named plans, movement or queue management. Never claim success without independent world readback.",
+      "goal":(("EXECUTE THIS USER COMMAND: "+str(main_chat_pending[-1].get("textPlain",main_chat_pending[-1].get("text","")))+". A Mindustry thorium reactor is one block named thorium-reactor with a 3x3 footprint, NOT a schematic. Place exactly one block with build.queue.add plans:[{x,y,type:thorium-reactor}]. Never search the schematic library, mine thorium, or substitute a drill. Preserve the exact requested object and action. Do not answer with worker.list, player.list, resource-only scans, or unrelated movement. Choose one operation that directly advances this command; delegate world mutations through fast-command and require readback. If impossible, report the exact live blocker; never substitute another build. ") if main_chat_pending else active_user_goal_prompt(memory) or (idle_maintenance_prompt() if idle_maintenance_pending else "You are Main, the only reasoning agent. Wait for events or an owner command; never invent activity. "))+"Inspect teamBlocks and teamBlockAlerts first: repair damaged structures, restore missing power/item input, and avoid rebuilding healthy blocks. Reuse this 50-building sample; never rescan the same sector or repeat a completed operation. Scanning is a prerequisite only, never a completed task; deduplicate areas and keep scan time under 10%. Scan-budget exhaustion prohibits only additional scans; it does not block building, named plans, movement or queue management. Never claim success without independent world readback.",
       "events":[compact_event(x) for x in pending_for_context],
       "teamBlocks":last_team_blocks[-50:],
       "teamBlockAlerts":last_team_block_alerts[-20:],
@@ -2431,7 +2434,8 @@ def main():
       "recentScans":compact_value(load_json(FEEDBACK_FILE,{"recentScans":[]}).get("recentScans",[])[-5:],650),
       "chat":main_chat_pending[:8],
       "chatMode":"gameplay" if main_chat_pending else None,
-      "memory":{"summary":str(memory.get("summary",""))[:300],"openTasks":memory.get("openTasks",[])[:3],"nextStep":str(memory.get("nextStep",""))[:120],"lastReason":str(memory.get("lastReason",""))[:150],"blockedGoal":compact_value(memory.get("blockedGoal",{}),180),"activeUserGoal":compact_value(memory.get("activeUserGoal",{}),180),"lastActions":memory.get("lastActions",[])[:1],"lastActionResults":compact_value(memory.get("lastActionResults",[])[-2:],350),"turn":memory.get("turn",0)}
+      "maintenanceMode":"idle" if idle_maintenance_pending and not main_chat_pending and explicit_goal_state(memory)=="none" else "explicit_goal" if explicit_goal_state(memory)!="none" else None,
+      "memory":{"summary":"Live world/API readbacks are authoritative; ignore old model notes.","openTasks":memory.get("openTasks",[])[:3],"nextStep":str(memory.get("nextStep",""))[:120],"lastReason":str(memory.get("lastReason",""))[:150],"blockedGoal":compact_value(memory.get("blockedGoal",{}),180),"activeUserGoal":compact_value(memory.get("activeUserGoal",{}),180),"lastActions":memory.get("lastActions",[])[:1],"lastActionResults":compact_value(memory.get("lastActionResults",[])[-2:],350),"turn":memory.get("turn",0)}
      }
      # Worker commands run in bounded background threads; each capability lane is exclusive.
      worker_now=time.monotonic()
@@ -2446,6 +2450,10 @@ def main():
        with watchdog_lock: watchdog_state["workers"].pop(worker_id,None)
        log("WORKER_FUTURE_DONE id="+worker_id+" status="+status)
        force_main=True; state_refresh_requested=True; worker_poll_requested=True
+       if explicit_goal_state(memory)=="none":
+        last_idle_maintenance_at=worker_now
+        idle_maintenance_pending=True
+        log("IDLE_MAINTENANCE_FOLLOWUP reason=worker_finished status="+status)
      if (worker_poll_requested or worker_futures) and worker_now-last_worker_poll>=(0.5 if worker_poll_requested else 2.0):
       worker_rows=tty(["raw worker.list {}"])
       worker_payload=worker_rows[0].get("payload",{}) if worker_rows and worker_rows[0].get("status")=="ok" else {}
@@ -2507,7 +2515,7 @@ def main():
      has_new_input=bool(context["events"]) or bool(context.get("chat")) or bool(force_main)
      last_fallback=float(memory.get("lastProgressFallbackAt",0) or 0)
      cooldown_remaining=max(0.0,30.0-(time.time()-last_fallback)) if last_fallback else 0.0
-     should_infer=inference_due(initial_inference_pending,force_main,context["events"],context["chat"],cooldown_remaining)
+     should_infer=inference_due(initial_inference_pending,force_main,context["events"],context["chat"],cooldown_remaining,idle_maintenance_pending and context.get("maintenanceMode")=="idle")
      if inference_future is None and chat_future is None and world_ready and should_infer:
       if cooldown_remaining>0 and not has_new_input:
        metric_add("blocked")
@@ -2516,6 +2524,9 @@ def main():
        inference_future=inference_executor.submit(infer,context,SYSTEM,MAIN_NUM_PREDICT,MAIN_THINK,MODEL)
        with watchdog_lock: watchdog_state["main_started"]=time.monotonic()
        pending_context=context; force_main=False; initial_inference_pending=False
+       if context.get("maintenanceMode")=="idle":
+        last_idle_maintenance_at=time.monotonic(); idle_maintenance_pending=False
+        log("IDLE_MAINTENANCE_INFERENCE_STARTED interval_s="+str(int(IDLE_MAINTENANCE_INTERVAL)))
        if memory.get("plannedTask"):
         try: tty(["raw worker.report "+json.dumps({"id":"main","status":"executing","detail":str(memory["plannedTask"])[:300]},separators=(",",":"))])
         except Exception as report_error: log("WORKER_STATUS_UPDATE_ERROR "+str(report_error)[:180])

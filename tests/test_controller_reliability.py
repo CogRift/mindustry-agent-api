@@ -399,24 +399,32 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual((result["x1"], result["y1"], result["x2"], result["y2"]), (256, 453, 256, 453))
         self.assertTrue(all(isinstance(result[k], int) for k in ("x1", "y1", "x2", "y2")))
 
-    def test_blocked_thorium_goal_suppresses_stale_model_actions(self):
+    def test_blocked_thorium_goal_is_not_terminal_and_native_build_is_allowed(self):
         memory = {"activeUserGoal": {"text": "построй ториевый реактор", "status": "blocked"}, "blockedGoal": {"status": "BLOCKED", "reason": "SCHEMATIC_NOT_FOUND"}}
-        action = {"op": "worker.remove", "payload": {"x": 2052, "y": 3626}}
+        action = {"op": "build.queue.add", "payload": {"plans": [{"x": 256, "y": 446, "type": "thorium-reactor"}], "mode": "append"}}
         with patch.object(controller, "log"):
             result = controller.reject_goal_misaligned_builds([action], memory)
-        self.assertEqual(result, [])
-        self.assertEqual(memory["blockedGoal"]["reason"], "SCHEMATIC_NOT_FOUND")
+        self.assertEqual(result, [action])
+        self.assertEqual(controller.explicit_goal_state(memory), "blocked")
 
-    def test_empty_thorium_schematic_search_blocks_goal_and_sends_one_reply(self):
+
+    def test_thorium_reactor_direct_fallback_queues_one_block_after_preview(self):
+        memory = {"activeUserGoal": {"text": "построй ториевый реактор", "status": "pending"}}
+        context = {"players": {"players": [{"name": "[gray] Surge Ylloy", "x": 800, "y": 800}]}, "chat": [], "buildQueue": {"plans": []}}
+        preview = {"status": "ok", "payload": {"valid": [{"x": 100, "y": 100, "type": "thorium-reactor"}]}}
+        with patch.object(controller, "tty", return_value=[preview]), patch.object(controller, "log"):
+            action = controller.deterministic_thorium_reactor_build_action(context, memory, [])
+        self.assertEqual(action, {"op": "build.queue.add", "payload": {"plans": [{"x": 100, "y": 100, "type": "thorium-reactor", "rotation": 0}], "mode": "append"}})
+
+    def test_empty_thorium_schematic_search_report_does_not_block_native_block_goal(self):
         memory = {"activeUserGoal": {"text": "построй ториевый реактор", "status": "pending"}}
         reports = [{"time": 1234, "detail": json.dumps({"op": "game.schematicSearch", "status": "ok", "response": {"matches": [], "total": 0}})}]
         with patch.object(controller, "log"), patch.object(controller, "execute_actions") as execute:
             blocked = controller.apply_thorium_schematic_search_report(memory, reports)
-        self.assertTrue(blocked)
-        self.assertEqual(memory["activeUserGoal"]["status"], "blocked")
-        self.assertFalse(memory["activeUserGoalReplayPending"])
-        self.assertEqual(memory["blockedGoal"]["status"], "BLOCKED")
-        execute.assert_called_once()
+        self.assertFalse(blocked)
+        self.assertEqual(memory["activeUserGoal"]["status"], "pending")
+        self.assertNotIn("blockedGoal", memory)
+        execute.assert_not_called()
 
     def test_worker_lifecycle_rejects_missing_exact_id_without_api_dispatch(self):
         action = {"op": "worker.remove", "payload": {"x": 2052, "y": 3626}}
@@ -426,24 +434,13 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(result[0]["error"]["code"], "WORKER_ID_REQUIRED")
         self.assertFalse(result[0]["dispatched"])
 
-    def test_thorium_schematic_search_repairs_missing_query(self):
+    def test_thorium_schematic_search_is_rejected_for_native_block_goal(self):
         memory = {"activeUserGoal": {"text": "построй ториевый реактор"}}
-        action = {"op": "game.schematicSearch", "payload": {"code": "PLAN_1"}}
-        with patch.object(controller, "log"):
+        action = {"op": "game.schematicSearch", "payload": {"query": "thorium reactor"}}
+        with patch.object(controller, "log"), patch.object(controller, "metric_add"):
             result = controller.reject_goal_misaligned_builds([action], memory)
-        self.assertEqual(result, [action])
-        self.assertEqual(action["payload"]["query"], "thorium reactor")
-        self.assertEqual(action["payload"]["limit"], 20)
-
-    def test_thorium_goal_gets_one_deterministic_schematic_search_when_model_noops(self):
-        memory = {"activeUserGoal": {"text": "построй ториевый реактор"}}
-        with patch.object(controller, "log"):
-            action = controller.deterministic_thorium_schematic_search_action(memory, [])
-            repeated = controller.deterministic_thorium_schematic_search_action(memory, [])
-        self.assertEqual(action["op"], "worker.register")
-        task = json.loads(action["payload"]["task"])
-        self.assertEqual(task, {"op": "game.schematicSearch", "payload": {"query": "thorium reactor", "limit": 20}})
-        self.assertIsNone(repeated)
+        self.assertEqual(result, [])
+        self.assertIn("one preview-validated build.queue.add", memory["blockedGoal"]["reason"])
 
     def test_gameplay_events_are_actionable(self):
         for kind in ("messages", "attention", "chat"):
@@ -706,12 +703,28 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertNotIn("lastProgressFallbackAt", memory)
         autodrill.assert_not_called()
 
+    def test_idle_maintenance_runs_only_without_an_explicit_goal_or_busy_work(self):
+        self.assertTrue(controller.idle_maintenance_due(120, 0, 60, {"activeUserGoal": None}))
+        self.assertFalse(controller.idle_maintenance_due(120, 0, 60, {"activeUserGoal": {"text": "build reactor", "status": "pending"}}))
+        self.assertFalse(controller.idle_maintenance_due(120, 0, 60, {"activeUserGoal": {"text": "build reactor", "status": "blocked"}}))
+        self.assertFalse(controller.idle_maintenance_due(120, 0, 60, {}, events=[{"type": "blockChanges"}]))
+        self.assertFalse(controller.idle_maintenance_due(120, 0, 60, {}, workers_busy=True))
+        self.assertFalse(controller.idle_maintenance_due(59, 0, 60, {}))
+
+    def test_idle_maintenance_prompt_requires_health_audit_then_one_improvement(self):
+        prompt = controller.idle_maintenance_prompt()
+        self.assertIn("AUTONOMOUS IDLE MAINTENANCE", prompt)
+        self.assertIn("audit", prompt)
+        self.assertIn("one safe, high-value", prompt)
+        self.assertIn("independent readback", prompt)
+
     def test_inference_waits_for_events_during_cooldown(self):
         self.assertFalse(controller.inference_due(True, False, [], [], 12.0))
         self.assertTrue(controller.inference_due(True, False, [{"type": "blockChanges"}], [], 12.0))
         self.assertTrue(controller.inference_due(False, False, [], [{"text": "build"}], 12.0))
         self.assertTrue(controller.inference_due(True, False, [], [], 0.0))
         self.assertFalse(controller.inference_due(False, False, [], [], 0.0))
+        self.assertTrue(controller.inference_due(False, False, [], [], 0.0, idle_maintenance=True))
 
     def test_feed_events_dedupe_repeated_envelopes(self):
         first = {"id": "evt-1", "event": {"type": "blockChange", "x": 4, "y": 8, "block": "air", "timestamp": 10}}
@@ -875,7 +888,7 @@ class ControllerReliabilityTests(unittest.TestCase):
         memory = {"activeUserGoal": {"text": "построй ториевый реактор", "status": "in_progress"}}
         prompt = controller.active_user_goal_prompt(memory)
         self.assertIn("построй ториевый реактор", prompt)
-        self.assertEqual(controller.active_user_goal_prompt({"activeUserGoal": {"text": "старое задание", "status": "blocked"}}), "")
+        self.assertIn("старое задание", controller.active_user_goal_prompt({"activeUserGoal": {"text": "старое задание", "status": "blocked"}}))
         self.assertEqual(controller.active_user_goal_prompt({"activeUserGoal": {"text": "готово", "status": "completed"}}), "")
 
     def test_gameplay_worker_list_is_not_progress_but_schematic_search_is(self):
@@ -901,7 +914,7 @@ class ControllerReliabilityTests(unittest.TestCase):
             result = controller.reject_goal_misaligned_builds([wrapped], memory, incoming_messages=incoming)
         self.assertEqual(result, [])
         self.assertEqual(memory["blockedGoal"]["status"], "BLOCKED")
-        self.assertIn("thorium reactor", memory["blockedGoal"]["reason"])
+        self.assertIn("thorium-reactor", memory["blockedGoal"]["reason"])
 
     def test_thorium_goal_rejects_wrapped_unrelated_player_movement(self):
         memory = {}
