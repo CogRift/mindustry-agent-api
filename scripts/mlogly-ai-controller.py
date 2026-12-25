@@ -861,6 +861,17 @@ def take_worker_handoffs(handoffs, requester=None):
  return [planner_worker_handoff(intent,requester) for intent in handoffs if isinstance(intent,str) and intent.strip()]
 
 
+def suppress_repeated_blocked_worker_handoff(handoffs, context, memory):
+ if not isinstance(handoffs,list) or not handoffs: return handoffs
+ context=context if isinstance(context,dict) else {}
+ memory=memory if isinstance(memory,dict) else {}
+ if context.get("chat") or context.get("events"): return handoffs
+ result=str(memory.get("lastAgentResult", ""))
+ if memory.get("lastAgentResultStatus")=="returned" and re.search(r"(?im)^Status:\s*blocked\s*$",result):
+  return []
+ return handoffs
+
+
 def route_recovered_goal_to_worker(memory, worker_pending):
  if not isinstance(memory,dict) or not memory.get("activeUserGoalReplayPending"):
   return False
@@ -1208,9 +1219,9 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
  chat_rows=context.get("chat",[]) if isinstance(context,dict) and isinstance(context.get("chat",[]),list) else []
  api_task_parts.extend(str(row.get("textPlain",row.get("text","")))[:500] for row in chat_rows[-4:] if isinstance(row,dict))
  api_task_text="\n".join(part for part in api_task_parts if part)
- if role=="planner" and planner_handoff_intent(api_task_text):
-  intent=next((str(row.get("textPlain",row.get("text",""))).strip() for row in reversed(chat_rows) if isinstance(row,dict) and str(row.get("textPlain",row.get("text",""))).strip()),api_task_text)
-  if not intent: intent=api_task_text
+ direct_chat_intent=next((str(row.get("textPlain",row.get("text",""))).strip() for row in reversed(chat_rows) if isinstance(row,dict) and str(row.get("textPlain",row.get("text",""))).strip()),"")
+ if role=="planner" and direct_chat_intent and planner_handoff_intent(direct_chat_intent):
+  intent=direct_chat_intent
   trace_agent("model_output","planner","WORKER: "+intent)
   log("PLANNER_DIRECT_HANDOFF reason=concrete_action intent_chars="+str(len(intent)))
   return {"memory":"Concrete action sent directly to WORKER without planner inference.","actions":[],"handoffs":[intent],"plainTextProtocol":True}
@@ -4360,6 +4371,10 @@ def main():
       memory["turn"]=int(memory.get("turn",0))+1
       actions=answer.get("actions",[])
       planner_handoffs=take_worker_handoffs(answer.get("handoffs",[]),memory.get("activeUserGoal",{}))
+      unsuppressed_handoffs=planner_handoffs
+      planner_handoffs=suppress_repeated_blocked_worker_handoff(planner_handoffs,context,memory)
+      if len(planner_handoffs)<len(unsuppressed_handoffs):
+       log("PLANNER_WORKER_HANDOFF_SUPPRESSED reason=previous_worker_result_blocked_without_new_input")
       planner_handoff_submitted=bool(planner_handoffs)
       if planner_handoffs:
        worker_pending.extend(planner_handoffs)

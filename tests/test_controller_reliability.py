@@ -965,6 +965,29 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(answer["handoffs"],["подлети к каждому игроку поочередно"])
         self.assertTrue(answer["plainTextProtocol"])
 
+    def test_planner_direct_handoff_requires_fresh_chat_not_persisted_goal(self):
+        captured={}
+        class FakeResponse:
+            def __enter__(self): return self
+            def __exit__(self,*args): return False
+            def read(self): return json.dumps({"message":{"content":"No new operation."}}).encode()
+        def fake_urlopen(request,timeout):
+            captured.update(json.loads(request.data.decode()))
+            return FakeResponse()
+        context={"agentRole":"planner","modelChannel":"planner",
+                 "goal":"Continue executing the requester's explicit active assignment: mali, подлети к каждому игроку поочередно.",
+                 "chat":[]}
+        with patch.object(controller.urllib.request,"urlopen",side_effect=fake_urlopen),patch.object(controller,"trace_agent"),patch.object(controller,"log"):
+            answer=controller.infer(context,controller.PLANNER_SYSTEM,384,False,controller.MODEL)
+        self.assertEqual(answer["handoffs"],[])
+        self.assertTrue(captured)
+
+    def test_blocked_worker_handoff_is_not_replayed_without_new_input(self):
+        handoffs=["WORKER TASK\nInstruction: подлети к каждому игроку поочередно"]
+        memory={"lastAgentResultStatus":"returned","lastAgentResult":"WORKER RESULT\nStatus: blocked\nBlocker: NO_OTHER_PLAYERS_ONLINE"}
+        self.assertEqual(controller.suppress_repeated_blocked_worker_handoff(handoffs,{"chat":[],"events":[]},memory),[])
+        self.assertEqual(controller.suppress_repeated_blocked_worker_handoff(handoffs,{"chat":[{"textPlain":"попробуй ещё раз"}],"events":[]},memory),handoffs)
+
     def test_planner_handoff_intent_separates_concrete_tasks_from_strategy(self):
         for task in ("подлети к каждому игроку поочередно","построй ториевый реактор","удали блок на координатах 10 20","настрой процессор 17"):
             self.assertTrue(controller.planner_handoff_intent(task),task)
