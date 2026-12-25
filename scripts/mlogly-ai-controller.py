@@ -95,7 +95,7 @@ Exact API payload contracts (strict):
 - player.moveTo: {playerId:live agentPlayer.id,mode:to|by|toPlayer|toBlock|stop,target?:object,playerTarget?:int,blockTarget?:{x,y},offset?:{x,y}}. target.kind=tile takes integer tile x/y; target.kind=position takes world-pixel x/y; target.kind=player takes a live player id or name.
 Use only these exact field names and values. If a required value is unavailable, query it; never use placeholders.
 """
-WORKER_SYSTEM += "\nThe controller appends the current live provider API registry with every allowed non-admin operation and exact payload fields. Use it as authoritative; inspect live state when a required field is missing.\nReference API payload contracts:\n" + API_PAYLOAD_CONTRACTS
+WORKER_SYSTEM += "\nFor a simple, fully specified action, output the first executable CLI command immediately. Do not restate the task, narrate a plan, or emit reasoning/\\<think> text. Use short API reads only when a required value is genuinely missing. The controller appends the complete allowed operation index and task-relevant live payload contracts; all listed operations remain callable.\nReference API payload contracts:\n" + API_PAYLOAD_CONTRACTS
 BUILD_SYSTEM=WORKER_SYSTEM  # Compatibility alias.
 
 
@@ -293,6 +293,30 @@ def _api_field_contract(value, depth=0):
  return rendered
 
 
+def _api_compact_field_contract(value, depth=0):
+ """Lossless-enough prompt form: retain field names/types/required/enum,
+ while bounding nested detail so every API stays discoverable without a huge prompt.
+ """
+ if not isinstance(value,dict): return "any"
+ kind=value.get("type","any")
+ if isinstance(kind,list): rendered="|".join(str(item) for item in kind)
+ else: rendered=str(kind)
+ if rendered=="array":
+  rendered="array<"+_api_compact_field_contract(value.get("items",{}),depth+1)+">"
+ elif rendered=="object":
+  props=value.get("properties",{})
+  if depth<2 and isinstance(props,dict) and props:
+   required=set(value.get("required",[]) if isinstance(value.get("required"),list) else [])
+   fields=[str(key)+("!" if key in required else "?")+":"+_api_compact_field_contract(schema,depth+1) for key,schema in list(props.items())[:10]]
+   rendered="{"+",".join(fields)+(";…" if len(props)>10 else "")+"}"
+  else: rendered="object"
+ enum=value.get("enum")
+ if isinstance(enum,list) and enum: rendered+="["+"|".join(str(item) for item in enum[:6])+("|…" if len(enum)>6 else "")+"]"
+ const=value.get("const")
+ if const is not None: rendered+="="+str(const)
+ return rendered
+
+
 def _api_schema_alternatives(schema):
  if not isinstance(schema,dict): return []
  rendered=[]
@@ -344,16 +368,60 @@ def _api_conditional_contract(schema):
  return output
 
 
-def runtime_api_prompt(role):
+def runtime_api_detail_operations(role, task_text=""):
+ role_name=str(role or "").casefold()
+ allowed=CHAT_API if role_name=="chat" else WORKER_API if role_name=="worker" else PLANNER_API
+ if role_name!="worker" or not task_text: return set(allowed)
+ text=parse_mindustry_text(task_text)["plain"].casefold()
+ detail=set()
+ def add_prefixes(*prefixes):
+  detail.update(name for name in allowed if name.startswith(prefixes))
+ def add_exact(*names): detail.update(name for name in names if name in allowed)
+ # Every Worker task can inspect the current world/player, read capabilities,
+ # and check mutation status. All other API names remain visible in the full index.
+ add_exact("core.getCapabilities","core.getOperationStatus","core.getTaskStatus","core.ping","player.list","player.get","world.info")
+ build_intent=bool(re.search(r"постро|строительств|сооруд|реактор|турел|башн|конвейер|лент|мост|генератор|печ|дробил|бур|блок|размест|постав|build|place|reactor|turret|conveyor|bridge|generator|furnace|drill",text))
+ processor_intent=bool(re.search(r"процессор|логик|программ|код|скрипт|памят|ячейк|переменн|команд[аы]|processor|logic|program|memory|variable|script|code",text))
+ unit_intent=bool(re.search(r"юнит|отряд|войск|выдел|выбер|прикаж|атак|следуй|лети|подлет|подлети|перемест|двигай|unit|squad|troop|select|follow|move|fly|attack",text))
+ schematic_intent=bool(re.search(r"схем|чертеж|blueprint|schematic",text))
+ delete_intent=bool(re.search(r"удал|слом|разруш|снес|уничтож|очисти|delete|remove|destroy|demolish|clear",text))
+ scan_intent=bool(re.search(r"найди|ищи|скан|исслед|проверь|осмотр|карта|ресурс|месторож|find|scan|explore|inspect|resource|ore|map",text))
+ if build_intent:
+  add_prefixes("build.","world.place.","config.","objects.","resources.")
+  add_exact("world.edit.place","world.edit.modify","world.edit.setConfig","world.edit.setRotation","world.edit.destroy","world.edit.commit","world.edit.cancel","world.edit.selectionInfo","world.edit.selectionDelete","world.query.tile","world.query.blocksInRadius","world.query.blocksInRect","world.query.teamBlocks","world.query.links","unit.list")
+ if processor_intent:
+  add_prefixes("processors.","commands.","memory.","debug.","editor.","config.","objects.")
+  add_exact("build.getProgramAst","build.patchProgram","build.patchProgramAst")
+ if unit_intent:
+  add_prefixes("unit.","player.")
+  add_exact("world.query.radar","world.query.tile","world.query.teamBlocks","world.query.blocksInRadius","world.query.blocksInRect","world.query.links")
+ if schematic_intent:
+  add_prefixes("schematics.","world.edit.","editor.")
+  add_exact("build.getProgramAst","build.plan.get","build.queue.list","world.info")
+ if delete_intent:
+  add_prefixes("world.edit.","build.queue.")
+  add_exact("world.query.tile","world.query.blocksInRadius","world.query.blocksInRect","world.query.teamBlocks","world.query.links","unit.list","player.list")
+ if scan_intent:
+  add_prefixes("resources.")
+  add_exact("world.query.radar","world.query.tile","world.query.blocksInRadius","world.query.blocksInRect","world.query.teamBlocks","world.query.links","world.query.worldSnapshot","unit.list","player.list")
+ # Unknown or broad instructions retain the complete detailed registry. The
+ # common construction/processor/unit paths receive only their relevant schemas.
+ if not any((build_intent,processor_intent,unit_intent,schematic_intent,delete_intent,scan_intent)):
+  return set(allowed)
+ return detail & set(allowed)
+
+
+def runtime_api_prompt(role, task_text=""):
  role_name=str(role or "").casefold(); allowed=CHAT_API if role_name=="chat" else WORKER_API if role_name=="worker" else PLANNER_API
  if not RUNTIME_API_SCHEMAS: return ""
- lines=["LIVE PROVIDER API REGISTRY revision="+RUNTIME_API_REVISION+"; authoritative exact operation names and payload keys.","Allowed operations: "+", ".join(sorted(allowed)),"Payload contracts (! required, ? optional; nested objects use dotted CLI flags; repeated arrays use repeated singular flags):"]
- for name in sorted(allowed):
+ detailed=runtime_api_detail_operations(role_name,task_text)
+ lines=["LIVE PROVIDER API REGISTRY revision="+RUNTIME_API_REVISION+"; all listed operations are executable and role-authorized. Full operation index is complete. Exact payload contracts below are task-scoped; ! required, ? optional. For another listed operation, query its live schema before calling; never guess required fields. Nested fields use dotted CLI flags; schema arrays of objects use repeated --field[] JSON values.","Allowed operations: "+", ".join(sorted(allowed)),"Detailed payload contracts (task-relevant operations):"]
+ for name in sorted(detailed):
   desc=RUNTIME_API_SCHEMAS.get(name,{})
   payload=desc.get("payloadSchema",{}) if isinstance(desc,dict) else {}
   props=payload.get("properties",{}) if isinstance(payload,dict) else {}
   required=set(payload.get("required",[]) if isinstance(payload,dict) and isinstance(payload.get("required"),list) else [])
-  fields=[str(key)+("!" if key in required else "?")+":"+_api_field_contract(value) for key,value in props.items()] if isinstance(props,dict) else []
+  fields=[str(key)+("!" if key in required else "?")+":"+_api_compact_field_contract(value) for key,value in props.items()] if isinstance(props,dict) else []
   row=name+(" "+" ".join(fields) if fields else " {}")
   array_hints=[]
   if isinstance(props,dict):
@@ -1071,7 +1139,13 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
   if context.get("chatMode")=="build": context["chatMode"]="worker"
  request_model=model or MODEL
  role_api=WORKER_API if role=="worker" else PLANNER_API
- live_api_contract=runtime_api_prompt(role)
+ api_task_parts=[]
+ goal_text=context.get("goal") if isinstance(context,dict) else ""
+ if goal_text: api_task_parts.append(str(goal_text)[:1600])
+ chat_rows=context.get("chat",[]) if isinstance(context,dict) and isinstance(context.get("chat",[]),list) else []
+ api_task_parts.extend(str(row.get("textPlain",row.get("text","")))[:500] for row in chat_rows[-4:] if isinstance(row,dict))
+ api_task_text="\n".join(part for part in api_task_parts if part)
+ live_api_contract=runtime_api_prompt(role,api_task_text)
  if live_api_contract: system=system+"\n\n"+live_api_contract
  role_schema=None
  role_compact_schema=None
@@ -1238,7 +1312,7 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
   trace_agent("model_output","conversation",reply)
   log("CHAT_PLAIN_RESPONSE chars="+str(len(reply))+" model="+request_model)
   return {"memory":reply[:180],"actions":actions,"workerReports":[],"plainTextConversation":True,"streamed":streamed}
- worker_predict_limit=max(32,min(96,int(os.getenv("MLOGLY_WORKER_NUM_PREDICT","64"))))
+ worker_predict_limit=max(64,min(128,int(os.getenv("MLOGLY_WORKER_NUM_PREDICT","96"))))
  predict_limit=worker_predict_limit if role=="worker" else MAIN_NUM_PREDICT
  try:
   content=request_chat(safe_context,system,None,use_think=False,

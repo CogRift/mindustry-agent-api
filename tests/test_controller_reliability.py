@@ -440,6 +440,48 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertIn("processors.pause --processorId 17",calls)
         self.assertIn("memory.writeCell --processorId 17 --address 0 --value 1",calls)
 
+    def test_worker_generation_budget_is_large_enough_to_emit_cli_after_reasoning_prefix(self):
+        source=pathlib.Path(controller.__file__).read_text(encoding="utf-8")
+        launcher=(ROOT/"scripts/mlogly-ai-controller").read_text(encoding="utf-8")
+        self.assertIn('worker_predict_limit=max(64,min(128,int(os.getenv("MLOGLY_WORKER_NUM_PREDICT","96"))))',source)
+        self.assertIn('MLOGLY_WORKER_NUM_PREDICT="${MLOGLY_WORKER_NUM_PREDICT:-96}"',launcher)
+        self.assertIn("output the first executable CLI command immediately",controller.WORKER_SYSTEM)
+        self.assertIn("Do not restate the task",controller.WORKER_SYSTEM)
+
+    def test_worker_live_api_prompt_keeps_full_index_but_scopes_payload_details(self):
+        schemas=json.loads((ROOT/"/tmp/mlogly-capabilities.json").read_text()) if (ROOT/"/tmp/mlogly-capabilities.json").exists() else None
+        source=pathlib.Path(controller.__file__).read_text(encoding="utf-8")
+        self.assertIn("runtime_api_detail_operations(role_name,task_text)",source)
+        self.assertIn("live_api_contract=runtime_api_prompt(role,api_task_text)",source)
+        names=("ALLOWED","CHAT_API","PLANNER_API","PLANNER_EXECUTABLE_API","WORKER_API","BUILD_API","MODEL_ALLOWED","READ_ONLY_OPERATIONS","RUNTIME_API_SCHEMAS","RUNTIME_API_REVISION","RUNTIME_API_REFRESHED_AT")
+        with ExitStack() as stack:
+            for name in names: stack.enter_context(patch.object(controller,name,getattr(controller,name)))
+            with patch.object(controller,"log"):
+                registry={
+                    "build.queue.add":{"permissionLevel":"write","mutability":"always","payloadSchema":{"type":"object","required":["plans"],"properties":{"plans":{"type":"array","items":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"type":{"type":"string"}}}}}}},
+                    "world.place.conveyorAuto":{"permissionLevel":"write","mutability":"always","payloadSchema":{"type":"object","required":["start","end"],"properties":{"start":{"type":"object","required":["x","y"],"properties":{"x":{"type":"integer"},"y":{"type":"integer"}}},"end":{"type":"object","required":["x","y"],"properties":{"x":{"type":"integer"},"y":{"type":"integer"}}}}}},
+                    "processors.pause":{"permissionLevel":"write","mutability":"always","payloadSchema":{"type":"object","required":["processorId"],"properties":{"processorId":{"type":"integer"}}}},
+                    "memory.writeCell":{"permissionLevel":"write","mutability":"always","payloadSchema":{"type":"object","required":["processorId","address","value"],"properties":{"processorId":{"type":"integer"},"address":{"type":"integer"},"value":{"type":"number"}}}},
+                    "core.getCapabilities":{"permissionLevel":"read","mutability":"none","payloadSchema":{"type":"object","properties":{}}},
+                }
+                controller.apply_runtime_api_registry(registry,"task-scope-test")
+                build_prompt=controller.runtime_api_prompt("worker","построй ториевый реактор")
+                processor_prompt=controller.runtime_api_prompt("worker","настрой процессор и запиши код в память")
+                generic_prompt=controller.runtime_api_prompt("worker","выполни неизвестную задачу")
+        build_details=build_prompt.split("Detailed payload contracts",1)[1]
+        processor_details=processor_prompt.split("Detailed payload contracts",1)[1]
+        generic_details=generic_prompt.split("Detailed payload contracts",1)[1]
+        self.assertIn("Allowed operations:",build_prompt)
+        self.assertIn("processors.pause",build_prompt)  # Full index remains complete.
+        self.assertIn("build.queue.add plans!",build_details)
+        self.assertIn("world.place.conveyorAuto",build_details)
+        self.assertNotIn("processors.pause processorId!",build_details)
+        self.assertIn("processors.pause processorId!",processor_details)
+        self.assertIn("memory.writeCell",processor_details)
+        self.assertNotIn("build.queue.add plans!",processor_details)
+        self.assertIn("processors.pause processorId!",generic_details)
+        self.assertIn("build.queue.add plans!",generic_details)
+
     def test_live_api_prompt_preserves_anyof_debug_session_and_idempotency_contracts(self):
         schemas={
             "commands.validateCommand":{"permissionLevel":"read","mutability":"none","payloadSchema":{"type":"object","properties":{"code":{"type":"string"},"command":{"type":"string"}},"required":[],"anyOf":[{"required":["code"]},{"required":["command"]}]}},
@@ -1143,9 +1185,9 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertNotIn("CHAT_WORKER_ACK_QUEUED",source+controller_source)
         self.assertNotIn("_cancelEvent",source)
         controller_source=pathlib.Path(controller.__file__).read_text(encoding="utf-8")
-        self.assertIn('MLOGLY_WORKER_NUM_PREDICT","64"',controller_source)
-        self.assertIn("worker_predict_limit=max(32,min(96",controller_source)
-        self.assertIn('MLOGLY_WORKER_NUM_PREDICT="${MLOGLY_WORKER_NUM_PREDICT:-64}"', (ROOT/"scripts/mlogly-ai-controller").read_text())
+        self.assertIn('MLOGLY_WORKER_NUM_PREDICT","96"',controller_source)
+        self.assertIn("worker_predict_limit=max(64,min(128",controller_source)
+        self.assertIn('MLOGLY_WORKER_NUM_PREDICT="${MLOGLY_WORKER_NUM_PREDICT:-96}"', (ROOT/"scripts/mlogly-ai-controller").read_text())
         self.assertIn("if worker_future is None and worker_pending:",source)
         self.assertNotIn("InferenceSuperseded",source)
         self.assertNotIn("raw worker.list {}",source)
