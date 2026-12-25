@@ -1778,9 +1778,17 @@ def worker_bootstrap_context(task_text):
  state={str(row.get("op")):row.get("payload",{}) for row in rows if isinstance(row,dict) and row.get("status")=="ok"}
  players=state.get("player.list",{}).get("players",[]) if isinstance(state.get("player.list"),dict) else []
  agent=next((row for row in players if isinstance(row,dict) and is_agent_player(row)),{})
- requester_id_match=re.search(r"(?im)^Requester ID:\s*(\d+)\s*$",task)
- requester_id=int(requester_id_match.group(1)) if requester_id_match else None
+ requester_meta=worker_requester_metadata(task)
+ requester_id=requester_meta.get("playerId")
  requester=next((row for row in players if isinstance(row,dict) and requester_id is not None and row.get("id")==requester_id),{})
+ if not requester and requester_meta.get("playerNamePlain"):
+  wanted_name=canonical_mindustry_name(requester_meta["playerNamePlain"])
+  same_name=[row for row in players if isinstance(row,dict) and wanted_name and canonical_mindustry_name(row.get("name",""))==wanted_name]
+  if len(same_name)==1:
+   requester=same_name[0]
+   log("WORKER_REQUESTER_REBOUND_BY_UNIQUE_NAME old_id="+str(requester_id)+" new_id="+str(requester.get("id")))
+  elif len(same_name)>1:
+   log("WORKER_REQUESTER_NAME_AMBIGUOUS matches="+str(len(same_name))+" name="+str(requester_meta["playerNamePlain"])[:80])
  cores=state.get("resources.all",{}).get("cores",[]) if isinstance(state.get("resources.all"),dict) else []
  agent_team=agent.get("team") if isinstance(agent,dict) else None
  team_cores=[{"x":row.get("x"),"y":row.get("y"),"teamId":row.get("teamId")} for row in cores if isinstance(row,dict) and row.get("teamId")==agent_team]

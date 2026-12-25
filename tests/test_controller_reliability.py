@@ -2190,6 +2190,48 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(sent,"Понял, лечу к координатам 370, 537.")
         self.assertEqual(execute.call_args.kwargs["allowed_operations"],{"chat.send"})
 
+    def test_worker_bootstrap_rebinds_reconnected_requester_by_unique_name(self):
+        live_players=[
+            {"id":12,"name":"Mali - AI Agent","team":1},
+            {"id":32304293,"name":"[gray][94892][] [pink]Pinky []- [sky]Tester","team":1,"x":2134.9,"y":3672.2,"dead":False},
+        ]
+        rows=[
+            {"op":"world.info","status":"ok","payload":{"width":506,"height":706}},
+            {"op":"player.list","status":"ok","payload":{"players":live_players}},
+            {"op":"resources.all","status":"ok","payload":{"cores":[]}},
+            {"op":"resources.core","status":"ok","payload":{}},
+            {"op":"unit.list","status":"ok","payload":{}},
+            {"op":"build.queue.status","status":"ok","payload":{}},
+            {"op":"build.queue.list","status":"ok","payload":{}},
+        ]
+        task="WORKER TASK\nFrom: CHAT\nRequester: Pinky - Tester\nRequester ID: 31821782\nInstruction: лети ко мне"
+        with patch.object(controller,"tty",return_value=rows),patch.object(controller,"compact_worker_memory",return_value={}),patch.object(controller,"log") as log:
+            context=controller.worker_bootstrap_context(task)
+        self.assertEqual(context["requesterPlayer"]["id"],32304293)
+        self.assertEqual(context["requesterPlayer"]["name"],live_players[1]["name"])
+        self.assertEqual(context["taskAnchor"]["playerId"],32304293)
+        log.assert_any_call("WORKER_REQUESTER_REBOUND_BY_UNIQUE_NAME old_id=31821782 new_id=32304293")
+
+    def test_worker_bootstrap_does_not_rebind_ambiguous_names(self):
+        live_players=[
+            {"id":12,"name":"Mali - AI Agent","team":1},
+            {"id":32304293,"name":"[pink]Pinky - Tester","team":1},
+            {"id":32304294,"name":"Pinky Tester","team":1},
+        ]
+        rows=[
+            {"op":"world.info","status":"ok","payload":{"width":506,"height":706}},
+            {"op":"player.list","status":"ok","payload":{"players":live_players}},
+            {"op":"resources.all","status":"ok","payload":{"cores":[]}},
+            {"op":"resources.core","status":"ok","payload":{}},
+            {"op":"unit.list","status":"ok","payload":{}},
+            {"op":"build.queue.status","status":"ok","payload":{}},
+            {"op":"build.queue.list","status":"ok","payload":{}},
+        ]
+        task="WORKER TASK\nRequester: Pinky Tester\nRequester ID: 31821782\nInstruction: лети ко мне"
+        with patch.object(controller,"tty",return_value=rows),patch.object(controller,"compact_worker_memory",return_value={}),patch.object(controller,"log"):
+            context=controller.worker_bootstrap_context(task)
+        self.assertEqual(context["requesterPlayer"],{})
+
     def test_worker_direct_movement_uses_live_agent_and_tile_target(self):
         task="WORKER TASK\nFrom: CHAT\nRequester ID: 77\nInstruction: лети к 370, 537"
         context={"agentPlayer":{"id":12},"worldInfo":{"width":506,"height":706}}
