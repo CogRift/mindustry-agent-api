@@ -83,7 +83,7 @@ Exact API payload contracts (strict):
 - world.edit.selectionSaveToSchematic: {selectionId:string,name:string,tags?:object}. For a request to copy a structure from the live world, select its full bounds, then copy and save it; do not search schematics by the addressee's name.
 - build.queue.add: {plans:[{x:int,y:int,type:string,rotation?:0..3,config?:any}],mode?:"append"|"replace"|"preview"}.
 - plan.restore: {name:string,mode?:"append"|"replace"}. Use only the exact existing plan name supplied by PLANNER; this restores that plan into the build queue and is a build mutation.
-- player.moveTo: {playerId:live agentPlayer.id,mode:to|by|toPlayer|toBlock|stop,target?:object,playerTarget?:int,blockTarget?:{x,y},offset?:{x,y}}.
+- player.moveTo: {playerId:live agentPlayer.id,mode:to|by|toPlayer|toBlock|stop,target?:object,playerTarget?:int,blockTarget?:{x,y},offset?:{x,y}}. target.kind=tile takes integer tile x/y; target.kind=position takes world-pixel x/y; target.kind=player takes a live player id or name.
 Use only these exact field names and values. If a required value is unavailable, query it; never use placeholders.
 """
 WORKER_SYSTEM += "\nAllowed WORKER API commands: "+", ".join(sorted(WORKER_API))+".\nExact API payload contracts:\n" + API_PAYLOAD_CONTRACTS
@@ -403,7 +403,7 @@ def compact_inference_context(context):
   "requesterPlayer":{k:requester.get(k) for k in ("online","playerId","name","x","y","tileX","tileY","team","dead") if requester.get(k) is not None},
   "taskAnchor":compact_value(context.get("taskAnchor",{}),180),
   "events":[{ "type":str(e.get("type","event"))[:48], "data":compact_value(e.get("data",{}),160)} for e in context.get("events",[])[-1:] if isinstance(e,dict)] if isinstance(context.get("events",[]),list) else [],
-  "chat":[{k:(str(m.get(k,""))[:6000] if k=="workerResult" else str(m.get(k,""))[:240]) for k in ("id","sequence","time","playerId","playerNamePlain","playerName","textPlain","text","workerResult") if m.get(k) is not None} | ({"workerAcknowledgement":True} if m.get("workerAcknowledgement") is True else {}) for m in context.get("chat",[])[-1:] if isinstance(m,dict)] if isinstance(context.get("chat",[]),list) else [],
+  "chat":[{k:(str(m.get(k,""))[:6000] if k=="workerResult" else str(m.get(k,""))[:240]) for k in ("id","sequence","time","playerId","playerNamePlain","playerName","textPlain","text","workerResult") if m.get(k) is not None} for m in context.get("chat",[])[-1:] if isinstance(m,dict)] if isinstance(context.get("chat",[]),list) else [],
   "actionErrors":[compact_value(e,260) for e in context.get("actionErrors",[])[-1:] if isinstance(e,dict)] if isinstance(context.get("actionErrors",[]),list) else [],
   "memory":{
    "summary":str(memory.get("summary",""))[:180],
@@ -831,12 +831,40 @@ def chat_fallback_for_context(context):
 
 
 def worker_task_acknowledgement(task_text):
- text=str(task_text or "").casefold()
- if re.search(r"лети|лететь|прилет|подлет|ко мне|к игроку|follow|fly",text): return "Понял, уже лечу к тебе."
+ raw=str(task_text or "").strip()
+ text=raw.casefold()
+ coords=re.search(r"(?:к|на|to)\s*(-?\d+)\s*[,; ]\s*(-?\d+)",text)
+ if re.search(r"лети|лететь|прилет|подлет|fly|come",text):
+  if coords: return "Понял, лечу к координатам "+coords.group(1)+", "+coords.group(2)+"."
+  return "Понял, уже лечу к тебе."
  if re.search(r"выдели|выбери|отправь юнит|отряд|юнит",text): return "Понял, занимаюсь юнитами."
  if re.search(r"удали|сломай|снеси|разрушь|delete|destroy",text): return "Понял, удаляю указанный объект."
  if re.search(r"выдели|скопируй|сохрани схем",text): return "Понял, выполняю."
  return "Понял, приступаю."
+
+
+def send_worker_ack_once(message, memory=None):
+ row=message if isinstance(message,dict) else {"textPlain":str(message or "")}
+ memory=memory if isinstance(memory,dict) else {}
+ text=str(row.get("textPlain",row.get("text",row.get("message","")))).strip()
+ player_id=row.get("playerId")
+ identity=str(row.get("id") or row.get("sequence") or row.get("time") or text)
+ key=hashlib.sha256((str(player_id)+"|"+identity+"|"+text).encode("utf-8")).hexdigest()
+ sent_keys=memory.get("workerAcknowledgementsSent",[])
+ if not isinstance(sent_keys,list): sent_keys=[]
+ if key in sent_keys: return True
+ chat_context={"chat":[row]}
+ payload={"message":worker_task_acknowledgement(text),
+  "_replyTo":chat_reply_quote(chat_context),
+  "_replySender":chat_reply_sender_name(chat_context),
+  "_chatColor":chat_reply_color(chat_sender_name(chat_context)),
+  "_chatColorSeed":chat_reply_color_seed(chat_context)}
+ results=execute_actions([{"op":"chat.send","payload":payload}],"chat-worker-immediate-ack",allow_chat=True,allowed_operations={"chat.send"})
+ ok=any(isinstance(result,dict) and result.get("op")=="chat.send" and result.get("status")=="ok" for result in results)
+ if ok:
+  sent_keys.append(key); memory["workerAcknowledgementsSent"]=sent_keys[-64:]
+ log("CHAT_WORKER_ACK_SENT requester="+str(player_id)+" status="+("ok" if ok else "error"))
+ return ok
 
 
 def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
@@ -994,11 +1022,6 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
  if context.get("chatMode")=="conversation":
   incoming_rows=safe_context.get("chat",[]) if isinstance(safe_context.get("chat"),list) else []
   latest_incoming=incoming_rows[-1] if incoming_rows and isinstance(incoming_rows[-1],dict) else {}
-  if latest_incoming.get("workerAcknowledgement") is True:
-   reply=worker_task_acknowledgement(latest_incoming.get("textPlain",latest_incoming.get("text","")))
-   trace_agent("model_output","conversation",reply)
-   log("CHAT_WORKER_ACK_READY chars="+str(len(reply)))
-   return {"memory":reply,"actions":[{"op":"chat.send","payload":{"message":reply}}],"workerReports":[],"plainTextConversation":True}
   if is_narrative_about_other_player(latest_incoming):
    trace_agent("model_output","conversation","__MLONLY_NO_REPLY__")
    return {"memory":"Message is a statement about another player, not a request to Mlogly; no reply sent.","actions":[]}
@@ -1820,9 +1843,54 @@ def format_worker_result(task_text, actions, results, turns):
  return "\n".join(lines)
 
 
+def worker_direct_movement(task_text, context):
+ meta=worker_requester_metadata(task_text)
+ instruction=str(meta.get("textPlain","")).strip()
+ text=instruction.casefold()
+ flight=bool(re.search(r"лети|лететь|прилет|подлет|иди ко мне|подойди ко мне|следуй за мной|follow me|fly to me|come to me",text))
+ if not flight: return None
+ agent=context.get("agentPlayer",{}) if isinstance(context.get("agentPlayer"),dict) else {}
+ player_id=agent.get("id")
+ if not isinstance(player_id,int):
+  return {"blocked":"PLAYER_UNAVAILABLE","message":"Игровой персонаж не найден в live player.list; движение не отправлено."}
+ coords=re.search(r"(?:к|на|to)\s*(-?\d+)\s*[,; ]\s*(-?\d+)",text)
+ if coords:
+  x,y=int(coords.group(1)),int(coords.group(2))
+  world=context.get("worldInfo",{}) if isinstance(context.get("worldInfo"),dict) else {}
+  width=world.get("width"); height=world.get("height")
+  if not isinstance(width,int) or not isinstance(height,int) or width<=0 or height<=0:
+   return {"blocked":"WORLD_INFO_UNAVAILABLE","message":"Не удалось получить размер мира; координаты не отправлены."}
+  if 0<=x<width and 0<=y<height:
+   target={"kind":"tile","x":x,"y":y}
+  elif 0<=x<width*8 and 0<=y<height*8:
+   target={"kind":"position","x":x,"y":y}
+  else:
+   return {"blocked":"PLAYER_TARGET_OUT_OF_BOUNDS","message":f"Координаты {x}, {y} за пределами мира {width}x{height}; движение не отправлено."}
+  return {"op":"player.moveTo","payload":{"playerId":player_id,"mode":"to","target":target}}
+ requester=context.get("requesterPlayer",{}) if isinstance(context.get("requesterPlayer"),dict) else {}
+ requester_id=requester.get("id")
+ if isinstance(requester_id,int) and requester_id!=player_id and requester.get("dead") is not True:
+  return {"op":"player.moveTo","payload":{"playerId":player_id,"mode":"to","target":{"kind":"player","id":requester_id}}}
+ return {"blocked":"PLAYER_TARGET_NOT_ONLINE","message":"Запрос «ко мне» требует присутствующего игрока. Его нет в live player.list, поэтому цель не подменена чужими координатами."}
+
+
 def run_worker_agent(task_text, memory_snapshot=None):
  task=str(task_text or "").strip()
  context=worker_bootstrap_context(task)
+ direct=worker_direct_movement(task,context)
+ if isinstance(direct,dict) and direct.get("blocked"):
+  result="WORKER RESULT\nTask: "+str(task)[:300]+"\nStatus: blocked\nBlocker: "+str(direct["blocked"])+"\n"+str(direct.get("message",""))
+  log("WORKER_DIRECT_FASTPATH_BLOCKED code="+str(direct["blocked"]))
+  return result
+ if isinstance(direct,dict) and direct.get("op")=="player.moveTo":
+  actions=[direct]
+  agent_present=bool(context.get("agentPlayer",{}))
+  results=execute_actions(actions,"agent-worker-direct-movement",allow_chat=False,allow_build=agent_present,
+   allow_player=agent_present,core_locations=context.get("coreLocations",[]),goal_text=task,
+   task_anchor=context.get("taskAnchor"),allowed_operations=WORKER_API)
+  result=format_worker_result(task,actions,results,1)
+  log("WORKER_DIRECT_FASTPATH op=player.moveTo verified="+str("Status: verified" in result))
+  return result
  if isinstance(memory_snapshot,dict):
   # Compatibility with older callers; only summary data is merged, never an action envelope.
   context["memory"]={"summary":str(memory_snapshot.get("summary",""))[:300],"activeUserGoal":memory_snapshot.get("activeUserGoal",{})}
@@ -3369,6 +3437,10 @@ def main():
  if clear_unrelated_gameplay_repair(memory):
   log("GAMEPLAY_REPAIR_CONTEXT_DROPPED reason=operation_does_not_match_destructive_goal")
  if route_recovered_goal_to_worker(memory,worker_pending):
+  goal=memory.get("activeUserGoal",{}) if isinstance(memory.get("activeUserGoal"),dict) else {}
+  send_worker_ack_once({"id":"recovered:"+str(goal.get("receivedAt",goal.get("text",""))),
+   "time":goal.get("receivedAt"),"playerId":goal.get("playerId"),
+   "playerNamePlain":goal.get("playerName", ""),"textPlain":goal.get("text", "")},memory)
   force_main=False
   state_refresh_requested=True
  save_json(MEMORY_FILE,memory); snapshot_cursor=load_json(SNAPSHOT_FILE,{}).get("snapshotId")
@@ -3480,10 +3552,8 @@ def main():
         direct_worker_messages.append(incoming)
         worker_pending.append(chat_thread_handoff_to_worker(incoming))
         worker_pending=worker_pending[-8:]
-        chat_pending.append({k:incoming.get(k) for k in ("id","sequence","time","playerId","playerNamePlain","playerName","textPlain","text") if incoming.get(k) is not None} | {"workerAcknowledgement":True,"_controllerReceivedMonotonic":time.monotonic()})
-        chat_pending=chat_pending[-8:]
         log("CHAT_HANDOFF source=chat target=worker protocol=plain_text")
-        log("CHAT_WORKER_ACK_QUEUED requester="+str(incoming.get("playerId")))
+        send_worker_ack_once(incoming,memory)
        else:
         planner_messages.append(incoming)
         main_chat_pending.append(incoming)

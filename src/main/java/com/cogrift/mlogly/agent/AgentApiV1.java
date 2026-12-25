@@ -1194,6 +1194,10 @@ public final class AgentApiV1 {
     private Vec2 resolveAbstractTarget(Map<String,Object> ref, Player requester) {
         String kind = requiredText(ref.get("kind"), "target.kind");
         if ("position".equals(kind)) return new Vec2((float)requiredFiniteNumber(ref.get("x"), "target.x"), (float)requiredFiniteNumber(ref.get("y"), "target.y"));
+        if ("tile".equals(kind)) {
+            mindustry.world.Tile tile = requireTile(requiredInt(ref.get("x"), "target.x"), requiredInt(ref.get("y"), "target.y"));
+            return new Vec2(tile.worldx(), tile.worldy());
+        }
         if ("player".equals(kind)) {
             Player found = null;
             if (ref.get("id") instanceof Number n) found = Groups.player.getByID(n.intValue());

@@ -192,17 +192,18 @@ class ControllerReliabilityTests(unittest.TestCase):
     def test_worker_bootstraps_own_state_and_returns_text_result(self):
         context = {"agentRole":"worker","modelChannel":"worker","chatMode":"worker",
                    "agentPlayer":{"id":26705957,"name":"Mali - AI Agent","team":1},
-                   "players":{"players":[]},"coreLocations":[],"memory":{}}
-        action = {"op":"player.moveTo","payload":{"playerId":26705957,"mode":"toPlayer","playerTarget":27943506}}
+                   "players":{"players":[]},"requesterPlayer":{"id":27943506,"dead":False},
+                   "worldInfo":{"width":506,"height":706},"coreLocations":[],"memory":{}}
+        action = {"op":"player.moveTo","payload":{"playerId":26705957,"mode":"to","target":{"kind":"player","id":27943506}}}
         results = [{"op":"player.moveTo","status":"ok","verified":True,"response":{"moving":True}}]
         with patch.object(controller,"worker_bootstrap_context",return_value=context), \
-             patch.object(controller,"infer",return_value={"actions":[action],"handoffs":[]}), \
+             patch.object(controller,"infer",side_effect=AssertionError("direct movement must not use LLM")), \
              patch.object(controller,"execute_actions",return_value=results), patch.object(controller,"log"):
             report=controller.run_worker_agent("WORKER TASK\nRequester ID: 27943506\nInstruction: подлети ко мне")
         self.assertIsInstance(report,str)
         self.assertIn("WORKER RESULT",report)
         self.assertIn("Status: verified",report)
-        self.assertIn("player.moveTo --playerId 26705957 --mode toPlayer --playerTarget 27943506",report)
+        self.assertIn("player.moveTo --playerId 26705957 --mode to --target.kind player --target.id 27943506",report)
         self.assertIn("WORKER RESULT",controller.compact_inference_context({"goal":"evaluate","workerResult":report})["workerResult"])
 
     def test_persistent_workers_are_selected_round_robin(self):
@@ -963,7 +964,10 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertIn("CHAT_HANDOFF source=chat target=worker protocol=plain_text",source)
         self.assertIn('if chat_future is None and chat_pending:',source)
         self.assertIn("Chat, Planner and Worker run on independent executor lanes.",source)
-        self.assertIn("CHAT_WORKER_ACK_QUEUED",source)
+        self.assertIn("send_worker_ack_once(incoming,memory)",source)
+        controller_source=pathlib.Path(controller.__file__).read_text(encoding="utf-8")
+        self.assertIn("CHAT_WORKER_ACK_SENT",controller_source)
+        self.assertNotIn("CHAT_WORKER_ACK_QUEUED",source+controller_source)
         self.assertNotIn("_cancelEvent",source)
         controller_source=pathlib.Path(controller.__file__).read_text(encoding="utf-8")
         self.assertIn('MLOGLY_WORKER_NUM_PREDICT","64"',controller_source)
@@ -2171,17 +2175,52 @@ class ControllerReliabilityTests(unittest.TestCase):
 
     def test_worker_acknowledgement_is_immediate_and_specific(self):
         self.assertEqual(controller.worker_task_acknowledgement("мали, лети ко мне"), "Понял, уже лечу к тебе.")
+        self.assertEqual(controller.worker_task_acknowledgement("мали, лети к 370, 537"), "Понял, лечу к координатам 370, 537.")
         self.assertIn("юнит", controller.worker_task_acknowledgement("выбери юнитов и отправь туда"))
         self.assertIn("удаляю", controller.worker_task_acknowledgement("удали конкретный блок"))
-        compact=controller.compact_inference_context({"chat":[{"textPlain":"лети ко мне","workerAcknowledgement":True}]})
-        self.assertTrue(compact["chat"][0]["workerAcknowledgement"])
-        context={"agentRole":"chat","modelChannel":"conversation","chatMode":"conversation",
-                 "chat":[{"textPlain":"лети ко мне","playerId":7,"playerNamePlain":"Tester","workerAcknowledgement":True}]}
-        with patch.object(controller,"trace_agent"),patch.object(controller,"log"), \
-             patch.object(controller.urllib.request,"urlopen",side_effect=AssertionError("ack must not wait on the model")):
-            answer=controller.infer(context,controller.CHAT_SYSTEM,192,False,controller.MODEL)
-        self.assertTrue(answer["plainTextConversation"])
-        self.assertEqual(answer["actions"][0]["payload"]["message"],"Понял, уже лечу к тебе.")
+        message={"id":"evt-ack-1","playerId":7,"playerNamePlain":"Tester","textPlain":"лети к 370, 537"}
+        memory={}
+        success=[{"op":"chat.send","status":"ok"}]
+        with patch.object(controller,"execute_actions",return_value=success) as execute, \
+             patch.object(controller,"log"):
+            self.assertTrue(controller.send_worker_ack_once(message,memory))
+            self.assertTrue(controller.send_worker_ack_once(message,memory))
+        execute.assert_called_once()
+        sent=execute.call_args.args[0][0]["payload"]["message"]
+        self.assertEqual(sent,"Понял, лечу к координатам 370, 537.")
+        self.assertEqual(execute.call_args.kwargs["allowed_operations"],{"chat.send"})
+
+    def test_worker_direct_movement_uses_live_agent_and_tile_target(self):
+        task="WORKER TASK\nFrom: CHAT\nRequester ID: 77\nInstruction: лети к 370, 537"
+        context={"agentPlayer":{"id":12},"worldInfo":{"width":506,"height":706}}
+        self.assertEqual(controller.worker_direct_movement(task,context),
+            {"op":"player.moveTo","payload":{"playerId":12,"mode":"to","target":{"kind":"tile","x":370,"y":537}}})
+
+    def test_worker_direct_movement_distinguishes_world_pixels_and_online_player(self):
+        pixel_task="WORKER TASK\nRequester ID: 77\nInstruction: лети к 800, 1000"
+        context={"agentPlayer":{"id":12},"worldInfo":{"width":506,"height":706}}
+        action=controller.worker_direct_movement(pixel_task,context)
+        self.assertEqual(action["payload"]["target"],{"kind":"position","x":800,"y":1000})
+        player_task="WORKER TASK\nRequester ID: 77\nInstruction: лети ко мне"
+        online=context | {"requesterPlayer":{"id":77,"dead":False}}
+        self.assertEqual(controller.worker_direct_movement(player_task,online)["payload"]["target"],{"kind":"player","id":77})
+        blocked=controller.worker_direct_movement(player_task,context)
+        self.assertEqual(blocked["blocked"],"PLAYER_TARGET_NOT_ONLINE")
+
+    def test_worker_movement_fastpath_skips_llm_and_requires_action_readback(self):
+        task="WORKER TASK\nFrom: CHAT\nRequester ID: 77\nInstruction: лети к 370, 537"
+        context={"agentPlayer":{"id":12},"worldInfo":{"width":506,"height":706},"coreLocations":[]}
+        api_result=[{"op":"player.moveTo","status":"ok","verified":True,
+                     "response":{"targetX":2964,"targetY":4300},
+                     "readback":{"verified":True,"approachingTarget":True}}]
+        with patch.object(controller,"worker_bootstrap_context",return_value=context), \
+             patch.object(controller,"execute_actions",return_value=api_result) as execute, \
+             patch.object(controller,"infer",side_effect=AssertionError("explicit movement must not use LLM")), \
+             patch.object(controller,"log"):
+            result=controller.run_worker_agent(task)
+        self.assertIn("Status: verified",result)
+        self.assertEqual(execute.call_args.args[0][0]["op"],"player.moveTo")
+        self.assertTrue(execute.call_args.kwargs["allow_player"])
 
     def test_model_stream_deadline_aborts_a_slow_incremental_response(self):
         class SlowResponse:
@@ -2202,6 +2241,13 @@ class ControllerReliabilityTests(unittest.TestCase):
              patch.object(controller, "log"):
             with self.assertRaisesRegex(TimeoutError, "MODEL_REQUEST_DEADLINE_EXCEEDED"):
                 controller.infer(context, controller.PLANNER_SYSTEM, 256, False, controller.MODEL)
+
+    def test_restart_script_uses_persisted_server_target_without_duplicate_join(self):
+        script=(ROOT/"scripts/restart-mindustry.sh").read_text(encoding="utf-8")
+        self.assertIn('SERVER="${1:-${MLOGLY_SERVER:-}}"',script)
+        self.assertIn('agent-tty --no-auto-since servers.reconnectStatus',script)
+        self.assertIn('CONNECTED" == "true" && "$SERVER" == "$SAVED_TARGET"',script)
+        self.assertNotIn('MLOGLY_SERVER:-31.76.108.228:6001',script)
 
     def test_controller_start_clears_stale_stop_marker(self):
         launcher = (pathlib.Path(controller.__file__).resolve().parents[1] / "scripts" / "mlogly-ai-controller").read_text(encoding="utf-8")
