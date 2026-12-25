@@ -982,6 +982,11 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(answer["handoffs"],[])
         self.assertTrue(captured)
 
+    def test_no_other_players_blocker_waits_for_external_event(self):
+        self.assertTrue(controller.worker_result_waits_for_external_event("WORKER RESULT\nStatus: blocked\nBlocker: NO_OTHER_PLAYERS_ONLINE"))
+        self.assertFalse(controller.worker_result_waits_for_external_event("WORKER RESULT\nStatus: blocked\nBlocker: PLAYER_TARGET_NOT_ONLINE"))
+        self.assertFalse(controller.worker_result_waits_for_external_event("WORKER RESULT\nStatus: verified"))
+
     def test_blocked_worker_handoff_is_not_replayed_without_new_input(self):
         handoffs=["WORKER TASK\nInstruction: подлети к каждому игроку поочередно"]
         memory={"lastAgentResultStatus":"returned","lastAgentResult":"WORKER RESULT\nStatus: blocked\nBlocker: NO_OTHER_PLAYERS_ONLINE"}

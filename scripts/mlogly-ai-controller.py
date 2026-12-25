@@ -872,6 +872,10 @@ def suppress_repeated_blocked_worker_handoff(handoffs, context, memory):
  return handoffs
 
 
+def worker_result_waits_for_external_event(result_text):
+ return bool(re.search(r"(?im)^Blocker:\s*NO_OTHER_PLAYERS_ONLINE\s*$",str(result_text or "")))
+
+
 def route_recovered_goal_to_worker(memory, worker_pending):
  if not isinstance(memory,dict) or not memory.get("activeUserGoalReplayPending"):
   return False
@@ -4322,7 +4326,16 @@ def main():
         memory["nextStep"]="Task completed; wait for a new requester instruction."
         log("ACTIVE_GOAL_COMPLETED_BY_WORKER text="+completed_instruction[:120])
       save_json(MEMORY_FILE,memory)
-      force_main=True; state_refresh_requested=True; last_full_state_refresh=0.0
+      if worker_result_waits_for_external_event(worker_result_text):
+       active_goal=memory.get("activeUserGoal") if isinstance(memory.get("activeUserGoal"),dict) else {}
+       if active_goal:
+        active_goal["status"]="blocked"
+        active_goal["blockedReason"]="NO_OTHER_PLAYERS_ONLINE"
+       memory["activeUserGoalRetryAt"]=0
+       force_main=False; state_refresh_requested=False
+       log("ACTIVE_GOAL_WAITING_FOR_EXTERNAL_EVENT reason=NO_OTHER_PLAYERS_ONLINE")
+      else:
+       force_main=True; state_refresh_requested=True; last_full_state_refresh=0.0
       log("WORKER_RESULT_DELIVERED_TO_PLANNER chars="+str(len(worker_result_text))+" status="+str(memory["lastAgentResultStatus"]))
      except Exception as worker_error:
       worker_error_text="WORKER RESULT\nStatus: error\n"+type(worker_error).__name__+": "+str(worker_error)[:300]
