@@ -8,6 +8,7 @@ import arc.util.CommandHandler;
 import arc.util.Log;
 import arc.input.KeyCode;
 import com.cogrift.mlogly.agent.AgentHttpServer;
+import com.cogrift.mlogly.agent.AgentApiV1;
 import com.cogrift.mlogly.agent.AgentTraceBuffer;
 import com.cogrift.mlogly.testing.HeadlessTestFixtures;
 import com.cogrift.mlogly.ui.LogicEditorBridge;
@@ -123,6 +124,38 @@ public final class MloglyAgentMod extends Mod {
             Log.err("[Mlogly] Agent bootstrap failed closed: @", failure);
             closeServer();
         }
+    }
+
+    @Override
+    public void registerClientCommands(CommandHandler handler) {
+        handler.register(
+            "mlogly-server",
+            "<host[:port]>",
+            "Switch to a server and save it as the automatic reconnect target.",
+            args -> {
+                try {
+                    String target = AgentApiV1.configureServerReconnectTarget(args[0], true);
+                    Log.info("[Mlogly] Server target set to @; connecting and enabling auto-reconnect.", target);
+                } catch (RuntimeException failure) {
+                    Log.err("[Mlogly] Invalid server target: @", failure.getMessage());
+                }
+            }
+        );
+        handler.register(
+            "mlogly-autoreconnect",
+            "<on|off>",
+            "Enable or disable automatic server reconnect.",
+            args -> {
+                String value = args[0].trim().toLowerCase(java.util.Locale.ROOT);
+                if (!value.equals("on") && !value.equals("off")) {
+                    Log.info("[Mlogly] Usage: /mlogly-autoreconnect on|off");
+                    return;
+                }
+                boolean enabled = value.equals("on");
+                AgentApiV1.configureServerAutoReconnect(enabled);
+                Log.info("[Mlogly] Automatic server reconnect @.", enabled ? "enabled" : "disabled");
+            }
+        );
     }
 
     @Override

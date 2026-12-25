@@ -89,7 +89,7 @@ class AgentApiV1Test {
         assertEquals(AgentOperationSchemaCatalog.VERSION, payload.get("operationSchemaVersion"));
         assertEquals(AgentOperationSchemaCatalog.revision(), payload.get("operationSchemaRevision"));
         Map<?, ?> schemas = (Map<?, ?>) payload.get("operationSchemas");
-        assertEquals(173, schemas.size());
+        assertEquals(175, schemas.size());
         assertTrue(schemas.containsKey("core.cancelTask"));
         assertTrue(schemas.containsKey("core.getTaskStatus"));
         assertTrue(schemas.containsKey("ui.activityPanel.enable"));
@@ -97,6 +97,8 @@ class AgentApiV1Test {
         assertTrue(schemas.containsKey("editor.map.new"));
         assertTrue(schemas.containsKey("editor.query.entities"));
         assertTrue(schemas.containsKey("servers.list"));
+        assertTrue(schemas.containsKey("servers.setReconnectTarget"));
+        assertTrue(schemas.containsKey("servers.reconnectStatus"));
         assertTrue(schemas.containsKey("admin.runCommand"));
         assertTrue(schemas.containsKey("snapshot.create"));
         assertTrue(schemas.containsKey("snapshot.ack"));

@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Compact standard-library TTY client for Mindustry Agent API."""
 import argparse, concurrent.futures, difflib, hashlib, json, os, shlex, signal, sys, threading, time, urllib.request, urllib.error, uuid
+import re
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from mlogly_agent_cli import parse_cli_command
 URL=os.environ.get("AGENT_API_URL","http://127.0.0.1:8769/api/v1/agent")
 TOKEN_FILE=Path.home()/".local/share/Mindustry/mods/mlogly-agent/agent.token"
 SESSION_FILE=Path(os.environ.get("AGENT_API_SESSION_FILE", "/tmp/agent-api-session.json"))
@@ -83,6 +86,9 @@ def parse(line):
   return op,p
  if n=="obj": return "objects.getState",{"objectId":f"building:{int(x[0])}"}
  if n=="trace": return "debug.getTrace",{"sessionId":x[0],**({"limit":int(x[1])} if len(x)>1 else {})}
+ # Model-generated operations use command syntax, not JSON payload objects.
+ if "." in n and re.fullmatch(r"[a-z][a-z0-9_.-]*", n):
+  return parse_cli_command(line)
  raise ValueError("unknown command: "+n)
 class Client:
  def __init__(self,timeout,args=None):

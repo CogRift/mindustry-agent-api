@@ -149,14 +149,18 @@ tasks.named('jar', Jar) {
         File destination = new File(modsDir, source.name)
         File controllerSource = file('scripts/mlogly-ai-controller')
         File controllerPython = file('scripts/mlogly-ai-controller.py')
+        File cliModuleSource = file('scripts/mlogly_agent_cli.py')
         File controllerTarget = new File(System.getProperty('user.home'), '.local/bin/mlogly-ai-controller')
         File pythonTarget = new File(System.getProperty('user.home'), '.local/bin/mlogly-ai-controller.py')
+        File cliModuleTarget = new File(System.getProperty('user.home'), '.local/bin/mlogly_agent_cli.py')
         controllerTarget.parentFile.mkdirs()
         java.nio.file.Files.copy(controllerSource.toPath(), controllerTarget.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
         java.nio.file.Files.copy(controllerPython.toPath(), pythonTarget.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        java.nio.file.Files.copy(cliModuleSource.toPath(), cliModuleTarget.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
         controllerTarget.setExecutable(true, true)
         pythonTarget.setExecutable(true, true)
         logger.lifecycle("Installed local AI controller: " + controllerTarget)
+        logger.lifecycle("Installed local agent CLI module: " + cliModuleTarget)
         if (destination.isFile() && sha256(destination) == sha256(source)) {
             logger.lifecycle("Mindustry mod already current: " + destination)
             return

@@ -93,8 +93,15 @@ public final class AgentApiV1 {
     private final AgentTaskStore tasks = new AgentTaskStore(256, 10 * 60 * 1000L);
     private final AgentSessionStore sessions;
     private final String webSocketUrl;
+    private static final String SERVER_RECONNECT_TARGET = "mlogly.server.reconnectTarget";
+    private static final String SERVER_AUTO_RECONNECT = "mlogly.server.autoReconnect";
     private volatile String activeServerSessionId;
     private volatile long activeServerConnectStartedAt;
+    private volatile String activeServerTarget;
+    private String observedReconnectTarget;
+    private boolean serverWasConnected;
+    private int reconnectAttempts;
+    private long nextReconnectAt;
     // All reads/writes happen on the Mindustry application thread.
     private final Set<Integer> stoppedProcessors = new HashSet<>();
     private final Map<String, QueryCursor> worldQueryCursors = new HashMap<>();
@@ -160,6 +167,7 @@ public final class AgentApiV1 {
         this.sessions = sessions;
         this.webSocketUrl = webSocketUrl;
         this.operations = new AgentOperationStore(operationJournalFile);
+        this.observedReconnectTarget = Core.settings == null ? "" : Core.settings.getString(SERVER_RECONNECT_TARGET, "");
         this.agentTraceFile = Path.of(System.getProperty("user.home"), ".local/share/Mindustry/mods/mlogly-agent/ai-agent-trace.jsonl");
         Path planFile = operationJournalFile == null ? Path.of(System.getProperty("user.home"), ".local/share/Mindustry/mods/mlogly-agent/plans.json") : operationJournalFile.resolveSibling("named-plans.json");
         this.namedPlans = new NamedPlanStore(planFile);
@@ -188,6 +196,7 @@ public final class AgentApiV1 {
                 recordBlockChange(event.tile.x, event.tile.y, "destroyed", event.tile.block().name, null, null, event.tile.build == null ? null : event.tile.build.team);
         });
         Events.run(Trigger.update, this::updatePlayerMovement);
+        Events.run(Trigger.update, this::updateServerReconnect);
         Events.run(Trigger.update, this::scanPlayerPings);
         Events.run(Trigger.update, this::scanCriticalThreats);
         Events.run(Trigger.update, this::scanUiChatMessages);
@@ -456,6 +465,8 @@ public final class AgentApiV1 {
             case "editor.map.load", "editor.map.save", "editor.map.new", "editor.tool.brush", "editor.tool.symmetry", "editor.history.undo", "editor.history.redo" -> editorMutationUnavailable();
             case "servers.list" -> listServers();
             case "servers.join" -> joinServer(payload);
+            case "servers.setReconnectTarget" -> setReconnectTarget(payload);
+            case "servers.reconnectStatus" -> reconnectStatus();
             case "servers.leave" -> leaveServer(payload);
             case "servers.launch", "servers.stop", "servers.settings" -> throw new ApiException("SERVER_LIFECYCLE_UNAVAILABLE","This provider cannot safely launch, stop, or reconfigure server processes",501,false);
             case "admin.kick" -> adminKick(payload);
@@ -731,8 +742,12 @@ public final class AgentApiV1 {
             try{Vars.netClient.disconnectQuietly();Vars.net.reset();}catch(Throwable ignored){}
             activeServerSessionId=null;activeServerConnectStartedAt=0L;
         }
-        String id=requiredText(payload.get("id"),"id");
-        if("current".equals(id))throw new ApiException("INVALID_SERVER_ID","The current session is not a remote server",400,false);
+        String rawId=requiredText(payload.get("id"),"id");
+        if("current".equals(rawId))throw new ApiException("INVALID_SERVER_ID","The current session is not a remote server",400,false);
+        String id=normalizeServerTarget(rawId);
+        Core.settings.put(SERVER_RECONNECT_TARGET,id);
+        Core.settings.put(SERVER_AUTO_RECONNECT,true);
+        Core.settings.forceSave();
         String address=serverAddress(id);int port=serverPort(id);
         String password=optionalText(payload.get("password"));
         if(!password.isBlank())throw new ApiException("SERVER_PASSWORD_UNSUPPORTED","Password-based server joins are not exposed by this Mindustry API",501,false);
@@ -748,6 +763,10 @@ public final class AgentApiV1 {
         Vars.netClient.beginConnecting();
         String sessionId=UUID.randomUUID().toString();
         activeServerSessionId=sessionId;activeServerConnectStartedAt=System.currentTimeMillis();
+        activeServerTarget=id;
+        observedReconnectTarget=id;
+        serverWasConnected=false;
+        nextReconnectAt=0L;
 
         // ArcNet's connect call waits for registration; keep the Mindustry update loop free
         // so Client.update() can process the TCP/UDP handshake while this thread waits.
@@ -763,6 +782,7 @@ public final class AgentApiV1 {
                         activeServerSessionId=null;activeServerConnectStartedAt=0L;
                         if(Vars.net!=null)Vars.net.disconnect();
                         if(Vars.netClient!=null)Vars.netClient.disconnectQuietly();
+                        scheduleServerReconnect("connect_failed");
                     });
                 }catch(Throwable schedulingFailure){
                     arc.util.Log.err("Unable to schedule cleanup after Agent API server connection failure",schedulingFailure);
@@ -776,10 +796,111 @@ public final class AgentApiV1 {
     private Map<String,Object> leaveServer(Map<String,Object> payload){
         String sessionId=requiredText(payload.get("sessionId"),"sessionId");
         if(activeServerSessionId==null||!activeServerSessionId.equals(sessionId))throw new ApiException("SERVER_SESSION_NOT_FOUND","The requested server session is not active",404,false);
+        Core.settings.put(SERVER_AUTO_RECONNECT,false);
+        Core.settings.forceSave();
         if(Vars.net!=null)Vars.net.disconnect();
         if(Vars.netClient!=null)Vars.netClient.disconnectQuietly();
         activeServerSessionId=null;activeServerConnectStartedAt=0L;
         return AgentJson.object("ok",true);
+    }
+    public static String configureServerReconnectTarget(String rawTarget, boolean enabled){
+        if(rawTarget==null||"current".equalsIgnoreCase(rawTarget.trim()))throw new ApiException("INVALID_SERVER_ID","The current session is not a remote server",400,false);
+        String target=normalizeServerTarget(rawTarget);
+        Core.settings.put(SERVER_RECONNECT_TARGET,target);
+        Core.settings.put(SERVER_AUTO_RECONNECT,enabled);
+        Core.settings.forceSave();
+        return target;
+    }
+    public static void configureServerAutoReconnect(boolean enabled){
+        Core.settings.put(SERVER_AUTO_RECONNECT,enabled);
+        Core.settings.forceSave();
+    }
+    private Map<String,Object> setReconnectTarget(Map<String,Object> payload){
+        String target=configureServerReconnectTarget(requiredText(payload.get("id"),"id"),
+            !Boolean.FALSE.equals(payload.get("enabled")));
+        reconnectAttempts=0;nextReconnectAt=0L;
+        return AgentJson.object("ok",true,"target",target,"enabled",Core.settings.getBool(SERVER_AUTO_RECONNECT,true),"state","scheduled");
+    }
+    private Map<String,Object> reconnectStatus(){
+        boolean connected=Vars.net!=null&&Vars.net.active()&&Vars.world!=null&&Vars.world.width()>0&&Vars.world.height()>0;
+        boolean connecting=Vars.netClient!=null&&Vars.netClient.isConnecting();
+        String target=Core.settings.getString(SERVER_RECONNECT_TARGET,"");
+        return AgentJson.object("enabled",Core.settings.getBool(SERVER_AUTO_RECONNECT,false),
+            "target",target==null||target.isBlank()?null:target,"connected",connected,
+            "connecting",connecting,"attempts",reconnectAttempts,
+            "nextRetryMs",Math.max(0L,nextReconnectAt-System.currentTimeMillis()));
+    }
+    private static String normalizeServerTarget(String raw){
+        String value=raw==null?"":raw.trim();
+        if(value.isEmpty()||value.length()>128||value.contains("://")||value.chars().anyMatch(Character::isWhitespace)
+            ||value.contains("/")||value.indexOf('\\')>=0){
+            throw new ApiException("INVALID_SERVER_ID","Server target must be host[:port] or [IPv6]:port",400,false);
+        }
+        String host=serverAddress(value);
+        int port=serverPort(value);
+        if(host==null||host.isBlank()||host.length()>100||host.contains("/")||host.contains(" ")){
+            throw new ApiException("INVALID_SERVER_ID","Server host is invalid",400,false);
+        }
+        return (host.contains(":")?"["+host+"]":host)+":"+port;
+    }
+    private void updateServerReconnect(){
+        if(Vars.net==null||Vars.net.server()||Vars.netClient==null)return;
+        boolean enabled=Core.settings.getBool(SERVER_AUTO_RECONNECT,false);
+        String target=Core.settings.getString(SERVER_RECONNECT_TARGET,"");
+        if(!enabled||target==null||target.isBlank())return;
+        long now=System.currentTimeMillis();
+        boolean connected=Vars.net.active()&&Vars.world!=null&&Vars.world.width()>0&&Vars.world.height()>0;
+        boolean connecting=Vars.netClient.isConnecting();
+
+        if(observedReconnectTarget==null)observedReconnectTarget=target;
+        else if(!observedReconnectTarget.equals(target)){
+            observedReconnectTarget=target;
+            reconnectAttempts=0;nextReconnectAt=0L;serverWasConnected=false;
+            try{Vars.netClient.disconnectQuietly();Vars.net.reset();}catch(Throwable ignored){}
+            activeServerSessionId=null;activeServerConnectStartedAt=0L;activeServerTarget=null;
+            arc.util.Log.info("[Mlogly] Reconnect target changed to @; switching server",target);
+            return;
+        }
+        if(connected){
+            serverWasConnected=true;
+            activeServerTarget=target;
+            reconnectAttempts=0;nextReconnectAt=0L;
+            return;
+        }
+        if(serverWasConnected&&!connecting){
+            serverWasConnected=false;
+            activeServerSessionId=null;activeServerConnectStartedAt=0L;activeServerTarget=null;
+            nextReconnectAt=now+1000L;
+            arc.util.Log.warn("[Mlogly] Server connection lost; automatic reconnect scheduled");
+        }
+        if(connecting||activeServerSessionId!=null){
+            long started=activeServerConnectStartedAt;
+            if(started==0L)activeServerConnectStartedAt=now;
+            else if(now-started>45_000L){
+                try{Vars.netClient.disconnectQuietly();Vars.net.reset();}catch(Throwable ignored){}
+                activeServerSessionId=null;activeServerConnectStartedAt=0L;activeServerTarget=null;
+                scheduleServerReconnect("connect_timeout");
+            }else return;
+        }
+        if(now<nextReconnectAt)return;
+        try{
+            joinServer(AgentJson.object("id",target));
+        }catch(ApiException failure){
+            if("ALREADY_CONNECTED".equals(failure.code)&&Vars.net.active()){
+                serverWasConnected=true;activeServerTarget=target;reconnectAttempts=0;nextReconnectAt=0L;
+                return;
+            }
+            if("JOIN_IN_PROGRESS".equals(failure.code))return;
+            scheduleServerReconnect(failure.code);
+        }catch(Throwable failure){
+            scheduleServerReconnect(failure.getClass().getSimpleName());
+        }
+    }
+    private void scheduleServerReconnect(String reason){
+        long delay=Math.min(60_000L,3_000L*(1L<<Math.min(reconnectAttempts,5)));
+        reconnectAttempts=Math.min(16,reconnectAttempts+1);
+        nextReconnectAt=System.currentTimeMillis()+delay;
+        arc.util.Log.warn("[Mlogly] Auto reconnect attempt failed (@); retry in @s (attempt @)",reason,delay/1000L,reconnectAttempts);
     }
     private void requireAdminServer(){if(Vars.netServer==null||Vars.netServer.admins==null)throw new ApiException("SERVER_ADMIN_UNAVAILABLE","Server administration is available only on a hosted server",503,false);}
     private Map<String,Object> adminKick(Map<String,Object>payload){requireAdminServer();Player player=Groups.player.getByID(requiredInt(payload.get("playerId"),"playerId"));if(player==null||player.con==null)throw new ApiException("PLAYER_NOT_FOUND","Target player is not connected",404,false);String reason=payload.get("reason") instanceof String value?value:"Kicked by Agent API";player.con.kick(reason);return AgentJson.object("ok",true);}
