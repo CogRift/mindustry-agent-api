@@ -88,7 +88,9 @@ def parse(line):
  if n=="trace": return "debug.getTrace",{"sessionId":x[0],**({"limit":int(x[1])} if len(x)>1 else {})}
  # Model-generated operations use command syntax, not JSON payload objects.
  if "." in n and re.fullmatch(r"[a-z][a-z0-9_.-]*", n):
-  return parse_cli_command(line)
+  op,payload=parse_cli_command(line)
+  if isinstance(payload.get("meta"),dict): payload["_agentMeta"]=payload.pop("meta")
+  return op,payload
  raise ValueError("unknown command: "+n)
 class Client:
  def __init__(self,timeout,args=None):
@@ -263,6 +265,10 @@ def help_result(c,query):
  choices=list(schemas)+list(by_id); return {"error":"HELP_TARGET_NOT_FOUND","target":target,"suggestions":difflib.get_close_matches(target,choices,n=5,cutoff=.35)}
 def out(v,pretty):
  with OUTPUT_LOCK: print(json.dumps(v,ensure_ascii=False,indent=2 if pretty else None,separators=None if pretty else (",",":")),flush=True)
+def render_cli_argv(arguments):
+ return shlex.join([str(value) for value in arguments])
+
+
 def run(c,line,a,batch=False):
  try:
   if line.strip().startswith("session "):
@@ -392,5 +398,5 @@ world.* operations use world tile coordinates (x, y), a separate space.""")
    failed=True
   return int(failed)
  if not a.command: ap.print_help(); return 0
- return run(c," ".join(a.command),a)
+ return run(c,render_cli_argv(a.command),a)
 if __name__=="__main__": sys.exit(main())

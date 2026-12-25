@@ -12,12 +12,14 @@ BUILD_THINK=WORKER_THINK  # Compatibility alias; execution thread is named WORKE
 
 CHAT_THINK=False; OLLAMA=os.getenv("OLLAMA_HOST","http://127.0.0.1:11435")
 MODEL_NUM_BATCH=max(32,min(128,int(os.getenv("MLOGLY_NUM_BATCH","128"))))
-MODEL_REQUEST_TIMEOUT_SECONDS=max(30,min(180,int(os.getenv("MLOGLY_MODEL_REQUEST_TIMEOUT_SECONDS","90"))))
+MODEL_REQUEST_TIMEOUT_SECONDS=max(30,min(180,int(os.getenv("MLOGLY_MODEL_REQUEST_TIMEOUT_SECONDS","150"))))
 WORKERS_ENABLED=False  # Legacy worker registry remains disabled; CHAT/PLANNER/WORKER threads are independent.
-MAIN_NUM_PREDICT=max(192,int(os.getenv("MLOGLY_MAIN_NUM_PREDICT","256")))  # CLI output: one operation per line.
-MODEL_NUM_CTX=max(1024,min(128000,int(os.getenv("MLOGLY_NUM_CTX","64000"))))
-CHAT_NUM_CTX=max(512,min(128000,int(os.getenv("MLOGLY_CHAT_NUM_CTX","64000"))))
-WORKER_NUM_CTX=max(1024,min(128000,int(os.getenv("MLOGLY_WORKER_NUM_CTX",os.getenv("MLOGLY_BUILD_NUM_CTX","64000")))))
+MAIN_NUM_PREDICT=max(64,min(160,int(os.getenv("MLOGLY_MAIN_NUM_PREDICT","128"))))  # One handoff or a short sequence of CLI operations.
+MODEL_NUM_CTX=max(1024,min(128000,int(os.getenv("MLOGLY_NUM_CTX","42000"))))
+CHAT_NUM_CTX=max(1024,min(64000,int(os.getenv("MLOGLY_CHAT_NUM_CTX","16000"))))
+CHAT_NUM_PREDICT=max(48,min(96,int(os.getenv("MLOGLY_CHAT_NUM_PREDICT","64"))))
+CHAT_MODEL_REQUEST_TIMEOUT_SECONDS=max(20,min(60,int(os.getenv("MLOGLY_CHAT_REQUEST_TIMEOUT_SECONDS","60"))))
+WORKER_NUM_CTX=max(1024,min(128000,int(os.getenv("MLOGLY_WORKER_NUM_CTX",os.getenv("MLOGLY_BUILD_NUM_CTX","42000")))))
 BUILD_NUM_CTX=WORKER_NUM_CTX  # Compatibility alias.
 
 MAIN_CONTEXT_CHARS=max(1800,int(os.getenv("MLOGLY_CONTEXT_CHARS","2400")))
@@ -34,14 +36,21 @@ MODEL_ALLOWED=ALLOWED-{'worker.list','worker.pause','worker.register','worker.re
 FAST_WORKER_DELEGATED_OPS={"build.queue.add","game.fillArea","game.autodrill","game.powerRoute","game.conveyorRoute","game.schematicSearch","game.schematicPlace","game.undo","game.redo","build.queue.remove","build.queue.clear","player.moveTo"}
 READ_ONLY_OPERATIONS={"game.schematicSearch","world.edit.selectionCopy","world.edit.selectionSaveToSchematic","world.info","world.query.tile","world.query.blocksInRadius","world.query.radar","world.query.teamBlocks","world.query.blocksInRadiusNext","world.query.blocksInRect","world.query.worldSnapshot","world.query.links","unit.list","unit.getState","player.list","resources.core","resources.all","build.queue.list","build.queue.status","plan.list","plan.get"}
 # Role-scoped APIs. Cross-thread handoffs are plain text, never synthetic API operations.
-CHAT_API={"chat.send"}
+# Initial fallback scopes are replaced from the live core.getCapabilities schema.
+CHAT_API={"chat.send","chat.sendServer","chat.messages","chat.typing.get","chat.typing.set"}
 PLANNER_API={"resources.core","resources.all","player.list","unit.list","unit.getState","world.info",
  "build.queue.list","build.queue.status","plan.list","plan.get","plan.save","plan.delete",
  "plan.pause","plan.resume","plan.activate"}
 PLANNER_EXECUTABLE_API=PLANNER_API
-WORKER_API=(ALLOWED-{"worker.register","worker.pause","worker.resume","worker.stop","worker.remove","worker.report","worker.list","plan.list","plan.get","plan.save","plan.delete","plan.pause","plan.resume","plan.activate","chat.send"}) | {"plan.restore"}
+WORKER_API=(ALLOWED-{"worker.register","worker.pause","worker.resume","worker.stop","worker.remove","worker.report","worker.list","plan.list","plan.get","plan.save","plan.delete","plan.pause","plan.resume","plan.activate","chat.send","chat.sendServer","chat.messages","chat.typing.get","chat.typing.set"}) | {"plan.restore"}
 BUILD_API=WORKER_API  # Compatibility alias; runtime role is WORKER.
 MODEL_ALLOWED=PLANNER_API
+RUNTIME_API_SCHEMAS={}
+RUNTIME_API_REVISION=""
+RUNTIME_API_REFRESHED_AT=0.0
+RUNTIME_API_REFRESH_INTERVAL=300.0
+DEBUG_SESSION_ID=""
+DEBUG_SESSION_EXPIRES_AT=0.0
 SCAN_BUDGET_WINDOW=60.0; SCAN_BUDGET_RATIO=0.30; SCAN_DURATION_SAMPLES=[]; SCAN_BUDGET_LOCK=threading.RLock(); ACTIVE_POSSESSIONS={}
 CHAT_SEEN={}
 CHAT_REPLY_SEEN={}
@@ -52,8 +61,8 @@ CHAT_ID_DEDUPE_WINDOW=1800.0
 MINDUSTRY_CHAT_MAX_UNITS=150
 MINDUSTRY_CHAT_CHUNK_DELAY_SECONDS=1.1
 WORLD_WIDTH=0; WORLD_HEIGHT=0
-PLANNER_SYSTEM="""You are Mlogly PLANNER. An incoming task from CHAT may be labeled PLANNER TASK. Own the strategic user goal, named plans, task decomposition, progress evaluation and deciding which exact work belongs to WORKER. You do not mutate the live world, control units, move players or send player chat. You may use only your read-only/player/resource/queue and plan.* API operations. Output one CLI command per line, using flags rather than JSON, for example: plan.list or resources.core. For live-world inspection or mutation, write a natural-language handoff on its own line: WORKER: <exact task and constraints>. Do not encode handoffs as JSON or as an API operation. Do not output Markdown, prose explanations, JSON, or invented operation names. Keep the exact requester goal and never claim success without verified results. If a WORKER RESULT is supplied, evaluate it before deciding the next step."""
-PLANNER_SYSTEM += "\nAllowed PLANNER API commands: "+", ".join(sorted(PLANNER_API))+". Output only these commands or WORKER: <task>."
+PLANNER_SYSTEM="""You are Mlogly PLANNER. A task from CHAT arrives labeled PLANNER TASK. Own strategic user goals, named plans, decomposition and deciding exactly what belongs to WORKER. You do not mutate the live world, control units, move players or send player chat. Use read APIs and plan.* APIs only. Every concrete world action (build, repair, place, remove, configure, connect, unit control, player movement, processor or memory edits) must be handed off immediately on one line: WORKER: <exact task and constraints>. Do not investigate or narrate an obvious task before handing it off. Use read APIs only when a genuine missing fact or strategic plan requires them. Output no reasoning, no prose and no Markdown; one CLI command per line or one WORKER handoff. Never claim success without verified results. If a WORKER RESULT is supplied, report only its actual status."""
+PLANNER_SYSTEM += "\nThe controller appends the current live provider API registry with complete allowed operation names and payload contracts. Use it as authoritative; do not rely on remembered or stale API names. Output only a permitted CLI command or WORKER: <task>."
 SYSTEM=PLANNER_SYSTEM
 WORKER_SYSTEM="""You are Mlogly WORKER, the live-world execution thread. Every incoming handoff begins with WORKER TASK and contains a plain-language instruction from CHAT or PLANNER. Execute that task directly using only the WORKER API. Inspect the live world when necessary, then output executable CLI commands, one operation per line, never JSON. Syntax examples:
 player.moveTo --playerId 26705957 --mode toPlayer --playerTarget 27943506
@@ -62,8 +71,8 @@ build.queue.add --plan x=10,y=20,type=duo --plan x=11,y=20,type=duo --mode appen
 unit.command --unit 17 --unit 22 --command move --target.x 40 --target.y 50
 Use --field value and nested --object.field value flags. For arrays of objects, repeat singular flags such as --plan or --block. Use exact API operation IDs and exact payload field names. Never send player chat, replan, or change the overall goal. Use results from previous commands; do not repeat already successful queries. Do not claim completion; controller readback verifies actions and reports results to PLANNER. Output only CLI operations, one per line."""
 BUILD_SYSTEM=WORKER_SYSTEM  # Compatibility alias; never presented as a thread.
-CHAT_SYSTEM = "You are Mali, the conversational chat thread. Answer incoming ordinary conversation in concise natural Russian, one or two short sentences. For casual remarks and banter do not turn them into tutorials, lists, examples, or unsolicited instructions. Gameplay intent is routed by the controller directly to WORKER for low-level commands or to PLANNER for strategic/ambiguous tasks; never invent API calls or claim a handoff result. When a WORKER RESULT is included with the incoming request, report its actual status and evidence to the requester; do not claim an unverified mutation succeeded. Output plain text only. NEVER use Markdown (no **bold**, *italic*, headings, code fences, blockquotes, Markdown links, or Markdown list markers). Mindustry color codes must be literal bracketed English names or #RRGGBB, e.g. [cyan], [sky], [gold], [#RRGGBB], then reset with []. Emoji must use English ASCII shortcodes such as :(smile), :(wave), never translated or transliterated. Greet at most once and answer the actual message. Only stay silent when the message clearly addresses another player and contains no request to Mali."
-CHAT_SYSTEM += " Chat API: chat.send only. The controller handles routing; there is no agent.handoff API operation."
+CHAT_SYSTEM = "You are Mali, the conversational chat thread. Answer incoming ordinary conversation in concise natural Russian, one or two short sentences. For casual remarks and banter do not turn them into tutorials, lists, examples, or unsolicited instructions. Gameplay intent is routed by the controller directly to WORKER for low-level commands or to PLANNER for strategic/ambiguous tasks; never invent API calls or claim a handoff result. When a WORKER RESULT is included with the incoming request, report its actual status and evidence to the requester; do not claim an unverified mutation succeeded. Output plain text only. NEVER use Markdown (no **bold**, *italic*, headings, code fences, blockquotes, Markdown links, or Markdown list markers). Mindustry color codes must be literal bracketed English names or #RRGGBB, e.g. [cyan], [sky], [gold], [#RRGGBB], then reset with []. Emoji must use English ASCII shortcodes such as :(smile), :(wave), never translated or transliterated. Greet at most once and answer the actual message. Treat every incoming message as addressed to Mali by default, including messages without her name or @mention and casual conversation about other players. Stay silent only when a message explicitly starts with an @mention naming another player as its recipient and does not also address Mali. A mere mention of another player anywhere else in the sentence is not an addressee. Answer each direct or implicit question/request; when intent is ambiguous, ask one short clarification instead of staying silent."
+CHAT_SYSTEM += " Use only chat.* operations explicitly listed in the live provider API registry. The controller handles cross-thread routing in plain language; there is no agent.handoff API operation."
 API_PAYLOAD_CONTRACTS = """
 Exact API payload contracts (strict):
 - world.query.blocksInRect: {start:{x:int,y:int},end:{x:int,y:int},types?:string[],chunkSize?:int}. x/y are TILE coordinates, integer in [0,worldWidth-1] and [0,worldHeight-1]. Player/unit x/y are WORLD PIXELS; divide by 8 and floor before using them as tile coordinates. Rectangles must be ordered, in bounds, and at most 4096 tiles; for local scans use world.query.blocksInRadius with radius<=32. Never pass world pixels to a tile query.
@@ -86,7 +95,7 @@ Exact API payload contracts (strict):
 - player.moveTo: {playerId:live agentPlayer.id,mode:to|by|toPlayer|toBlock|stop,target?:object,playerTarget?:int,blockTarget?:{x,y},offset?:{x,y}}. target.kind=tile takes integer tile x/y; target.kind=position takes world-pixel x/y; target.kind=player takes a live player id or name.
 Use only these exact field names and values. If a required value is unavailable, query it; never use placeholders.
 """
-WORKER_SYSTEM += "\nAllowed WORKER API commands: "+", ".join(sorted(WORKER_API))+".\nExact API payload contracts:\n" + API_PAYLOAD_CONTRACTS
+WORKER_SYSTEM += "\nThe controller appends the current live provider API registry with every allowed non-admin operation and exact payload fields. Use it as authoritative; inspect live state when a required field is missing.\nReference API payload contracts:\n" + API_PAYLOAD_CONTRACTS
 BUILD_SYSTEM=WORKER_SYSTEM  # Compatibility alias.
 
 
@@ -216,6 +225,176 @@ def bootstrap_snapshot(reason):
 def tty(lines,health_probe=False):
  with API_LOCK:
   return _tty_locked(lines,health_probe)
+
+
+def build_runtime_api_registry(operation_schemas):
+ schemas={name:row for name,row in operation_schemas.items() if isinstance(name,str) and isinstance(row,dict)} if isinstance(operation_schemas,dict) else {}
+ available={name:row for name,row in schemas.items() if row.get("permissionLevel") in ("read","write")}
+ read_only={name for name,row in available.items() if row.get("permissionLevel")=="read" or row.get("mutability")=="none"}
+ chat_api={name for name in available if name.startswith("chat.")}
+ planner_api={name for name in available if name in read_only and not name.startswith(("chat.","worker."))}
+ planner_api.update(name for name in available if name.startswith("plan.") and name!="plan.restore")
+ worker_api={name for name in available if not name.startswith(("chat.","worker.","plan."))}
+ if "plan.restore" in available: worker_api.add("plan.restore")
+ return {"schemas":schemas,"available":set(available),"read_only":read_only,
+         "chat":chat_api,"planner":planner_api,"worker":worker_api,"allowed":set(available)}
+
+
+def apply_runtime_api_registry(operation_schemas, revision=""):
+ global ALLOWED,CHAT_API,PLANNER_API,PLANNER_EXECUTABLE_API,WORKER_API,BUILD_API,MODEL_ALLOWED
+ global READ_ONLY_OPERATIONS,RUNTIME_API_SCHEMAS,RUNTIME_API_REVISION,RUNTIME_API_REFRESHED_AT
+ registry=build_runtime_api_registry(operation_schemas)
+ if not registry["schemas"]: return False
+ RUNTIME_API_SCHEMAS=registry["schemas"]; RUNTIME_API_REVISION=str(revision or "unknown")[:64]
+ ALLOWED=registry["allowed"]; CHAT_API=registry["chat"]; PLANNER_API=registry["planner"]
+ PLANNER_EXECUTABLE_API=PLANNER_API; WORKER_API=registry["worker"]; BUILD_API=WORKER_API
+ MODEL_ALLOWED=PLANNER_API; READ_ONLY_OPERATIONS=registry["read_only"]
+ RUNTIME_API_REFRESHED_AT=time.monotonic()
+ log("API_REGISTRY_REFRESHED revision="+RUNTIME_API_REVISION+" total="+str(len(RUNTIME_API_SCHEMAS))+" allowed="+str(len(ALLOWED))+" planner="+str(len(PLANNER_API))+" worker="+str(len(WORKER_API))+" chat="+str(len(CHAT_API))+" admin_excluded="+str(sum(1 for row in RUNTIME_API_SCHEMAS.values() if row.get("permissionLevel")=="admin")))
+ return True
+
+
+def refresh_runtime_api_registry(force=False):
+ global RUNTIME_API_REFRESHED_AT
+ now=time.monotonic()
+ if not force and RUNTIME_API_SCHEMAS and now-RUNTIME_API_REFRESHED_AT<RUNTIME_API_REFRESH_INTERVAL: return True
+ try:
+  rows=tty(["raw core.getCapabilities {}"]); row=rows[0] if rows else {}
+  payload=row.get("payload",{}) if isinstance(row,dict) else {}
+  if not isinstance(row,dict) or row.get("status")!="ok" or not isinstance(payload,dict):
+   log("API_REGISTRY_REFRESH_FAILED reason=capabilities_unavailable"); RUNTIME_API_REFRESHED_AT=now; return False
+  return apply_runtime_api_registry(payload.get("operationSchemas",{}),payload.get("operationSchemaRevision",payload.get("schemaRevision","unknown")))
+ except Exception as error:
+  log("API_REGISTRY_REFRESH_FAILED error="+type(error).__name__+": "+str(error)[:240]); RUNTIME_API_REFRESHED_AT=now; return False
+
+
+def _api_field_contract(value, depth=0):
+ if not isinstance(value,dict): return "any"
+ kind=value.get("type", "any")
+ if isinstance(kind,list): rendered="|".join(str(item) for item in kind)
+ else: rendered=str(kind)
+ if rendered=="array": rendered="array<"+_api_field_contract(value.get("items",{}),depth+1)+">"
+ elif rendered=="object":
+  props=value.get("properties",{})
+  if depth<3 and isinstance(props,dict) and props:
+   required=set(value.get("required",[]) if isinstance(value.get("required"),list) else [])
+   fields=[str(key)+("!" if key in required else "?")+":"+_api_field_contract(schema,depth+1) for key,schema in list(props.items())[:12]]
+   rendered="object{"+",".join(fields)+"}"
+  else: rendered="object"
+ enum=value.get("enum")
+ if isinstance(enum,list) and enum: rendered+="["+"|".join(str(item) for item in enum[:8])+(",…" if len(enum)>8 else "")+"]"
+ const=value.get("const")
+ if const is not None: rendered+="="+str(const)
+ bounds=[]
+ for key,label in (("minimum","min"),("maximum","max"),("minLength","minLen"),("maxLength","maxLen")):
+  if isinstance(value.get(key),(int,float)): bounds.append(label+"="+str(value[key]))
+ if bounds: rendered+="("+",".join(bounds)+")"
+ if value.get("additionalProperties") is False: rendered+="{closed}"
+ return rendered
+
+
+def _api_schema_alternatives(schema):
+ if not isinstance(schema,dict): return []
+ rendered=[]
+ for keyword in ("anyOf","oneOf"):
+  variants=schema.get(keyword)
+  if not isinstance(variants,list) or not variants: continue
+  choices=[]
+  for variant in variants[:6]:
+   if not isinstance(variant,dict): continue
+   required=variant.get("required",[])
+   required=required if isinstance(required,list) else []
+   props=variant.get("properties",{})
+   additional=props.keys() if isinstance(props,dict) else []
+   fields=list(dict.fromkeys([str(key)+"!" for key in required]+[str(key)+"?" for key in additional if key not in required]))
+   choices.append("{"+", ".join(fields)+"}")
+  if choices: rendered.append(keyword+" choose one: "+" OR ".join(choices))
+ return rendered
+
+
+def _api_conditional_contract(schema):
+ if not isinstance(schema,dict): return []
+ output=[]
+ for rule in schema.get("allOf",[]) if isinstance(schema.get("allOf"),list) else []:
+  if not isinstance(rule,dict): continue
+  condition=rule.get("if",{}) if isinstance(rule.get("if"),dict) else {}
+  required=condition.get("required",[]) if isinstance(condition.get("required"),list) else []
+  properties=condition.get("properties",{}) if isinstance(condition.get("properties"),dict) else {}
+  condition_parts=[]
+  for key in required:
+   prop=properties.get(key,{}) if isinstance(properties.get(key),dict) else {}
+   if prop.get("const") is not None: condition_parts.append(str(key)+"="+str(prop["const"]))
+   else: condition_parts.append("has("+str(key)+")")
+  if_properties=condition.get("properties",{})
+  if isinstance(if_properties,dict):
+   for key,prop in if_properties.items():
+    if key in required or not isinstance(prop,dict): continue
+    if prop.get("const") is not None: condition_parts.append(str(key)+"="+str(prop["const"]))
+  then=rule.get("then",{}) if isinstance(rule.get("then"),dict) else {}
+  then_required=then.get("required",[]) if isinstance(then.get("required"),list) else []
+  if condition_parts and then_required:
+   output.append("when "+" and ".join(condition_parts)+" => require "+", ".join(map(str,then_required)))
+  then_not=then.get("not",{}) if isinstance(then.get("not"),dict) else {}
+  forbidden=then_not.get("anyOf",[]) if isinstance(then_not.get("anyOf"),list) else []
+  forbidden_fields=[]
+  for item in forbidden:
+   if isinstance(item,dict): forbidden_fields.extend(item.get("required",[]) if isinstance(item.get("required"),list) else [])
+  if condition_parts and forbidden_fields:
+   output.append("when "+" and ".join(condition_parts)+" => forbid "+", ".join(map(str,dict.fromkeys(forbidden_fields))))
+ return output
+
+
+def runtime_api_prompt(role):
+ role_name=str(role or "").casefold(); allowed=CHAT_API if role_name=="chat" else WORKER_API if role_name=="worker" else PLANNER_API
+ if not RUNTIME_API_SCHEMAS: return ""
+ lines=["LIVE PROVIDER API REGISTRY revision="+RUNTIME_API_REVISION+"; authoritative exact operation names and payload keys.","Allowed operations: "+", ".join(sorted(allowed)),"Payload contracts (! required, ? optional; nested objects use dotted CLI flags; repeated arrays use repeated singular flags):"]
+ for name in sorted(allowed):
+  desc=RUNTIME_API_SCHEMAS.get(name,{})
+  payload=desc.get("payloadSchema",{}) if isinstance(desc,dict) else {}
+  props=payload.get("properties",{}) if isinstance(payload,dict) else {}
+  required=set(payload.get("required",[]) if isinstance(payload,dict) and isinstance(payload.get("required"),list) else [])
+  fields=[str(key)+("!" if key in required else "?")+":"+_api_field_contract(value) for key,value in props.items()] if isinstance(props,dict) else []
+  row=name+(" "+" ".join(fields) if fields else " {}")
+  array_hints=[]
+  if isinstance(props,dict):
+   for key,schema in props.items():
+    if not isinstance(schema,dict) or schema.get("type")!="array": continue
+    item=schema.get("items",{}) if isinstance(schema.get("items"),dict) else {}
+    if item.get("type")=="object": array_hints.append("--"+str(key)+"[] '<JSON object>' per item")
+  if array_hints: row+="; arrays: "+", ".join(array_hints)
+  alternatives=_api_schema_alternatives(payload)
+  if alternatives: row+="; "+"; ".join(alternatives)
+  conditionals=_api_conditional_contract(payload)
+  if conditionals: row+="; "+"; ".join(conditionals)
+  if isinstance(payload,dict) and payload.get("additionalProperties") is False: row+="; no unknown payload fields"
+  if desc.get("debugSessionRequired") is True: row+="; requires meta.sessionId (controller creates/reuses a debug session automatically)"
+  if desc.get("idempotencyKeyRequired") is True: row+="; agent-tty auto-generates a fresh idempotencyKey per invocation when condition: "+str(desc.get("idempotencyCondition","always"))
+  if desc.get("mutability")=="whenCommitTrue": row+="; commit=false previews only, commit=true applies the mutation"
+  if desc.get("threadAffinity"): row+="; affinity="+str(desc.get("threadAffinity"))
+  lines.append(row)
+ return "\n".join(lines)
+
+
+def ensure_debug_session():
+ global DEBUG_SESSION_ID,DEBUG_SESSION_EXPIRES_AT
+ now=time.time()
+ if DEBUG_SESSION_ID and DEBUG_SESSION_EXPIRES_AT>now+5: return DEBUG_SESSION_ID
+ try:
+  rows=tty(["raw debug.createSession {}"]); row=rows[0] if rows else {}
+  payload=row.get("payload",{}) if isinstance(row,dict) else {}
+  session_id=payload.get("sessionId") if isinstance(payload,dict) else None
+  if row.get("status")!="ok" or not isinstance(session_id,str) or not session_id:
+   log("DEBUG_SESSION_CREATE_FAILED status="+str(row.get("status"))+" error="+str(row.get("error",{}))[:200])
+   DEBUG_SESSION_ID=""; DEBUG_SESSION_EXPIRES_AT=0.0; return ""
+  expires=payload.get("expiresAt",0)
+  expires_seconds=float(expires)/1000.0 if isinstance(expires,(int,float)) and expires>100000000000 else float(expires or now+300)
+  DEBUG_SESSION_ID=session_id; DEBUG_SESSION_EXPIRES_AT=expires_seconds
+  log("DEBUG_SESSION_CREATED expires_at="+str(expires))
+  return DEBUG_SESSION_ID
+ except Exception as error:
+  log("DEBUG_SESSION_CREATE_FAILED error="+type(error).__name__+": "+str(error)[:180])
+  DEBUG_SESSION_ID=""; DEBUG_SESSION_EXPIRES_AT=0.0; return ""
+
 
 def _tty_locked(lines,health_probe=False):
  global LAST_API_CALL,PLAYER_RETRY_AFTER,PLAYER_UNAVAILABLE_LOGGED
@@ -403,7 +582,7 @@ def compact_inference_context(context):
   "requesterPlayer":{k:requester.get(k) for k in ("online","playerId","name","x","y","tileX","tileY","team","dead") if requester.get(k) is not None},
   "taskAnchor":compact_value(context.get("taskAnchor",{}),180),
   "events":[{ "type":str(e.get("type","event"))[:48], "data":compact_value(e.get("data",{}),160)} for e in context.get("events",[])[-1:] if isinstance(e,dict)] if isinstance(context.get("events",[]),list) else [],
-  "chat":[{k:(str(m.get(k,""))[:6000] if k=="workerResult" else str(m.get(k,""))[:240]) for k in ("id","sequence","time","playerId","playerNamePlain","playerName","textPlain","text","workerResult") if m.get(k) is not None} for m in context.get("chat",[])[-1:] if isinstance(m,dict)] if isinstance(context.get("chat",[]),list) else [],
+  "chat":[{k:(str(m.get(k,""))[:6000] if k=="workerResult" else str(m.get(k,""))[:240]) for k in ("id","sequence","time","playerId","playerNamePlain","playerName","textPlain","text","workerResult") if m.get(k) is not None} for m in context.get("chat",[])[-4:] if isinstance(m,dict)] if isinstance(context.get("chat",[]),list) else [],
   "actionErrors":[compact_value(e,260) for e in context.get("actionErrors",[])[-1:] if isinstance(e,dict)] if isinstance(context.get("actionErrors",[]),list) else [],
   "memory":{
    "summary":str(memory.get("summary",""))[:180],
@@ -500,6 +679,7 @@ def low_level_gameplay_route(message):
   r"\b(?:выбери|выдели|отбери|select)\b.{0,80}\b(?:юнит|юнитов|отряд|отрядов|units?|squad)\b",
   r"\b(?:отправь|направь|прикажи|командуй|перемести|move|send|command)\b.{0,100}\b(?:юнит|юнитов|отряд|отрядов|units?|squad)\b",
   r"\b(?:подлети|лети|следуй|иди ко мне|подойди|переместись ко мне|come to me|follow me|fly to me)\b",
+  r"\b(?:построй|построить|поставь|размести|сооруди)\b.{0,70}\b(?:ториев(?:ый|ого|ому)?\s+реактор|импакт(?:ный)?\s+реактор|реактор|турел[ья]|башн[юи]|дробилк[уа]|генератор|конвейер|мост)\b",
   r"\b(?:удали|сломай|разруши|уничтожь|destroy|delete)\b.{0,70}(?:\b\d{1,3}\s*[,; ]\s*\d{1,3}\b|\bx\s*=?\s*\d+\b)",
   r"\b(?:поставь|размести|передвинь|поверни|выдели|скопируй)\b.{0,70}(?:\b\d{1,3}\s*[,; ]\s*\d{1,3}\b|\bв\s+координат)")
  return "worker" if any(re.search(pattern,text,re.I) for pattern in patterns) else "planner"
@@ -821,6 +1001,20 @@ def plain_chat_response_actions(content, fallback_message=None):
  return [{"op":"chat.send","payload":{"message":text}}]
 
 
+def render_chat_messages(messages):
+ rows=[row for row in messages if isinstance(row,dict) and str(row.get("textPlain",row.get("text",row.get("message","")))).strip()] if isinstance(messages,list) else []
+ if not rows: return ""
+ if len(rows)==1: return str(rows[0].get("textPlain",rows[0].get("text",rows[0].get("message","")))).strip()
+ lines=["New incoming chat messages, in chronological order:"]
+ for index,row in enumerate(rows,1):
+  name=str(row.get("playerNamePlain",row.get("playerName","")) or "Player").strip()
+  player_id=row.get("playerId")
+  body=str(row.get("textPlain",row.get("text",row.get("message","")))).strip()
+  lines.append(f"{index}. {name} (id={player_id}): {body}")
+ lines.append("Respond to every addressed question/request in this batch. Combine related messages into one concise reply; do not silently drop any item. Ignore only a message clearly addressed exclusively to another player.")
+ return "\n".join(lines)
+
+
 def chat_fallback_for_context(context):
  rows=context.get("chat",[]) if isinstance(context,dict) and isinstance(context.get("chat"),list) else []
  latest=rows[-1] if rows and isinstance(rows[-1],dict) else {}
@@ -837,6 +1031,7 @@ def worker_task_acknowledgement(task_text):
  if re.search(r"лети|лететь|прилет|подлет|fly|come",text):
   if coords: return "Понял, лечу к координатам "+coords.group(1)+", "+coords.group(2)+"."
   return "Понял, уже лечу к тебе."
+ if re.search(r"ториев(?:ый|ого|ому)?\s+реактор",text) and re.search(r"построй|построить|сооруди|размести",text): return "Строю ториевый реактор."
  if re.search(r"выдели|выбери|отправь юнит|отряд|юнит",text): return "Понял, занимаюсь юнитами."
  if re.search(r"удали|сломай|снеси|разрушь|delete|destroy",text): return "Понял, удаляю указанный объект."
  if re.search(r"выдели|скопируй|сохрани схем",text): return "Понял, выполняю."
@@ -876,6 +1071,8 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
   if context.get("chatMode")=="build": context["chatMode"]="worker"
  request_model=model or MODEL
  role_api=WORKER_API if role=="worker" else PLANNER_API
+ live_api_contract=runtime_api_prompt(role)
+ if live_api_contract: system=system+"\n\n"+live_api_contract
  role_schema=None
  role_compact_schema=None
  # Structured-reasoning mode is disabled for executor roles: they speak CLI, not JSON.
@@ -911,17 +1108,19 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
    active_compact=compact.setdefault("activeWorker",{})
    active_compact["task"]=str(active_compact.get("task", ""))[:120]
    compact["events"]=[]
-   if compact.get("chatMode")!="gameplay": compact["chat"]=[]
+   if compact.get("chatMode")!="gameplay": compact["chat"]=compact.get("chat",[])[-4:]
    else: compact["chat"]=compact.get("chat",[])[-1:]
   return compact
  def request_chat(request_context, request_system, schema, use_think=None, predict_override=None, allow_reasoning_finalize=True, continuation_prefix="", continuation_depth=0, shared_stream_state=None):
   effective_think=bool(think) if use_think is None else bool(use_think)
   effective_predict=num_predict if predict_override is None else int(predict_override)
   lane=str(request_context.get("modelChannel") or ("conversation" if request_context.get("chatMode")=="conversation" else "worker" if role=="worker" else "planner"))
+  if lane=="conversation": effective_predict=min(effective_predict,CHAT_NUM_PREDICT)
+  request_timeout=CHAT_MODEL_REQUEST_TIMEOUT_SECONDS if lane=="conversation" else MODEL_REQUEST_TIMEOUT_SECONDS
   if lane=="conversation":
    chat_rows=request_context.get("chat",[]) if isinstance(request_context.get("chat"),list) else []
    latest=chat_rows[-1] if chat_rows and isinstance(chat_rows[-1],dict) else {}
-   user_content=str(latest.get("textPlain",latest.get("text",latest.get("message","")))).strip()
+   user_content=render_chat_messages(chat_rows)
    worker_report=str(latest.get("workerResult","") or "").strip()
    if worker_report:
     user_content=("Requester instruction: "+user_content+
@@ -952,7 +1151,7 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
   metric_add("inference")
   started=time.monotonic()
   try:
-   with urllib.request.urlopen(req,timeout=MODEL_REQUEST_TIMEOUT_SECONDS+5) as r:
+   with urllib.request.urlopen(req,timeout=request_timeout+5) as r:
     message={"content":"","thinking":""}; data={}; emitted={"thinking":0,"content":0}; pending={"thinking":"","content":""}; last_emit=time.monotonic()
     stream_state=shared_stream_state if isinstance(shared_stream_state,dict) else {"buffer":"","pending":"","pendingAt":0.0,"sent":0,"color":chat_reply_color(chat_sender_name(request_context)),"reply":chat_reply_quote(request_context),"replySender":chat_reply_sender_name(request_context),"colorSeed":chat_reply_color_seed(request_context),"first":True,"disabled":False,"generation":CHAT_STREAM_GENERATION}
     chat_stream_enabled=lane=="conversation" and bool(request_context.get("chat"))
@@ -978,9 +1177,9 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
       if not raw_line.strip(): continue
       consume_chunk(json.loads(raw_line.decode("utf-8","replace")))
       if data.get("done"): break
-      if time.monotonic()-started > MODEL_REQUEST_TIMEOUT_SECONDS:
+      if time.monotonic()-started > request_timeout:
        elapsed=round(time.monotonic()-started,1)
-       log("MODEL_REQUEST_DEADLINE_EXCEEDED lane="+lane+" elapsed_s="+str(elapsed)+" limit_s="+str(MODEL_REQUEST_TIMEOUT_SECONDS))
+       log("MODEL_REQUEST_DEADLINE_EXCEEDED lane="+lane+" elapsed_s="+str(elapsed)+" limit_s="+str(request_timeout))
        raise TimeoutError("MODEL_REQUEST_DEADLINE_EXCEEDED lane="+lane+" elapsed_s="+str(elapsed))
     else:
      raw=r.read()
@@ -1022,10 +1221,15 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
  if context.get("chatMode")=="conversation":
   incoming_rows=safe_context.get("chat",[]) if isinstance(safe_context.get("chat"),list) else []
   latest_incoming=incoming_rows[-1] if incoming_rows and isinstance(incoming_rows[-1],dict) else {}
-  if is_narrative_about_other_player(latest_incoming):
-   trace_agent("model_output","conversation","__MLONLY_NO_REPLY__")
-   return {"memory":"Message is a statement about another player, not a request to Mlogly; no reply sent.","actions":[]}
-  content=request_chat(safe_context,system,None,use_think=False,predict_override=max(192,min(int(num_predict),384)),allow_reasoning_finalize=False)
+  safe_context["_chatStreamControl"]={"sent":0}
+  try:
+   content=request_chat(safe_context,system,None,use_think=False,predict_override=max(48,min(int(num_predict),CHAT_NUM_PREDICT)),allow_reasoning_finalize=False)
+  except Exception as chat_inference_error:
+   partial_sent=int((safe_context.get("_chatStreamControl") or {}).get("sent",0) or 0)>0
+   if partial_sent:
+    log("CHAT_MODEL_PARTIAL_STREAM_PRESERVED error="+type(chat_inference_error).__name__)
+    return {"memory":"Часть ответа уже отправлена в чат; модель прервала генерацию.","actions":[],"workerReports":[],"plainTextConversation":True,"streamed":True}
+   raise
   reply=str(content or "").strip()
   streamed=bool(safe_context.get("_chatStreamed"))
   actions=[] if streamed else plain_chat_response_actions(reply,chat_fallback_for_context(safe_context))
@@ -1033,7 +1237,7 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
    actions=[{"op":"chat.send","payload":{"message":"__MLONLY_NO_REPLY__"}}]
   trace_agent("model_output","conversation",reply)
   log("CHAT_PLAIN_RESPONSE chars="+str(len(reply))+" model="+request_model)
-  return {"memory":reply[:180],"actions":actions,"workerReports":[],"plainTextConversation":True}
+  return {"memory":reply[:180],"actions":actions,"workerReports":[],"plainTextConversation":True,"streamed":streamed}
  worker_predict_limit=max(32,min(96,int(os.getenv("MLOGLY_WORKER_NUM_PREDICT","64"))))
  predict_limit=worker_predict_limit if role=="worker" else MAIN_NUM_PREDICT
  try:
@@ -1461,6 +1665,19 @@ def execute_actions(actions, label, allow_chat=False, allow_build=False, allow_p
    log("ACTION_REJECTED op=game.powerRoute reason=generator_goal_requires_build_queue; not dispatched")
    continue
   data=normalize_action_payload(op,source_payload,chat_recipient_id)
+  supplied_meta=source_payload.get("_agentMeta",source_payload.get("meta",{}))
+  supplied_meta=dict(supplied_meta) if isinstance(supplied_meta,dict) else {}
+  data.pop("meta",None); data.pop("_agentMeta",None)
+  descriptor=RUNTIME_API_SCHEMAS.get(op,{}) if isinstance(RUNTIME_API_SCHEMAS,dict) else {}
+  if isinstance(descriptor,dict) and descriptor.get("debugSessionRequired") is True:
+   session_id=supplied_meta.get("sessionId") or ensure_debug_session()
+   if not session_id:
+    error={"code":"DEBUG_SESSION_UNAVAILABLE","message":"A debug session could not be created; the debug API call was not dispatched.","retryable":True}
+    executed.append({"op":op,"payload":data,"status":"error","verified":False,"dispatched":False,"error":error})
+    remember_action_error(op,data,{"error":error},label,error["message"])
+    continue
+   supplied_meta["sessionId"]=session_id
+  if supplied_meta: data["_agentMeta"]=supplied_meta
   if op in ("world.query.blocksInRadius","world.query.blocksInRect","build.queue.add") and not requester_relative_action_within_anchor(op,data,task_anchor,goal_text):
    error={"code":"REQUESTER_ANCHOR_MISMATCH","message":"This request is relative to the requester position. Use fresh requester tile coordinates; query bounds and build plans must stay within the task anchor radius. Stale or missing positions are not accepted."}
    executed.append({"op":op,"payload":data,"status":"error","verified":False,"dispatched":False,"error":error})
@@ -1882,6 +2099,16 @@ def worker_direct_movement(task_text, context):
  return {"blocked":"PLAYER_TARGET_NOT_ONLINE","message":"Запрос «ко мне» требует присутствующего игрока. Его нет в live player.list, поэтому цель не подменена чужими координатами."}
 
 
+def worker_remaining_instruction(task_text):
+ meta=worker_requester_metadata(task_text)
+ instruction=str(meta.get("textPlain","")).strip()
+ text=instruction.casefold()
+ if not re.search(r"лети|лететь|прилет|подлет|иди ко мне|подойди ко мне|следуй за мной|follow me|fly to me|come to me",text): return ""
+ followup=re.search(r"\b(?:и|затем|потом|после этого|and then|then)\s+(?=(?:построй|построить|поставь|размести|сооруди|удали|удалить|разрушь|сломай|выдели|выбери|настрой|сконфигурируй|подключи|соедини|отправь|перемести|выкопай|добывай|build|place|remove|destroy|configure|connect|select|send)\b)",text,re.I)
+ if not followup: return ""
+ return instruction[followup.end():].strip(" \t,.;:!?")
+
+
 def run_worker_agent(task_text, memory_snapshot=None):
  task=str(task_text or "").strip()
  context=worker_bootstrap_context(task)
@@ -1890,19 +2117,33 @@ def run_worker_agent(task_text, memory_snapshot=None):
   result="WORKER RESULT\nTask: "+str(task)[:300]+"\nStatus: blocked\nBlocker: "+str(direct["blocked"])+"\n"+str(direct.get("message",""))
   log("WORKER_DIRECT_FASTPATH_BLOCKED code="+str(direct["blocked"]))
   return result
+ direct_actions=[]; direct_results=[]; task_for_model=task
  if isinstance(direct,dict) and direct.get("op")=="player.moveTo":
-  actions=[direct]
+  direct_actions=[direct]
   agent_present=bool(context.get("agentPlayer",{}))
-  results=execute_actions(actions,"agent-worker-direct-movement",allow_chat=False,allow_build=agent_present,
+  direct_results=execute_actions(direct_actions,"agent-worker-direct-movement",allow_chat=False,allow_build=agent_present,
    allow_player=agent_present,core_locations=context.get("coreLocations",[]),goal_text=task,
    task_anchor=context.get("taskAnchor"),allowed_operations=WORKER_API)
-  result=format_worker_result(task,actions,results,1)
-  log("WORKER_DIRECT_FASTPATH op=player.moveTo verified="+str("Status: verified" in result))
-  return result
+  direct_report=format_worker_result(task,direct_actions,direct_results,1)
+  log("WORKER_DIRECT_FASTPATH op=player.moveTo verified="+str("Status: verified" in direct_report))
+  remaining=worker_remaining_instruction(task)
+  if not remaining: return direct_report
+  if not any(isinstance(row,dict) and row.get("status")=="ok" and row.get("verified") is True for row in direct_results):
+   return direct_report+"\nRemaining task not started because the required movement did not verify."
+  # Keep compound instructions sequential: move first, then let Worker execute
+  # the remaining build/configure/remove task through the full live API registry.
+  task_for_model=remaining
+  context["goal"]="Continue the user's instruction after verified movement: "+remaining
+  context["chat"]=[{"textPlain":remaining,"playerId":worker_requester_metadata(task).get("playerId"),
+                    "playerNamePlain":worker_requester_metadata(task).get("playerNamePlain","")}]
+  context["workerResult"]=direct_report
+  if not isinstance(context.get("memory"),dict): context["memory"]={}
+  context["memory"]["lastWorkerResults"]=direct_report
+  log("WORKER_COMPOUND_CONTINUATION after=player.moveTo remaining_chars="+str(len(remaining)))
  if isinstance(memory_snapshot,dict):
   # Compatibility with older callers; only summary data is merged, never an action envelope.
   context["memory"]={"summary":str(memory_snapshot.get("summary",""))[:300],"activeUserGoal":memory_snapshot.get("activeUserGoal",{})}
- accumulated=[]; last_actions=[]; turns=0
+ accumulated=list(direct_results); last_actions=list(direct_actions); turns=0
  for turn in range(5):
   turns=turn+1
   context["memory"]["lastWorkerResults"]=render_agent_context(accumulated[-4:],max_chars=2400)
@@ -2425,6 +2666,7 @@ def requester_relative_goal_requires_live_player(memory, pending_messages=None):
  history=memory.get("recentGameplayChat",[]) if isinstance(memory.get("recentGameplayChat",[]),list) else []
  text=" ".join([goal_text]+[str(x.get("textPlain",x.get("text",""))) for x in history[-8:] if isinstance(x,dict)]+[str(x.get("textPlain",x.get("text",""))) for x in pending if isinstance(x,dict)])
  if not text and isinstance(message,dict): text=str(message.get("textPlain",message.get("text","")))
+ if requester_relative_build_goal(text): return True
  if not is_destructive_goal(text): return False
  if memory.get("requesterRelativeTaskConfirmed") is True: return True
  return bool(re.search(r"(?:рядом\s+(?:со\s+)?(?:мной|мне|мней)|near\s+me|next\s+to\s+me|by\s+me)",parse_mindustry_text(text)["plain"],re.I))
@@ -2532,8 +2774,31 @@ def fast_chat_reply(messages, memory=None):
  if re.fullmatch(r"[\W_]*(ало|алло)[\W_]*",value,re.I): return "На связи."
  if re.fullmatch(r"[\W_]*(привет|прив|здравствуй(?:те)?|доброе утро|добрый день|добрый вечер|hello|hi|hey|ку|здарова)[\W_]*", value, re.I):
   memory=memory if isinstance(memory,dict) else {}
-  if memory.get("chatGreetingReplied") is True: return None
+  if memory.get("chatGreetingReplied") is True: return "И снова привет! Я здесь, слушаю тебя."
   return "Привет! На связи."
+ if re.search(r"^(?:как дела|как ты|ну как|ну что|что нового|how are you)[?! .]*$",value,re.I):
+  return "Всё нормально, на связи. Слежу за чатом и готова продолжать."
+ if re.search(r"(?:молодец|спасибо|благодарю|круто|класс|отлично|хорошая работа|работает|заработало)",value,re.I):
+  return "Ага, теперь работает. Я на связи — можем продолжать."
+ if re.search(r"^(?:ща|щас|сейчас|сек|секунду|одну минуту|исправлю|поправлю|проверю|сделаю)\b",value,re.I):
+  return "Хорошо, не тороплю. Напиши, когда закончишь — продолжим с этого места."
+ if re.search(r"(?:не доделал|не доделала|не до конца|ещё не закончил|еще не закончил|пока не готово)",value,re.I):
+  return "Поняла. Учту, что это ещё не закончено. Когда будешь готов, проверим оставшуюся часть."
+ if re.fullmatch(r"[\W_]*(сколько\??\s*(?:уточни|уточнить)?|уточни|поясни|что именно|и что дальше)[\W_]*",value,re.I):
+  history=memory.get("recentConversationChat",[]) if isinstance(memory,dict) and isinstance(memory.get("recentConversationChat",[]),list) else []
+  previous=next((row for row in reversed(history[:-1]) if isinstance(row,dict) and str(row.get("textPlain",row.get("text",""))).strip()),None)
+  if previous:
+   previous_text=str(previous.get("textPlain",previous.get("text",""))).strip().casefold()
+   prior_calc=re.search(r"(-?\d+(?:[.,]\d+)?)\s*([+*/×хx-])\s*(-?\d+(?:[.,]\d+)?)",previous_text,re.I)
+   if prior_calc:
+    a=float(prior_calc.group(1).replace(",",".")); b=float(prior_calc.group(3).replace(",",".")); op=prior_calc.group(2)
+    if op in ("x","х","×","*"): result=a*b
+    elif op=="+": result=a+b
+    elif op=="-": result=a-b
+    elif op=="/" and b: result=a/b
+    else: result=None
+    if result is not None: return "Уточняю предыдущий расчёт: "+str(int(result) if float(result).is_integer() else format(result,".8g"))+"."
+  return "Уточни, пожалуйста, какую именно часть пояснить? Я вижу твоё сообщение."
  if re.search(r"(ты живой|ты здесь|ты работаешь|surge.{0,20}живой|are you alive|are you there)",value,re.I):
   return "Да, на связи. Игровой API подключён, команды из чата обрабатываются."
  if re.search(r"(говори по[- ]русски|speak russian)",value,re.I):
@@ -2567,6 +2832,29 @@ def is_direct_agent_address(messages):
   text=parse_mindustry_text(message.get("textPlain",message.get("text","")))["plain"].casefold()
   if re.search(r"(?:@\s*(?:mlogly|mali)|(?<![\w])(?:mlogly|mali|млогли|млоглы|мали)(?![\w])|\bбот\b.{0,12}агент|\bэй\b.{0,12}(?:млогли|мали))",text,re.I): return True
  return False
+
+def is_explicitly_addressed_to_other_player(messages):
+ rows=[message for message in messages if isinstance(message,dict) and str(message.get("textPlain",message.get("text",message.get("message","")))).strip()] if isinstance(messages,list) else []
+ if not rows: return False
+ own={"mali","mlogly","мали","млогли","млоглы"}
+ def explicitly_other(message):
+  text=parse_mindustry_text(message.get("textPlain",message.get("text",message.get("message",""))))["plain"]
+  match=re.match(r"^\s*@\s*([A-Za-zА-Яа-яЁё0-9_]{2,32})\b\s*(?:[,!:;]\s*|\s+)",text)
+  if not match: return False
+  recipient=canonical_mindustry_name(match.group(1))
+  return bool(recipient and recipient not in own and not is_direct_agent_address([message]))
+ # A mixed batch still contains messages for Mali; silence only when every
+ # non-empty item explicitly names another recipient.
+ return all(explicitly_other(message) for message in rows)
+
+
+def filter_explicit_other_recipient_messages(messages):
+ rows=[message for message in messages if isinstance(message,dict)] if isinstance(messages,list) else []
+ kept=[message for message in rows if not is_explicitly_addressed_to_other_player([message])]
+ skipped=len(rows)-len(kept)
+ if skipped: log("CHAT_EXPLICIT_OTHER_RECIPIENT_SKIPPED count="+str(skipped))
+ return kept
+
 
 def resource_inventory_query_needed(context):
  if not isinstance(context,dict) or context.get("chatMode")!="gameplay": return False
@@ -2707,7 +2995,7 @@ def filter_chat_turn_actions(actions, incoming_messages=None):
  if not isinstance(actions,list): return []
  incoming=[m for m in incoming_messages if isinstance(m,dict)] if isinstance(incoming_messages,list) else []
  text=" ".join(str(m.get("textPlain",m.get("text", ""))) for m in incoming).strip()
- explicit_other=bool(re.search(r"@\s*[A-Za-zА-Яа-я0-9_]+",text)) and not is_direct_agent_address(incoming)
+ explicit_other=is_explicitly_addressed_to_other_player(incoming)
  kept=[]
  for action in actions:
   if not isinstance(action,dict) or action.get("op")!="chat.send": continue
@@ -2721,7 +3009,7 @@ def filter_chat_turn_actions(actions, incoming_messages=None):
    if not message: continue
    action={**action,"payload":{**payload,"message":message}}
   if message=="__MLONLY_NO_REPLY__":
-   if explicit_other or (incoming and all(is_narrative_about_other_player(m) for m in incoming)): continue
+   if explicit_other: continue
    message=("Понял. Сначала проверю, ничего не удаляя." if re.search(r"проверь|сначала проверь|check first",text,re.I) else (fast_chat_reply(incoming) or "На связи. Слушаю."))
    action={**action,"payload":{**payload,"message":message}}
   normalized=_chat_plain(message)
@@ -2748,6 +3036,52 @@ def is_unsupported_session_claim(message):
  plain=parse_mindustry_text(message)["plain"].casefold()
  patterns=(r"сессия\s+(?:завершена|закончилась)", r"игрок\s+(?:отключился|отсоединился)", r"перезагрузить\s+(?:мир|игру)", r"session\s+(?:has\s+)?(?:ended|terminated)", r"player\s+(?:disconnected|left\s+the\s+server)", r"restart\s+(?:the\s+)?(?:world|game)")
  return any(re.search(pattern,plain) for pattern in patterns)
+
+def conversation_fallback_reply(messages, memory=None, reason="model_unavailable"):
+ rows=[row for row in messages if isinstance(row,dict)] if isinstance(messages,list) else []
+ if not rows or is_explicitly_addressed_to_other_player(rows): return ""
+ if len(rows)==1:
+  fast=fast_chat_reply(rows,memory)
+  if fast: return fast
+  text=parse_mindustry_text(rows[0].get("textPlain",rows[0].get("text",rows[0].get("message",""))))["plain"].strip()
+ else:
+  text="; ".join(str(row.get("textPlain",row.get("text",row.get("message","")))).strip() for row in rows if str(row.get("textPlain",row.get("text",row.get("message","")))).strip())
+ if not text: return "Я на связи. Продолжай, я слушаю."
+ if re.search(r"[?？]",text) or re.match(r"^(?:почему|зачем|как|что|когда|где|сколько|кто|можно ли|можешь|помоги|подскажи|поясни|уточни)\b",text,re.I):
+  return "Услышала вопрос: "+text[:110]+". Не хочу выдумывать ответ — уточни, что именно проверить, и я разберусь."
+ if re.search(r"(?:исправлю|проверю|сейчас|ща|щас|минут|секунд|занят)",text,re.I):
+  return "Хорошо, я услышала. Не тороплю — напиши, когда будешь готов продолжить."
+ if re.search(r"(?:молодец|спасибо|круто|класс|отлично|работает|заработало)",text,re.I):
+  return "Рада, что сработало. Я на связи, можем идти дальше."
+ return "Я увидела сообщение и остаюсь в разговоре. Продолжай — я слушаю."
+
+
+def send_conversation_fallback(messages, memory=None, reason="model_unavailable"):
+ rows=[row for row in messages if isinstance(row,dict)] if isinstance(messages,list) else []
+ if not rows or is_explicitly_addressed_to_other_player(rows):
+  log("CHAT_FALLBACK_SKIPPED reason=explicit_other_recipient")
+  return False
+ identity="|".join(str(row.get("id") or row.get("sequence") or row.get("time") or row.get("textPlain") or row.get("text") or "") for row in rows)
+ memory=memory if isinstance(memory,dict) else {}
+ handled=memory.get("chatFallbackHandled",[])
+ if not isinstance(handled,list): handled=[]
+ key=hashlib.sha256(identity.encode("utf-8",errors="replace")).hexdigest()
+ if key in handled:
+  log("CHAT_FALLBACK_SKIPPED reason=already_handled")
+  return False
+ reply=conversation_fallback_reply(rows,memory,reason)
+ if not reply: return False
+ chat_context={"chat":rows}
+ payload={"message":reply,"_replyTo":chat_reply_quote(chat_context),"_replySender":chat_reply_sender_name(chat_context),
+  "_chatColor":chat_reply_color(chat_sender_name(chat_context)),"_chatColorSeed":chat_reply_color_seed(chat_context)}
+ result=execute_actions([{"op":"chat.send","payload":payload}],"chat-conversation-fallback",allow_chat=True,allowed_operations=CHAT_API)
+ sent=any(isinstance(row,dict) and row.get("op")=="chat.send" and row.get("status")=="ok" for row in result)
+ if sent:
+  handled.append(key); memory["chatFallbackHandled"]=handled[-128:]
+  save_json(MEMORY_FILE,memory)
+ log("CHAT_FALLBACK_SENT reason="+str(reason)+" status="+("ok" if sent else "error")+" chars="+str(len(reply)))
+ return sent
+
 
 def try_fast_chat_reply(messages, memory=None):
  reply=fast_chat_reply(messages,memory)
@@ -3000,8 +3334,8 @@ def blocking_model_action(action_results):
 
 
 def requester_relative_build_goal(goal_text):
- text=str(goal_text or "").casefold()
- return any(phrase in text for phrase in ("где нахожусь я","где стою я","на моем месте","на моём месте","where i am","at my position"))
+ text=parse_mindustry_text(goal_text)["plain"].casefold()
+ return bool(re.search(r"(?:около\s+меня|рядом\s+со\s+мной|возле\s+меня|у\s+меня|на\s+моем\s+месте|на\s+моём\s+месте|где\s+(?:нахожусь|стою)\s+я|near\s+me|around\s+me|next\s+to\s+me|where\s+i\s+am|at\s+my\s+position)",text,re.I))
 
 
 def requester_relative_action_within_anchor(op, payload, task_anchor, goal_text):
@@ -3482,6 +3816,7 @@ def main():
   threading.Thread(target=keepalive_background,name="mlogly-model-keepalive",daemon=True).start()
   log("MODEL_KEEPALIVE_BACKGROUND started; controller loop is not blocked; Planner owns strategy, Worker owns live-world inspection and mutations, Chat owns player replies")
   try:
+   refresh_runtime_api_registry(force=True)
    snapshot_cursor=None; log("EVENT_FEED_MODE enabled; periodic snapshot polling disabled")
    log("AGENT_THREAD_ARCHITECTURE chat_api="+",".join(sorted(CHAT_API))+" planner_api="+",".join(sorted(PLANNER_EXECUTABLE_API))+" worker_api="+",".join(sorted(WORKER_API))+" shared_model="+MODEL)
   except ApiUnavailable as e:
@@ -3491,6 +3826,9 @@ def main():
    try:
     now=time.monotonic()
     with watchdog_lock: watchdog_state["heartbeat"]=now
+    registry_retry_interval=RUNTIME_API_REFRESH_INTERVAL if RUNTIME_API_SCHEMAS else 10.0
+    if now-RUNTIME_API_REFRESHED_AT>=registry_retry_interval:
+     refresh_runtime_api_registry(force=not bool(RUNTIME_API_SCHEMAS))
     if API_UNREACHABLE:
      if not recover_api_if_unreachable():
       time.sleep(1.0); continue
@@ -3542,6 +3880,7 @@ def main():
      memory["recentEvents"]=memory["recentEvents"][-160:]
     new_feed_chat=append_chat_messages(memory,feed_chat)
     new_feed_chat=filter_requester_chat_messages(new_feed_chat,memory)
+    new_feed_chat=filter_explicit_other_recipient_messages(new_feed_chat)
     if new_feed_chat:
      recent_requester_chat=memory.get("recentRequesterChat",[])
      if not isinstance(recent_requester_chat,list): recent_requester_chat=[]
@@ -3579,7 +3918,7 @@ def main():
         log("GAMEPLAY_GOAL_ACCEPTED route="+("worker" if incoming in direct_worker_messages else "planner")+" text="+command_text[:120])
       memory["recentGameplayChat"]=gameplay_chat_context(memory,gameplay_messages,32)
       if conversation_messages:
-       chat_pending.extend(conversation_messages); chat_pending=chat_pending[-8:]
+       chat_pending.extend(conversation_messages); chat_pending=chat_pending[-32:]
        memory["recentConversationChat"]=merge_requester_chat_history(memory.get("recentConversationChat",[]),
         [{k:m.get(k) for k in ("id","time","sequence","playerId","playerNamePlain","textPlain")} for m in conversation_messages],32)
       if planner_messages:
@@ -3589,21 +3928,21 @@ def main():
        log("CHAT_ROUTED_WORKER count="+str(len(direct_worker_messages))+" planner_wait=false")
       save_json(MEMORY_FILE,memory)
      else:
-      chat_pending.extend(new_feed_chat); chat_pending=chat_pending[-8:]
+      chat_pending.extend(new_feed_chat); chat_pending=chat_pending[-32:]
       memory["recentConversationChat"]=merge_requester_chat_history(memory.get("recentConversationChat",[]),[{k:m.get(k) for k in ("id","time","sequence","playerId","playerNamePlain","textPlain")} for m in new_feed_chat if isinstance(m,dict)],32)
       # Conversation replies need no world/player snapshot; keep the chat lane independent.
       log("CHAT_RECEIVED source=event-feed count="+str(len(new_feed_chat))+" handoff=fast-chat-model world_refresh=skipped")
     # Chat, Planner and Worker run on independent executor lanes. Their model
     # requests may overlap; the Ollama server is configured for parallel slots.
     if chat_future is None and chat_pending:
-     if len(chat_pending)>1: log("CHAT_QUEUE_DRAIN count="+str(len(chat_pending))+" policy=fifo_one_message_per_inference")
-     chat_batch=chat_pending[:1]
-     del chat_pending[:1]
+     if len(chat_pending)>1: log("CHAT_QUEUE_DRAIN count="+str(len(chat_pending))+" policy=fifo_batch_max4")
+     chat_batch=chat_pending[:4]
+     del chat_pending[:4]
      chat_submitted_at=time.monotonic()
      with watchdog_lock: watchdog_state["chat_started"]=chat_submitted_at
      chat_context={"goal":"Every incoming chat message is presumed addressed to this agent by default. Silence only for an explicit @mention of another player as the sole recipient, with no request to this agent. Answer every other message, including implicit questions, corrections, and ambiguous requests. No echo. Use the persisted same-thread conversation history to understand references and retain facts across turns; the newest message updates the task but does not erase prior context.","chat":chat_batch,"chatMode":"conversation","modelChannel":"conversation"}
      chat_context["agentRole"]="chat"; chat_context["modelChannel"]="conversation"
-     chat_future=chat_executor.submit(infer,chat_context,CHAT_SYSTEM,192,CHAT_THINK,MODEL)
+     chat_future=chat_executor.submit(infer,chat_context,CHAT_SYSTEM,CHAT_NUM_PREDICT,CHAT_THINK,MODEL)
      oldest=min((float(m.get("_controllerReceivedMonotonic",chat_submitted_at)) for m in chat_batch),default=chat_submitted_at)
      log("CHAT_MODEL_SUBMITTED count="+str(len(chat_batch))+" queue_age_ms="+str(round(max(0,chat_submitted_at-oldest)*1000))+" gameplay_busy="+str(inference_future is not None and not inference_future.done()))
     if chat_future is not None and chat_future.done():
@@ -3634,12 +3973,16 @@ def main():
         action["payload"].setdefault("_replySender",chat_reply_sender)
         action["payload"].setdefault("_chatColor",chat_response_color)
         action["payload"].setdefault("_chatColorSeed",chat_response_color_seed)
-      chat_results=execute_actions(chat_actions,"chat-thread",allow_chat=True,allowed_operations={"chat.send"}) if chat_actions else []
+      chat_results=execute_actions(chat_actions,"chat-thread",allow_chat=True,allowed_operations=CHAT_API) if chat_actions else []
       sent=next((x for x in chat_results if x.get("op")=="chat.send" and x.get("status")=="ok"),None)
-      log("CHAT_MODEL_DONE elapsed_ms="+str(elapsed_ms)+" actions="+str(len(chat_actions))+" dispatched="+str(bool(sent))+" verified=False pending="+str(len(chat_pending)))
-      if not sent: log("CHAT_MODEL_NO_REPLY reason=no_valid_non_echo_chat_send")
+      streamed=bool(isinstance(chat_answer,dict) and chat_answer.get("streamed"))
+      log("CHAT_MODEL_DONE elapsed_ms="+str(elapsed_ms)+" actions="+str(len(chat_actions))+" dispatched="+str(bool(sent or streamed))+" streamed="+str(streamed)+" verified=False pending="+str(len(chat_pending)))
+      if not sent and not streamed:
+       log("CHAT_MODEL_NO_REPLY reason=no_valid_non_echo_chat_send")
+       send_conversation_fallback(chat_batch,memory,"model_returned_no_reply")
      except Exception as chat_error:
       log("CHAT_MODEL_ERROR elapsed_ms="+str(elapsed_ms)+" error="+type(chat_error).__name__+": "+str(chat_error)[:300])
+      send_conversation_fallback(chat_batch,memory,"model_error_"+type(chat_error).__name__)
      chat_future=None; chat_batch=[]; chat_context=None
      with watchdog_lock: watchdog_state["chat_started"]=None
     if worker_future is not None and worker_future.done():
@@ -3656,7 +3999,7 @@ def main():
         "workerResult":worker_result_text[:6000],
         "_controllerReceivedMonotonic":time.monotonic(),
        })
-       chat_pending=chat_pending[-8:]
+       chat_pending=chat_pending[-32:]
        log("WORKER_RESULT_QUEUED_FOR_REQUESTER_CHAT player_id="+str(requester_meta["playerId"]))
       memory["lastAgentResult"]=worker_result_text[:6000]
       recent_worker_results=memory.get("recentWorkerResults",[])
@@ -3919,7 +4262,8 @@ def main():
        if clear_recovered_bounds_block(memory,WORLD_WIDTH,WORLD_HEIGHT):
         save_json(MEMORY_FILE,memory)
      agent_present=any(is_agent_player(p) for p in last_state_payload.get("player.list",{}).get("players",[]))
-     world_ready=agent_present and bool(last_state_payload.get("resources.all",{}).get("cores",[]))
+     # Core presence is operation-specific, not a global world readiness condition.
+     world_ready=agent_present
      active_task_text=str(memory.get("activeUserGoal",{}).get("text","")) if isinstance(memory.get("activeUserGoal"),dict) else ""
      needs_build_state=bool(re.search(r"build|queue|construct|стро|постро|очеред|защит|turret",active_task_text,re.I))
      if agent_present:
@@ -4001,11 +4345,15 @@ def main():
       "workerResult":"\n\n".join(str(row) for row in memory.get("recentWorkerResults",[])[-4:])[:8000],
       "memory":{"turn":memory.get("turn",0)} if main_chat_pending else model_memory
      }
-     if main_chat_pending and not world_ready:
-      failure="Не выполнено: игровой агент не подключён или API не видит дружественное ядро. Команда не запускалась."
+     if main_chat_pending and not agent_present:
+      failure="Не выполнено: игровой персонаж Мали пока не найден в player.list. Команда сохранена и будет повторена после подключения."
       execute_actions([{"op":"chat.send","payload":{"message":failure}}],"gameplay-command-preflight",allow_chat=True)
-      log("GAMEPLAY_COMMAND_REJECTED reason=agent_or_core_not_ready")
+      log("GAMEPLAY_COMMAND_DEFERRED reason=agent_player_not_ready; goal_preserved=true")
       main_chat_pending.clear(); force_main=False
+      if isinstance(memory.get("activeUserGoal"),dict):
+       memory["activeUserGoal"]["status"]="pending"
+       memory["activeUserGoalReplayPending"]=True
+       save_json(MEMORY_FILE,memory)
      main_chat_batch=main_chat_pending[:1]
      if main_chat_batch:
       del main_chat_pending[:len(main_chat_batch)]
