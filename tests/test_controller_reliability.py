@@ -168,16 +168,13 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(memory["activeUserGoalRetryAt"], 0)
 
     def test_model_can_use_rectangular_and_line_selection_delete_api(self):
-        self.assertIn("world.edit.select", controller.ALLOWED)
-        self.assertIn("world.edit.selectionDelete", controller.ALLOWED)
-        self.assertIn("world.edit.select", controller.MODEL_ALLOWED)
-        self.assertIn("world.edit.selectionDelete", controller.MODEL_ALLOWED)
-        self.assertIn("world.edit.commit", controller.MODEL_ALLOWED)
+        for op in ("world.edit.select", "world.edit.selectionDelete", "world.edit.commit"):
+            self.assertIn(op, controller.ALLOWED)
+            self.assertIn(op, controller.BUILD_API)
+            self.assertNotIn(op, controller.PLANNER_API)
         text = pathlib.Path(controller.__file__).read_text(encoding="utf-8")
         self.assertIn('mode:"rect"', text)
-        self.assertIn('mode:"rect"', text)
         self.assertIn('start?:{x,y},end?:{x,y}', text)
-        self.assertIn("world.edit.selectionDelete", text)
 
     def test_plan_delete_is_deterministic_and_requires_requester_named_live_plan(self):
         context = {"plans": {"plans": [{"name": "base-defense"}]}}
@@ -206,15 +203,21 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(result, [{"op": "plan.delete", "payload": {"name": "base-defense"}}])
 
     def test_model_operation_enum_allows_chat_workers_but_excludes_hallucinated_operations(self):
-        allowed = controller.OUTPUT_SCHEMA["properties"]["actions"]["items"]["properties"]["op"]["enum"]
-        for op in ("build.queue.add", "game.autodrill", "game.conveyorRoute", "world.edit.destroy", "world.edit.commit", "chat.send"):
-            self.assertIn(op, allowed)
-        for op in ("worker.register", "worker.pause", "worker.resume", "worker.stop", "worker.remove"):
-            self.assertNotIn(op, allowed)
-        for op in ("resources.all", "world.info", "world.query.blocksInRadiusNext", "world.query.blocksInRect", "plan.delete", "plan.save"):
-            self.assertIn(op, allowed)
-        for op in ("worker.list", "worker.find", "worker.runnable", "worker.register"):
-            self.assertNotIn(op, allowed)
+        planner = set(controller.OUTPUT_SCHEMA["properties"]["actions"]["items"]["properties"]["op"]["enum"])
+        builder = set(controller.BUILD_OUTPUT_SCHEMA["properties"]["actions"]["items"]["properties"]["op"]["enum"])
+        for op in ("agent.handoff", "plan.delete", "plan.save", "resources.all", "world.info", "build.queue.list"):
+            self.assertIn(op, planner)
+        for op in ("world.query.blocksInRect","world.query.blocksInRadius","world.query.teamBlocks","world.query.tile","world.query.radar","world.query.links","world.query.worldSnapshot"):
+            self.assertNotIn(op, planner)
+            self.assertIn(op, builder)
+        for op in ("build.queue.add", "game.autodrill", "game.conveyorRoute", "world.edit.destroy", "world.edit.commit", "player.moveTo"):
+            self.assertIn(op, builder)
+            self.assertNotIn(op, planner)
+        for op in ("chat.send", "worker.register", "worker.pause", "worker.list"):
+            self.assertNotIn(op, planner)
+            self.assertNotIn(op, builder)
+        self.assertEqual(controller.CHAT_API, {"chat.send", "agent.handoff"})
+
     def test_main_coordinator_uses_direct_single_agent_execution(self):
         source = pathlib.Path(controller.__file__).read_text(encoding="utf-8")
         self.assertFalse(controller.WORKERS_ENABLED)
@@ -371,12 +374,10 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual([m["role"] for m in captured[0]["messages"]], ["system", "user"])
         self.assertEqual(captured[0]["messages"][1]["content"], "привет")
         self.assertNotIn("старое сообщение", json.dumps(captured[0]["messages"], ensure_ascii=False))
-        self.assertEqual(captured[0]["model"], controller.CHAT_MODEL)
-        self.assertNotEqual(captured[0]["model"], controller.MODEL)
-        self.assertEqual(captured[0]["options"]["num_gpu"], 0)
+        self.assertEqual(captured[0]["model"], controller.MODEL)
+        self.assertEqual(captured[0]["options"]["num_gpu"], 999)
+        self.assertEqual(captured[0]["options"]["num_thread"], 1)
         self.assertFalse(captured[0]["think"])
-        self.assertEqual(captured[0]["options"]["num_gpu"], 0)
-        self.assertEqual(captured[0]["options"]["num_thread"], 4)
         self.assertNotIn("format", captured[0])
 
     def test_identical_mutations_get_fresh_idempotency_keys(self):
@@ -751,10 +752,12 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(controller.append_chat_messages(memory, [{"sequence": 7, "playerName": "Alice", "time": 10, "text": "построй"}]), [])
 
     def test_gameplay_plugin_operations_are_in_model_allowlist(self):
-        allowed = controller.OUTPUT_SCHEMA["properties"]["actions"]["items"]["properties"]["op"]["enum"]
+        allowed = controller.BUILD_API
         self.assertIn("player.moveTo", allowed)
-        for op in ("unit.list", "unit.command", "unit.control", "unit.controlMultiple", "player.possess", "player.unpossess"):
+        for op in ("unit.command", "unit.control", "unit.controlMultiple", "player.possess", "player.unpossess"):
             self.assertIn(op, allowed)
+            self.assertNotIn(op, controller.PLANNER_API)
+        self.assertIn("unit.list", controller.PLANNER_API)
 
     def test_mindustry_color_markup_is_parsed_and_reset(self):
         parsed = controller.parse_mindustry_text("[red]Danger [#00ff00]green[] normal")
@@ -1496,14 +1499,14 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(merged[1]["textPlain"], "рядом уточнение")
 
     def test_simple_chat_uses_fast_path_before_model_or_gameplay_routing(self):
-        source = pathlib.Path(controller.__file__).read_text(encoding="utf-8")
-        self.assertIn("fast_replied=try_fast_chat_reply(new_feed_chat,memory)", source)
-        self.assertIn("chat_batch=chat_pending[:1]", source)
-        self.assertIn("del chat_pending[:1]", source)
-        self.assertIn('"num_gpu":0 if chat_lane else 999', source)
-        self.assertIn("chat_future=chat_executor.submit(infer,chat_context,CHAT_SYSTEM", source)
-        self.assertEqual(controller.fast_chat_reply([{"text": "привет"}]), "Привет! На связи.")
-        self.assertEqual(controller.fast_chat_reply([{"text": "сколько будет 2+2"}]), "4")
+        source=pathlib.Path(controller.__file__).read_text(encoding="utf-8")
+        self.assertIn("fast_replied=try_fast_chat_reply(new_feed_chat,memory)",source)
+        self.assertIn("chat_batch=chat_pending[:1]",source)
+        self.assertIn("del chat_pending[:1]",source)
+        self.assertIn('"num_gpu":999',source)
+        self.assertIn("chat_future=chat_executor.submit(infer,chat_context,CHAT_SYSTEM",source)
+        self.assertEqual(controller.fast_chat_reply([{"text":"привет"}]),"Привет! На связи.")
+        self.assertEqual(controller.fast_chat_reply([{"text":"сколько будет 2+2"}]),"4")
 
     def test_test_label_cannot_send_chat_or_move_player(self):
         calls = []
@@ -1520,20 +1523,21 @@ class ControllerReliabilityTests(unittest.TestCase):
     def test_main_and_chat_use_separate_executors_without_worker_executor(self):
         import inspect
         source = inspect.getsource(controller.main)
-        self.assertIn('ThreadPoolExecutor(max_workers=1,thread_name_prefix="mlogly-main")', source)
-        self.assertIn('ThreadPoolExecutor(max_workers=1,thread_name_prefix="mlogly-chat-fast")', source)
+        for role in ("mlogly-planner", "mlogly-build", "mlogly-chat"):
+            self.assertIn('ThreadPoolExecutor(max_workers=1,thread_name_prefix="'+role+'")', source)
         self.assertNotIn('mlogly-fast-worker', source)
         self.assertNotIn('raw worker.list {}', source)
-        self.assertIn("SINGLE_AGENT_CYCLE_SUBMITTED", source)
-        self.assertIn("WATCHDOG_STARTED", source)
-        self.assertIn('CHAT_MODEL=os.getenv("MLOGLY_CHAT_MODEL","LiquidAI/lfm2.5-2.6b:latest")', pathlib.Path(controller.__file__).read_text(encoding="utf-8"))
-        self.assertIn('MAIN_THINK=os.getenv("MLOGLY_MAIN_THINK","false")', pathlib.Path(controller.__file__).read_text(encoding="utf-8"))
-        self.assertNotIn("planner_future", source)
-        self.assertNotIn("planner_executor", source)
-        allowed = controller.OUTPUT_SCHEMA["properties"]["actions"]["items"]["properties"]["op"]["enum"]
-        self.assertNotIn("worker.register", allowed)
-        self.assertIn("chat.send", allowed)
+        self.assertIn("run_build_agent", source)
+        self.assertIn("AGENT_API_RESULT source=build target=planner", source)
+        self.assertIn("chat_thread_handoff_to_planner(incoming)", source)
+        self.assertIn("PLANNER_BUILD_HANDOFF_QUEUED", source)
+        self.assertIn('CHAT_MODEL=MODEL', pathlib.Path(controller.__file__).read_text(encoding="utf-8"))
+        self.assertIn('PLANNER_THINK=os.getenv("MLOGLY_PLANNER_THINK","true")', pathlib.Path(controller.__file__).read_text(encoding="utf-8"))
+        self.assertIn("agent.handoff", controller.PLANNER_SYSTEM)
+        self.assertIn("CHAT API:", controller.CHAT_SYSTEM)
+        self.assertIn("BUILD API operations:", controller.BUILD_SYSTEM)
         self.assertNotIn("Принял сообщение", controller.SYSTEM + source)
+
     def test_identical_read_only_query_is_suppressed_without_new_input(self):
         action = {"op": "world.query.blocksInRect", "payload": {"start": {"x": 10, "y": 20}, "end": {"x": 15, "y": 25}}}
         self.assertEqual(controller.suppress_repeated_read_only_action([action], [action]), [action])
@@ -1738,15 +1742,14 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertNotIn('recent_gameplay_chat=gameplay_chat_context(memory,main_chat_pending[:1],8)', source)
         self.assertIn('latest_gameplay_message=current_gameplay_message(memory,main_chat_pending)', source)
         self.assertIn('active_goal_text=current_player_request if main_chat_pending else previous_active_goal_text', source)
-        self.assertIn('AUTHORITATIVE NEW PLAYER MESSAGE:', source)
-        self.assertNotIn('Previous active goal (context only):', source)
-        self.assertIn('if inference_future is None and world_ready and should_infer:', source)
-        self.assertNotIn('if inference_future is None and chat_future is None and world_ready and should_infer:', source)
-        self.assertNotIn('if inference_future is None and chat_future is None and (state_refresh_requested', source)
+        self.assertIn("AUTHORITATIVE NEW PLAYER MESSAGE:", source)
+        self.assertNotIn("Previous active goal (context only):", source)
+        self.assertIn("if inference_future is None and build_future is None and world_ready and should_infer:", source)
+        self.assertNotIn("if inference_future is None and chat_future is None and world_ready and should_infer:", source)
         self.assertIn('memory["pendingEvents"]=[]', source)
         self.assertNotIn('"chatHistory":recent_gameplay_chat[-8:]', source)
 
-    def test_inference_uses_cpu_for_chat_and_gpu_for_gameplay(self):
+    def test_inference_uses_one_gpu_model_with_role_specific_thinking(self):
         captured = []
         class FakeResponse:
             def __init__(self, value): self.value = value
@@ -1754,27 +1757,25 @@ class ControllerReliabilityTests(unittest.TestCase):
             def __exit__(self, *args): return False
             def read(self): return json.dumps(self.value).encode()
         def fake_urlopen(request, timeout):
-            payload = json.loads(request.data.decode())
-            captured.append(payload)
-            if payload["model"].startswith("LiquidAI/"):
-                content = "67 × 67 = 4489"
-            else:
-                content = json.dumps({"memory": "ok", "actions": [], "workerReports": []})
-            return FakeResponse({"message": {"content": content}})
-        with patch.object(controller.urllib.request, "urlopen", side_effect=fake_urlopen), patch.object(controller, "log"), patch.object(controller, "remember_model_session"):
-            chat = controller.infer({"chatMode": "conversation", "modelChannel": "conversation"}, "chat system", 128, False, "LiquidAI/lfm2.5-2.6b:latest")
-            game = controller.infer({"chatMode": "gameplay"}, "game system", 384, False, "lfm2.5:latest")
-        self.assertEqual(captured[0]["model"], "LiquidAI/lfm2.5-2.6b:latest")
-        self.assertEqual(captured[0]["options"]["num_gpu"], 0)
-        self.assertEqual(captured[0]["options"]["num_thread"], 4)
-        self.assertNotIn("format", captured[0])
-        self.assertEqual(chat["actions"], [{"op": "chat.send", "payload": {"message": "67 × 67 = 4489"}}])
-        self.assertEqual(captured[1]["model"], "lfm2.5:latest")
-        self.assertEqual(captured[1]["options"]["num_gpu"], 999)
-        self.assertIn("format", captured[1])
-        self.assertEqual(game["actions"], [])
-        self.assertFalse(captured[0]["think"])
-        self.assertFalse(captured[1]["think"])
+            payload = json.loads(request.data.decode()); captured.append(payload)
+            content = "67 × 67 = 4489" if payload["model"] == controller.MODEL and "chat" in payload["messages"][0]["content"].lower() else json.dumps({"memory":"ok","actions":[],"workerReports":[]})
+            return FakeResponse({"message":{"content":content}})
+        with patch.object(controller.urllib.request,"urlopen",side_effect=fake_urlopen), patch.object(controller,"log"), patch.object(controller,"remember_model_session"):
+            chat=controller.infer({"agentRole":"chat","chatMode":"conversation","modelChannel":"conversation"}, "chat system",128,False,controller.MODEL)
+            planner=controller.infer({"agentRole":"planner","chatMode":"gameplay","modelChannel":"planner"}, "planner system",384,True,controller.MODEL)
+            builder=controller.infer({"agentRole":"build","chatMode":"build","modelChannel":"build"}, "build system",384,False,controller.MODEL)
+        self.assertEqual([x["model"] for x in captured],[controller.MODEL]*3)
+        self.assertTrue(all(x["options"]["num_gpu"]==999 and x["options"]["num_thread"]==1 for x in captured))
+        self.assertNotIn("format",captured[0])
+        self.assertEqual(captured[0]["options"]["num_ctx"],controller.CHAT_NUM_CTX)
+        self.assertEqual(captured[1]["options"]["num_ctx"],controller.MODEL_NUM_CTX)
+        self.assertEqual(captured[2]["options"]["num_ctx"],controller.BUILD_NUM_CTX)
+        self.assertEqual(captured[0]["think"],False)
+        self.assertEqual(captured[1]["think"],controller.PLANNER_THINK)
+        self.assertEqual(captured[2]["think"],controller.BUILD_THINK)
+        self.assertEqual(chat["actions"],[{"op":"chat.send","payload":{"message":"67 × 67 = 4489"}}])
+        self.assertIn("format",captured[1]); self.assertIn("format",captured[2])
+        self.assertEqual(planner["actions"],[]); self.assertEqual(builder["actions"],[])
 
     def test_chat_greeting_is_sent_only_once_per_persisted_session(self):
         memory = {}
@@ -1861,7 +1862,7 @@ class ControllerReliabilityTests(unittest.TestCase):
         )
         self.assertGreater(len(split), 1)
         colors = [row[1:row.index("]")] for row in split]
-        self.assertGreater(len(set(colors)), 1)
+        self.assertEqual(len(set(colors)), 1)
         self.assertTrue(all(len(color) == 7 and color.startswith("#") for color in colors))
         self.assertEqual(controller.chat_reply_color("Pinky"), pinky_color)
         self.assertNotEqual(controller.chat_reply_color("Pinky"), controller.chat_reply_color("Alice"))
@@ -1902,7 +1903,7 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertNotIn("reply:", sent_messages[0])
         self.assertNotIn("»[]" + chr(10)*2, sent_messages[0])
         colors = [message[1:message.index("]")] for message in sent_messages]
-        self.assertGreater(len(set(colors)), 1)
+        self.assertEqual(len(set(colors)), 1)
         self.assertEqual(state["sent"], len(sent_messages))
 
     def test_chat_stream_without_incoming_message_starts_without_reply_prefix(self):
@@ -1981,16 +1982,17 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(controller.plain_chat_response_actions("<think>private reasoning</think>{}", "Проверяю состояние."), [{"op": "chat.send", "payload": {"message": "Проверяю состояние."}}])
 
     def test_model_lane_defaults_reduce_main_reasoning_latency(self):
-        source = pathlib.Path(controller.__file__).read_text(encoding="utf-8")
-        self.assertIn('MAIN_THINK=os.getenv("MLOGLY_MAIN_THINK","false")', source)
-        launcher = (pathlib.Path(controller.__file__).resolve().parents[1] / "scripts" / "mlogly-ai-controller").read_text(encoding="utf-8")
-        self.assertIn('MLOGLY_CHAT_MODEL="${MLOGLY_CHAT_MODEL:-LiquidAI/lfm2.5-2.6b:latest}"', launcher)
-        self.assertIn('MLOGLY_MAIN_THINK="false"', launcher)
-        self.assertIn('MLOGLY_MAIN_NUM_PREDICT="${MLOGLY_MAIN_NUM_PREDICT:-384}"', launcher)
-        self.assertIn('MLOGLY_MAIN_NUM_PREDICT","384"', source)
-        self.assertIn('CHAT_MODEL=os.getenv("MLOGLY_CHAT_MODEL","LiquidAI/lfm2.5-2.6b:latest")', source)
-        self.assertIn('MODEL_NUM_CTX=max(1024,int(os.getenv("MLOGLY_NUM_CTX","2048")))', source)
-        self.assertIn('CHAT_NUM_CTX=max(512,int(os.getenv("MLOGLY_CHAT_NUM_CTX","4096")))', source)
+        source=pathlib.Path(controller.__file__).read_text(encoding="utf-8")
+        launcher=(pathlib.Path(controller.__file__).resolve().parents[1]/"scripts"/"mlogly-ai-controller").read_text(encoding="utf-8")
+        self.assertIn('PLANNER_THINK=os.getenv("MLOGLY_PLANNER_THINK","true")',source)
+        self.assertIn('BUILD_THINK=os.getenv("MLOGLY_BUILD_THINK","true")',source)
+        self.assertIn('CHAT_MODEL=MODEL',source)
+        self.assertIn('MLOGLY_CHAT_MODEL="$MLOGLY_MODEL"',launcher)
+        self.assertIn('MLOGLY_PLANNER_THINK=',launcher)
+        self.assertIn('MLOGLY_BUILD_THINK=',launcher)
+        self.assertIn('MLOGLY_MAIN_NUM_PREDICT=',launcher)
+        self.assertIn('CHAT_NUM_CTX=max(512,int(os.getenv("MLOGLY_CHAT_NUM_CTX","2048")))',source)
+        self.assertIn('BUILD_NUM_CTX=max(1024,int(os.getenv("MLOGLY_BUILD_NUM_CTX","2048")))',source)
 
     def test_controller_start_clears_stale_stop_marker(self):
         launcher = (pathlib.Path(controller.__file__).resolve().parents[1] / "scripts" / "mlogly-ai-controller").read_text(encoding="utf-8")
@@ -2124,14 +2126,15 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertFalse(memory["activeUserGoalReplayPending"])
         self.assertEqual(memory["activeUserGoalRetryAttempts"], 0)
 
-    def test_chat_model_defaults_to_separate_cpu_runner(self):
-        source = pathlib.Path(controller.__file__).read_text(encoding="utf-8")
-        self.assertIn("one or two short sentences", source)
-        self.assertIn("do not turn them into tutorials, lists, examples, or unsolicited instructions", source)
-        launcher = (pathlib.Path(controller.__file__).resolve().parents[1] / "scripts" / "mlogly-ai-controller").read_text(encoding="utf-8")
-        self.assertIn('CHAT_MODEL=os.getenv("MLOGLY_CHAT_MODEL","LiquidAI/lfm2.5-2.6b:latest")', source)
-        self.assertIn('MLOGLY_CHAT_MODEL="${MLOGLY_CHAT_MODEL:-LiquidAI/lfm2.5-2.6b:latest}"', launcher)
-        self.assertIn('"num_gpu":0 if chat_lane else 999', source)
+    def test_chat_model_defaults_to_shared_gpu_runner(self):
+        source=pathlib.Path(controller.__file__).read_text(encoding="utf-8")
+        launcher=(pathlib.Path(controller.__file__).resolve().parents[1]/"scripts"/"mlogly-ai-controller").read_text(encoding="utf-8")
+        self.assertIn("one or two short sentences",source)
+        self.assertIn("do not turn them into tutorials, lists, examples, or unsolicited instructions",source)
+        self.assertIn("CHAT_MODEL=MODEL",source)
+        self.assertIn('MLOGLY_CHAT_MODEL="$MLOGLY_MODEL"',launcher)
+        self.assertIn('"num_gpu":999',source)
+        self.assertNotIn("LiquidAI/lfm2.5-2.6b",source+launcher)
 
     def test_model_system_includes_exact_payload_contracts(self):
         source = pathlib.Path(controller.__file__).read_text(encoding="utf-8")
@@ -2159,9 +2162,10 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(place, {})
 
     def test_chat_inference_uses_short_generation_budget(self):
-        import inspect
-        source = pathlib.Path(controller.__file__).read_text(encoding="utf-8")
-        self.assertIn("chat_executor.submit(infer,chat_context,CHAT_SYSTEM,192,CHAT_THINK,CHAT_MODEL)", source)
+        source=pathlib.Path(controller.__file__).read_text(encoding="utf-8")
+        self.assertIn("chat_future=chat_executor.submit(infer,chat_context,CHAT_SYSTEM,192,CHAT_THINK,MODEL)",source)
+        self.assertIn('chat_context["agentRole"]="chat"',source)
+        self.assertIn('chat_context["modelChannel"]="conversation"',source)
 
     def test_chat_messages_from_local_agent_are_not_queued_as_incoming(self):
         memory = {}
@@ -2304,10 +2308,16 @@ class ControllerReliabilityTests(unittest.TestCase):
         self.assertEqual(plain[0]["payload"]["message"], normalized["message"])
 
     def test_chat_prompts_request_mindustry_colors_emoji_and_no_markdown(self):
-        self.assertIn("[cyan]", controller.CHAT_SYSTEM)
-        self.assertIn(":(smile)", controller.CHAT_SYSTEM)
-        self.assertIn("NEVER use Markdown", controller.CHAT_SYSTEM)
-        self.assertIn("plain text only", controller.SYSTEM)
+        self.assertIn("[cyan]",controller.CHAT_SYSTEM)
+        self.assertIn(":(smile)",controller.CHAT_SYSTEM)
+        self.assertIn("NEVER use Markdown",controller.CHAT_SYSTEM)
+        self.assertIn("plain text only",controller.CHAT_SYSTEM)
+        self.assertNotIn("chat.send",controller.PLANNER_API)
+        self.assertNotIn("build.queue.add",controller.PLANNER_API)
+        self.assertIn("chat.send",controller.CHAT_API)
+        self.assertIn("build.queue.add",controller.BUILD_API)
+        self.assertNotIn("plan.restore",controller.PLANNER_API)
+        self.assertIn("plan.restore",controller.BUILD_API)
 
     def test_worker_success_report_requires_verified_readback(self):
         calls = []
@@ -2440,6 +2450,156 @@ class ControllerReliabilityTests(unittest.TestCase):
                 "recentScans": [{"oreSamples": {"lead": [{"x": 363, "y": 469, "block": "air", "oreItem": "lead", "teamId": -1}]}}],
             })
         self.assertEqual(candidate, {"x": 363, "y": 469, "type": "mechanical-drill", "ore": "lead"})
+
+
+    def test_agent_handoff_routes_only_allowed_roles_and_build_context_has_no_chat_history(self):
+        incoming=controller.agent_api_handoff("chat","planner","построй два генератора",{"messageId":"m-1"})
+        self.assertEqual(incoming["source"],"chat")
+        self.assertEqual(incoming["target"],"planner")
+        with self.assertRaises(ValueError):
+            controller.agent_api_handoff("planner","chat","reply")
+        planner_context={
+            "goal":"построй два генератора",
+            "chat":[{"textPlain":"построй два генератора"},{"textPlain":"ещё старый чат"}],
+            "players":{"players":[{"id":7,"name":"Mali - AI Agent"}]},
+            "resources":{"copper":100},
+            "taskAnchor":{"x":20,"y":30,"radius":20},
+        }
+        queued=controller.agent_api_handoff("planner","build","построй два генератора",{"block":"combustion-generator"})
+        handoff=controller.take_build_handoffs(
+            [{"op":"agent.handoff","payload":{"target":"build","intent":queued["intent"],"data":queued["payload"]}}],
+            planner_context,{"activeUserGoal":{"text":"построй два генератора"}}
+        )
+        remaining,jobs=handoff
+        self.assertEqual(remaining,[])
+        self.assertEqual(len(jobs),1)
+        self.assertEqual(jobs[0]["target"],"build")
+        self.assertEqual(jobs[0]["context"]["chat"],[])
+        self.assertNotIn("построй два генератора",json.dumps(jobs[0]["context"].get("chat",[]),ensure_ascii=False))
+        self.assertEqual(jobs[0]["context"]["agentHandoff"]["payload"],{"block":"combustion-generator"})
+        self.assertEqual(jobs[0]["context"]["taskAnchor"],{"x":20,"y":30,"radius":20})
+        self.assertEqual(jobs[0]["context"]["agentPlayer"]["id"],7)
+        self.assertIsInstance(jobs[0]["context"]["players"],dict)
+        self.assertEqual(jobs[0]["context"]["players"]["players"][0]["id"],7)
+        compact=controller.compact_inference_context(jobs[0]["context"])
+        self.assertEqual(compact["agentRole"],"build")
+        self.assertEqual(compact["agentPlayer"]["id"],7)
+        self.assertIn("resources",compact)
+        self.assertEqual(compact["chat"],[])
+        action_result=controller.compact_action_result({"op":"resources.core","status":"ok","response":{"items":{"copper":123}}})
+        self.assertIn("copper",json.dumps(action_result,ensure_ascii=False))
+
+    def test_execute_actions_enforces_thread_allowlist_before_any_api_dispatch(self):
+        calls=[]
+        action={"op":"build.queue.add","payload":{"plans":[{"x":1,"y":2,"type":"duo"}]}}
+        with patch.object(controller,"tty",side_effect=lambda rows,**kwargs: calls.append(rows) or []),patch.object(controller,"log"):
+            result=controller.execute_actions([action],"planner-thread",allow_build=True,allowed_operations=controller.PLANNER_EXECUTABLE_API)
+        self.assertEqual(result[0]["status"],"error")
+        self.assertEqual(result[0]["error"]["code"],"AGENT_API_SCOPE_DENIED")
+        self.assertFalse(result[0]["dispatched"])
+        self.assertEqual(calls,[])
+
+    def test_planner_read_api_actions_are_not_mistaken_for_empty_gameplay_turns(self):
+        self.assertTrue(controller.planner_has_allowed_action([
+            {"op":"world.query.teamBlocks","payload":{}},
+            {"op":"resources.core","payload":{}},
+            {"op":"build.queue.list","payload":{}},
+        ]))
+        self.assertTrue(controller.planner_has_allowed_action([
+            {"op":"plan.list","payload":{}},
+        ]))
+        self.assertFalse(controller.planner_has_allowed_action([]))
+        self.assertFalse(controller.planner_has_allowed_action([
+            {"op":"build.queue.add","payload":{"plans":[]}},
+            {"op":"chat.send","payload":{"message":"hi"}},
+            {"op":"unknown.operation","payload":{}},
+        ]))
+
+    def test_role_prompts_and_output_schemas_are_independent(self):
+        self.assertIsNot(controller.OUTPUT_SCHEMA,controller.BUILD_OUTPUT_SCHEMA)
+        self.assertIn("You do NOT place blocks",controller.PLANNER_SYSTEM)
+        self.assertNotIn("world.query.teamBlocks",controller.PLANNER_SYSTEM)
+        self.assertIn("world.query.teamBlocks",controller.BUILD_SYSTEM)
+        self.assertIn("world.query.teamBlocks: {teamId:int,limit?:1..50}",controller.BUILD_SYSTEM)
+        self.assertIn("Builder owns every live-world scan",controller.PLANNER_SYSTEM)
+        self.assertIn("construction",controller.BUILD_SYSTEM)
+        self.assertIn("plan.restore",controller.BUILD_SYSTEM)
+        self.assertIn("only when the requester asked to restore that plan",controller.BUILD_SYSTEM)
+        self.assertIn("plain text only",controller.CHAT_SYSTEM)
+        self.assertEqual(set(controller.CHAT_API),{"chat.send","agent.handoff"})
+        routed=controller.chat_thread_handoff_to_planner({"id":"m-2","playerId":7,"playerNamePlain":"Pinky","textPlain":"поставь турель"})
+        self.assertEqual(routed["target"],"planner")
+        self.assertEqual(routed["intent"],"поставь турель")
+        self.assertEqual(routed["payload"]["messageId"],"m-2")
+        self.assertIn("agent.handoff",controller.PLANNER_API)
+        self.assertNotIn("agent.handoff",controller.PLANNER_EXECUTABLE_API)
+        self.assertIn("build.queue.add",controller.BUILD_API)
+        self.assertIn("plan.restore",controller.BUILD_API)
+        self.assertNotIn("plan.save",controller.BUILD_API)
+        self.assertNotIn("plan.restore",controller.PLANNER_API)
+
+
+    def test_builder_recovers_from_invalid_read_payload_before_returning_to_planner(self):
+        job={"requestId":"job-retry","intent":"построй генератор","context":{
+            "agentRole":"build","modelChannel":"build","chatMode":"build","chat":[],
+            "goal":"BUILD TASK: construction task: построй генератор",
+            "players":{"players":[{"id":7,"name":"Mali - AI Agent"}]}}}
+        inference_calls=[]
+        responses=[
+            {"memory":"query invalid","actions":[{"op":"world.query.blocksInRadius","payload":{"x":10,"y":10,"radius":10,"limit":100}}]},
+            {"memory":"correct query without unsupported limit","actions":[{"op":"world.query.blocksInRadius","payload":{"x":10,"y":10,"radius":10}}]},
+            {"memory":"place after scan","actions":[{"op":"build.queue.add","payload":{"plans":[{"x":10,"y":10,"type":"combustion-generator"}]}}]},
+        ]
+        execute_calls=[]
+        def fake_infer(context,system,*args):
+            inference_calls.append((context,system))
+            return responses[len(inference_calls)-1]
+        def fake_execute(actions,label,**kwargs):
+            execute_calls.append(actions)
+            if actions[0]["op"]=="world.query.blocksInRadius" and "limit" in actions[0]["payload"]:
+                return [{"op":actions[0]["op"],"status":"error","error":{"code":"INVALID_PAYLOAD","message":"limit is not allowed"}}]
+            if actions[0]["op"]=="world.query.blocksInRadius":
+                return [{"op":actions[0]["op"],"status":"ok","response":{"blocks":[{"x":10,"y":10,"type":"air"}]}}]
+            return [{"op":actions[0]["op"],"status":"ok","verified":True,"response":{"accepted":1}}]
+        with patch.object(controller,"infer",side_effect=fake_infer),patch.object(controller,"execute_actions",side_effect=fake_execute),patch.object(controller,"is_agent_player",return_value=True),patch.object(controller,"reject_unrequested_plan_restore_actions",side_effect=lambda a,*args:a),patch.object(controller,"reject_malformed_build_queue_actions",side_effect=lambda a,*args:a),patch.object(controller,"reject_goal_misaligned_builds",side_effect=lambda a,*args:a),patch.object(controller,"reject_goal_misaligned_actions",side_effect=lambda a,*args:a),patch.object(controller,"reject_out_of_bounds_actions",side_effect=lambda a,*args:a),patch.object(controller,"log"):
+            result=controller.run_build_agent(job,{})
+        self.assertEqual(len(inference_calls),3)
+        self.assertIn("INVALID_PAYLOAD",json.dumps(inference_calls[1][0]["actionErrors"],ensure_ascii=False))
+        self.assertNotIn("limit",json.dumps(inference_calls[1][0]["goal"]))
+        self.assertTrue(result["verified"])
+        self.assertEqual([x[0]["op"] for x in execute_calls],["world.query.blocksInRadius","world.query.blocksInRadius","build.queue.add"])
+
+    def test_build_thread_runs_read_query_then_mutation_and_returns_result_to_planner(self):
+        job={"requestId":"job-1","intent":"построй генератор","context":{
+            "agentRole":"build","modelChannel":"build","chatMode":"build","chat":[],
+            "goal":"BUILD TASK: construction task: построй генератор",
+            "players":{"players":[{"id":7,"name":"Mali - AI Agent"}]},
+            "resources":{"items":{"copper":500}}}}
+        inference_calls=[]
+        responses=[
+            {"memory":"query first","actions":[{"op":"world.query.blocksInRadius","payload":{"x":10,"y":10,"radius":8}}]},
+            {"memory":"place after scan","actions":[{"op":"build.queue.add","payload":{"plans":[{"x":10,"y":10,"type":"combustion-generator"}]}}]},
+        ]
+        execute_calls=[]
+        def fake_infer(context,system,*args):
+            inference_calls.append((context,system))
+            return responses[len(inference_calls)-1]
+        def fake_execute(actions,label,**kwargs):
+            execute_calls.append((actions,label,kwargs))
+            if actions[0]["op"]=="world.query.blocksInRadius":
+                return [{"op":actions[0]["op"],"status":"ok","response":{"blocks":[{"x":10,"y":10,"type":"air"}]},"scan":{"blocks":[{"x":10,"y":10,"type":"air"}]}}]
+            return [{"op":actions[0]["op"],"status":"ok","verified":True,"response":{"accepted":1}}]
+        with patch.object(controller,"infer",side_effect=fake_infer),patch.object(controller,"execute_actions",side_effect=fake_execute),patch.object(controller,"is_agent_player",return_value=True),patch.object(controller,"reject_malformed_build_queue_actions",side_effect=lambda a,*args:a),patch.object(controller,"reject_goal_misaligned_builds",side_effect=lambda a,*args:a),patch.object(controller,"reject_goal_misaligned_actions",side_effect=lambda a,*args:a),patch.object(controller,"reject_out_of_bounds_actions",side_effect=lambda a,*args:a),patch.object(controller,"log"):
+            result=controller.run_build_agent(job,{"activeUserGoal":{"text":"построй генератор"}})
+        self.assertEqual(len(inference_calls),2)
+        self.assertTrue(all(call[0]["agentRole"]=="build" and call[0]["chat"]==[] for call in inference_calls))
+        self.assertEqual(inference_calls[0][1],controller.BUILD_SYSTEM)
+        self.assertIn("blocks",json.dumps(inference_calls[1][0]["memory"]["lastActionResults"],ensure_ascii=False))
+        self.assertEqual([call[0][0]["op"] for call in execute_calls],["world.query.blocksInRadius","build.queue.add"])
+        self.assertTrue(all(call[2]["allowed_operations"]==controller.BUILD_API for call in execute_calls))
+        self.assertTrue(result["verified"])
+        self.assertEqual(result["requestId"],"job-1")
+        self.assertEqual(result["results"][-1]["op"],"build.queue.add")
 
 
 if __name__ == "__main__":
