@@ -4,15 +4,11 @@ set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 MINDUSTRY_BIN="${MINDUSTRY_BIN:-$HOME/.local/bin/mindustry}"
 DATA_HOME="${MINDUSTRY_DATA_HOME:-$HOME/.local/share}"
-SERVER="${1:-${MLOGLY_SERVER:-31.76.108.228:6001}}"
+SERVER="${1:-${MLOGLY_SERVER:-}}"
 UNIT="mlogly-mindustry"
 API="http://127.0.0.1:8769"
 TOKEN_FILE="$DATA_HOME/Mindustry/mods/mlogly-agent/agent.token"
 
-if [[ ! "$SERVER" =~ ^[A-Za-z0-9._:-]+$ ]]; then
-    echo "Invalid server address: $SERVER" >&2
-    exit 2
-fi
 if [[ ! -x "$MINDUSTRY_BIN" ]]; then
     echo "Mindustry executable not found: $MINDUSTRY_BIN" >&2
     exit 2
@@ -72,6 +68,24 @@ if [[ ! -s "$TOKEN_FILE" ]] || ! curl --silent --fail --max-time 2 \
 fi
 
 TOKEN="$(<"$TOKEN_FILE")"
+# The mod may have already reconnected to its persisted target during startup.
+# Prefer that target; do not override it with an unrelated hard-coded default.
+RECONNECT_STATUS="$(agent-tty --no-auto-since servers.reconnectStatus 2>/dev/null || true)"
+SAVED_TARGET="$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("target") or "")' <<<"$RECONNECT_STATUS" 2>/dev/null || true)"
+CONNECTED="$(python3 -c 'import json,sys; print("true" if json.load(sys.stdin).get("connected") else "false")' <<<"$RECONNECT_STATUS" 2>/dev/null || echo false)"
+if [[ -z "$SERVER" ]]; then SERVER="$SAVED_TARGET"; fi
+if [[ -z "$SERVER" ]]; then
+    echo "Mindustry started and Agent API is healthy, but no saved server target exists. Set one with /mlogly-server host[:port]." >&2
+    exit 1
+fi
+if [[ ! "$SERVER" =~ ^[A-Za-z0-9._:-]+$ ]]; then
+    echo "Invalid server address: $SERVER" >&2
+    exit 2
+fi
+if [[ "$CONNECTED" == "true" && "$SERVER" == "$SAVED_TARGET" ]]; then
+    echo "Mindustry started; Agent API healthy; already connected to saved target: $SERVER"
+    exit 0
+fi
 REQUEST_ID="restart-$(date +%s)-$$"
 BODY="$(printf '{"apiVersion":"1.0","requestId":"%s","op":"servers.join","payload":{"id":"%s"},"meta":{"idempotencyKey":"%s"}}' "$REQUEST_ID" "$SERVER" "$REQUEST_ID")"
 RESPONSE="$(curl --silent --show-error --fail --max-time 10 \
