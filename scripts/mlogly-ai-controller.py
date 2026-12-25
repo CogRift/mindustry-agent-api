@@ -3,21 +3,36 @@
 import json, os, pathlib, subprocess, time, threading, urllib.request, urllib.error, uuid, sys, re, difflib, concurrent.futures, math, secrets, hashlib, colorsys
 ROOT=pathlib.Path.home()/".local/share/Mindustry/mods/mlogly-agent"
 LOG=ROOT/"ai-controller.log"; TRACE_FILE=ROOT/"ai-agent-trace.jsonl"; MODEL_SESSIONS_FILE=ROOT/"model-chat-sessions.json"; MODEL_SESSIONS_LOCK=threading.RLock(); MODEL_SESSIONS={}; STOP=ROOT/"ai-controller.stop"; PID=ROOT/"ai-controller.pid"; MEMORY_FILE=ROOT/"ai-memory.json"; SNAPSHOT_FILE=ROOT/"snapshot-cursor.json"; FEEDBACK_FILE=ROOT/"action-feedback.json"; FEEDBACK_LOCK=threading.RLock()
-MODEL=os.getenv("MLOGLY_MODEL","lfm2.5:latest"); CHAT_MODEL=os.getenv("MLOGLY_CHAT_MODEL","LiquidAI/lfm2.5-2.6b:latest"); MAIN_THINK=os.getenv("MLOGLY_MAIN_THINK","false").casefold() not in ("0","false","no","off"); CHAT_THINK=False; OLLAMA=os.getenv("OLLAMA_HOST","http://127.0.0.1:11435")
+MODEL=os.getenv("MLOGLY_MODEL","lfm2.5:latest"); CHAT_MODEL=MODEL
+MAIN_THINK=os.getenv("MLOGLY_MAIN_THINK","false").casefold() not in ("0","false","no","off")
+PLANNER_THINK=os.getenv("MLOGLY_PLANNER_THINK","true").casefold() not in ("0","false","no","off")
+BUILD_THINK=os.getenv("MLOGLY_BUILD_THINK","true").casefold() not in ("0","false","no","off")
+CHAT_THINK=False; OLLAMA=os.getenv("OLLAMA_HOST","http://127.0.0.1:11435")
 WORKERS_ENABLED=False  # Gameplay is a single direct-action loop; worker task orchestration is disabled.
 MAIN_NUM_PREDICT=max(256,int(os.getenv("MLOGLY_MAIN_NUM_PREDICT","384")))  # Keep enough output budget for concise reasoning and one action JSON.
 MODEL_NUM_CTX=max(1024,int(os.getenv("MLOGLY_NUM_CTX","2048")))
-CHAT_NUM_CTX=max(512,int(os.getenv("MLOGLY_CHAT_NUM_CTX","4096")))
+CHAT_NUM_CTX=max(512,int(os.getenv("MLOGLY_CHAT_NUM_CTX","2048")))
+BUILD_NUM_CTX=max(1024,int(os.getenv("MLOGLY_BUILD_NUM_CTX","2048")))
 MAIN_CONTEXT_CHARS=max(1800,int(os.getenv("MLOGLY_CONTEXT_CHARS","2400")))
 CHAT_CONTEXT_CHARS=max(1600,int(os.getenv("MLOGLY_CHAT_CONTEXT_CHARS","2000")))
+BUILD_CONTEXT_CHARS=max(1800,int(os.getenv("MLOGLY_BUILD_CONTEXT_CHARS","3200")))
 WORKER_CAPABILITIES={"fast-command":"one-shot command selected by Main", "surge-production":"deterministic common-ore production", "explore":"player exploration movement", "defense-perimeter":"player defense patrol"}
 WORKER_LANES={"fast-command":"world-mutation", "surge-production":"world-mutation", "explore":"world-mutation", "defense-perimeter":"world-mutation"}
 OPS=pathlib.Path("/tmp/ops.txt"); SUMMARY_SECONDS=5; SNAPSHOT_SECONDS=3600; IDLE_MAINTENANCE_INTERVAL=60.0; API_MIN_INTERVAL=0.0; LAST_API_CALL=0.0; API_LOCK=threading.RLock(); OPERATION_HELP_CACHE={}
 AGENT_PLAYER_NAME=os.getenv("MLOGLY_AGENT_PLAYER_NAME","AI Agent")
-ALLOWED={"game.fillArea","game.autodrill","game.powerRoute","game.conveyorRoute","game.schematicSearch","game.schematicPlace","game.undo","game.redo","unit.list","unit.getState","unit.command","unit.control","unit.controlMultiple","player.possess","player.unpossess","player.moveTo","build.queue.add","world.edit.destroy","world.edit.select","world.edit.selectionCopy","world.edit.selectionSaveToSchematic","world.edit.selectionDelete","world.edit.commit","build.queue.list","build.queue.status","build.queue.remove","build.queue.clear","resources.core","resources.all","player.list","world.info","world.query.tile","world.query.blocksInRadius","world.query.radar","world.query.teamBlocks","world.query.blocksInRadiusNext","world.query.blocksInRect","world.query.worldSnapshot","world.query.links","worker.register","worker.pause","worker.resume","worker.stop","worker.remove","worker.report","worker.list","plan.list","plan.get","plan.save","plan.delete","plan.restore","plan.pause","plan.resume","plan.activate","chat.send"}
+ALLOWED={"game.fillArea","game.autodrill","game.powerRoute","game.conveyorRoute","game.schematicSearch","game.schematicPlace","game.undo","game.redo","unit.list","unit.getState","unit.command","unit.control","unit.controlMultiple","player.possess","player.unpossess","player.moveTo","build.queue.add","world.edit.destroy","world.edit.select","world.edit.selectionCopy","world.edit.selectionSaveToSchematic","world.edit.selectionDelete","world.edit.commit","build.queue.list","build.queue.status","build.queue.remove","build.queue.clear","resources.core","resources.all","player.list","world.info","world.query.tile","world.query.blocksInRadius","world.query.radar","world.query.teamBlocks","world.query.blocksInRadiusNext","world.query.blocksInRect","world.query.worldSnapshot","world.query.links","worker.register","worker.pause","worker.resume","worker.stop","worker.remove","worker.report","worker.list","plan.list","plan.get","plan.save","plan.delete","plan.pause","plan.resume","plan.activate","chat.send"} | {"plan.restore"}
 MODEL_ALLOWED=ALLOWED-{'worker.list','worker.pause','worker.register','worker.remove','worker.report','worker.resume','worker.stop'}
 FAST_WORKER_DELEGATED_OPS={"build.queue.add","game.fillArea","game.autodrill","game.powerRoute","game.conveyorRoute","game.schematicSearch","game.schematicPlace","game.undo","game.redo","build.queue.remove","build.queue.clear","player.moveTo"}
 READ_ONLY_OPERATIONS={"game.schematicSearch","world.edit.selectionCopy","world.edit.selectionSaveToSchematic","world.info","world.query.tile","world.query.blocksInRadius","world.query.radar","world.query.teamBlocks","world.query.blocksInRadiusNext","world.query.blocksInRect","world.query.worldSnapshot","world.query.links","unit.list","unit.getState","player.list","resources.core","resources.all","build.queue.list","build.queue.status","plan.list","plan.get"}
+# Role-scoped API sets. agent.handoff is a controller-internal bridge, never a mod API operation.
+CHAT_API={"chat.send","agent.handoff"}
+# Planner sees strategic metadata only. Every tile/block/radar/world scan belongs to Builder.
+PLANNER_API={"resources.core","resources.all","player.list","unit.list","unit.getState","world.info",
+ "build.queue.list","build.queue.status","plan.list","plan.get","plan.save","plan.delete",
+ "plan.pause","plan.resume","plan.activate","agent.handoff"}
+PLANNER_EXECUTABLE_API=PLANNER_API-{"agent.handoff"}
+BUILD_API=(ALLOWED-{"worker.register","worker.pause","worker.resume","worker.stop","worker.remove","worker.report","worker.list","plan.list","plan.get","plan.save","plan.delete","plan.pause","plan.resume","plan.activate","chat.send"}) | {"plan.restore"}
+MODEL_ALLOWED=PLANNER_API
 SCAN_BUDGET_WINDOW=60.0; SCAN_BUDGET_RATIO=0.30; SCAN_DURATION_SAMPLES=[]; SCAN_BUDGET_LOCK=threading.RLock(); ACTIVE_POSSESSIONS={}
 CHAT_SEEN={}
 CHAT_REPLY_SEEN={}
@@ -27,28 +42,45 @@ CHAT_ID_DEDUPE_WINDOW=1800.0
 MINDUSTRY_CHAT_MAX_UNITS=150
 MINDUSTRY_CHAT_CHUNK_DELAY_SECONDS=1.1
 WORLD_WIDTH=0; WORLD_HEIGHT=0
-SYSTEM='''Mindustry agent. Act on the user's latest request and current live game state. You have access to every operation listed in the API contract. Choose the operations, sequence, and amount of work needed to complete the request. Do not silently omit, rewrite, delay, or suppress a valid requested action. Use live API results as evidence; report actual errors and continue with another valid approach when possible. Keep the user informed with concise Russian responses when appropriate. For every chat.send message, write plain text only: never use Markdown syntax (bold, italic, headings, fenced/inline code, blockquotes, Markdown links, or Markdown list markers). Mindustry colors must be written as literal bracketed English color names or hex RGB: [sky], [gold], [scarlet], [cyan], [#RRGGBB], etc.; reset with [] after the colored segment. Emoji must use the exact shortcode syntax with an English ASCII name only: :(smile), :(wave), :(heart). Never transliterate or translate color names or emoji names into Russian. Preserve these codes literally.'''
-
-WORKER_SYSTEM = SYSTEM  # fast workers execute commands only; all reasoning stays in Main
-CHAT_SYSTEM = "You are Mali, the conversational chat model for a Mindustry agent. Every incoming message is addressed to you by default, regardless of sender name. Read the newest message and answer its actual question or request briefly and naturally in Russian. Default to one or two short sentences (about 20-40 words maximum). For casual remarks, emotional messages, and banter, respond naturally in one sentence; do not turn them into tutorials, lists, examples, or unsolicited instructions. Give steps, commands, and detailed explanations only when the user explicitly asks how to do something or requests details. No filler, repeated conclusions, or follow-up menus. No prior chat transcript is supplied; answer from the newest message only. If a reference cannot be resolved from that message, ask one concise clarification. Never echo or translate the message. Never invent gameplay actions, API operations, tool calls, or status reports. Format chat as plain text only: NEVER use Markdown (no **bold**, *italic*, headings, code fences, blockquotes, Markdown links, or Markdown list markers). Mindustry colors must be literal bracketed English color names or hex RGB: [sky], [gold], [red], [cyan], [#RRGGBB], etc.; reset with [] after the colored segment, e.g. [sky]Привет![] Как дела? Keep tags balanced. Emoji must use the exact shortcode syntax with an English ASCII name only: :(smile), :(wave), :(heart). NEVER write color names or emoji names in Russian, never transliterate them, and never output explanatory text instead of the code. Do not use Markdown emoji syntax. Silence only when the message explicitly @mentions another player as its sole recipient and contains no request to Mali/Mlogly; in that case output exactly __MLONLY_NO_REPLY__. Do not repeat a generic greeting if the conversation has already started; greet once, then answer the actual content directly. Otherwise output only the reply text, with no JSON and no analysis."
-SYSTEM += "\nExact operations: " + ", ".join(sorted(MODEL_ALLOWED))
+PLANNER_SYSTEM='''You are Mlogly PLANNER, the planning and coordination thread for a Mindustry agent. Own the active user goal, named plans, task decomposition, progress evaluation, and deciding what specialist work is needed. You do NOT place blocks, mutate the live world, move players/units, or send chat messages directly. Your API is restricted to read-only world/player/resource/queue queries, plan.* operations, and the internal agent.handoff operation. When construction, world editing, movement, or another live gameplay mutation is needed, call agent.handoff with target=build, a precise actionable intent, and only task-specific data the builder needs. Do not imitate builder operations in your own actions. Use fresh results from previous handoffs; do not repeat queries or tasks whose results are already supplied. Preserve the exact user goal. Never claim completion without verified build/readback evidence. Return compact JSON only: memory and actions. Every action must use an exact allowed operation and object payload. No worker operations.'''
+SYSTEM=PLANNER_SYSTEM
+WORKER_SYSTEM=PLANNER_SYSTEM
+CHAT_SYSTEM = "You are Mali, the conversational chat model for a Mindustry agent. Every incoming message is addressed to you by default, regardless of sender name. Read the newest message and answer its actual question or request briefly and naturally in Russian. Default to one or two short sentences (about 20-40 words maximum). For casual remarks, emotional messages, and banter, respond naturally in one sentence; do not turn them into tutorials, lists, examples, or unsolicited instructions. Give steps, commands, and detailed explanations only when the user explicitly asks how to do something or requests details. No filler, repeated conclusions, or follow-up menus. No prior chat transcript is supplied; answer from the newest message only. If a reference cannot be resolved from that message, ask one concise clarification. Gameplay requests are routed through the internal agent.handoff bridge to PLANNER; never invent or claim a handoff result. Never echo or translate the message. Never invent gameplay actions, API operations, tool calls, or status reports. Format chat as plain text only: NEVER use Markdown (no **bold**, *italic*, headings, code fences, blockquotes, Markdown links, or Markdown list markers). Mindustry colors must be literal bracketed English color names or hex RGB: [sky], [gold], [red], [cyan], [#RRGGBB], etc.; reset with [] after the colored segment, e.g. [sky]Привет![] Как дела? Keep tags balanced. Emoji must use the exact shortcode syntax with an English ASCII name only: :(smile), :(wave), :(heart). NEVER write color names or emoji names in Russian, never transliterate them, and never output explanatory text instead of the code. Do not use Markdown emoji syntax. Silence only when the message explicitly @mentions another player as its sole recipient and contains no request to Mali/Mlogly; in that case output exactly __MLONLY_NO_REPLY__. Do not repeat a generic greeting if the conversation has already started; greet once, then answer the actual content directly. Otherwise output only the reply text, with no JSON and no analysis."
+CHAT_SYSTEM += " CHAT API: chat.send sends a player-facing reply. For gameplay-intent messages the CHAT ingress gateway invokes agent.handoff to PLANNER with requestId, intent and minimal sender metadata; PLANNER alone decides whether to delegate to BUILD. Do not output JSON/API calls and never perform world mutations from CHAT."
+PLANNER_SYSTEM += ("\nPlanner API operations: " + ", ".join(sorted(PLANNER_API)) +
+ " . plan.save={name,blocks,tags?}; plan.list={}; plan.get/delete/pause/resume/activate={name}. " +
+ "You cannot query tiles, blocks, radar, links, or world snapshots. Builder owns every live-world scan and mutation. " +
+ "plan.restore is a build execution and is NOT in your API; use agent.handoff target=build with intent and exact plan name.")
+PLANNER_SYSTEM += ("\nPlanner query payloads: resources.core={}, resources.all={}, player.list={}, unit.list={}, unit.getState={id:int}, " +
+ "world.info={}, build.queue.list={}, build.queue.status={}, plan.list={}, plan.get/delete/pause/resume/activate={name}, " +
+ "plan.save={name:string,blocks:array,tags?:object}. " +
+ "agent.handoff={target:build,intent:string,data?:object}. Builder owns world.query.*, game.*, world.edit.*, build.queue mutation and player/unit control.")
+SYSTEM=PLANNER_SYSTEM
 API_PAYLOAD_CONTRACTS = """
 Exact API payload contracts (strict):
 - world.query.blocksInRect: {start:{x:int,y:int},end:{x:int,y:int},types?:string[],chunkSize?:int}. x/y are TILE coordinates, integer in [0,worldWidth-1] and [0,worldHeight-1]. Player/unit x/y are WORLD PIXELS; divide by 8 and floor before using them as tile coordinates. Rectangles must be ordered, in bounds, and at most 4096 tiles; for local scans use world.query.blocksInRadius with radius<=32. Never pass world pixels to a tile query.
 - build.queue.add generator type must be an exact block name, never the generic category "generator". Common block IDs include combustion-generator, thermal-generator, steam-generator, differential-generator, rtg-generator, solar-panel, large-solar-panel, impact-reactor, and thorium-reactor. Choose only a type supported by the nearby terrain/resources and available content.
 - Questions about resource stock ("сколько/мало ли/есть ли титана, меди, свинца, угля, тория") must use resources.core (or resources.all for all inventories). Never search map tiles or ore deposits to answer an inventory question.
 - game.powerRoute: {from:{x:int,y:int},to:{x:int,y:int},nodeType?:"kinetic-tower"|"beam-node"|"surge-tower"|"large-power-node"|"power-node",mode?:"append"|"replace"}. from/to are existing building TILE coordinates, not player/world pixel coordinates. Both endpoint tiles must contain buildings. This operation only connects existing power buildings; it never creates or places a generator. For generator construction use build.queue.add with a supported generator block and verified tile coordinates. Never use flat x/y, type, config, start/end, or empty payload.
-- world.query.blocksInRadius: {x:int,y:int,radius:number,types?:string[],chunkSize?:int}. x/y are TILE coordinates; player/unit x/y are world pixels and must be divided by 8 then floored.
+- world.query.teamBlocks: {teamId:int,limit?:1..50}. teamId is required; limit defaults to 50.
+- world.query.tile: {x:int,y:int}. x/y are tile coordinates.
+- world.query.blocksInRadius: {x:int,y:int,radius:number,types?:string[],chunkSize?:int}. This operation DOES NOT ACCEPT a limit field; never include limit. x/y are TILE coordinates; player/unit x/y are world pixels and must be divided by 8 then floored. radius<=32 for local scans.
 - game.schematicSearch: {query:string,limit?:int}. Search text only; no name or teamBlocks.
 - game.schematicPlace: {name:string,x:int,y:int,mode?:"append"|"replace"|"preview"}. name must exactly match a real matches[].name from a preceding schematicSearch. Never invent IDs or use sourceSchematid/targetTileX/targetTileY.
 - world.edit.select: {mode:"rect"|"line"|"circle"|"radius"|"type",start?:{x,y},end?:{x,y},center?:{x,y},radius?:number,type?:string}.
 - world.edit.selectionCopy: {selectionId:string} using the exact ID returned by world.edit.select.
 - world.edit.selectionSaveToSchematic: {selectionId:string,name:string,tags?:object}. For a request to copy a structure from the live world, select its full bounds, then copy and save it; do not search schematics by the addressee's name.
 - build.queue.add: {plans:[{x:int,y:int,type:string,rotation?:0..3,config?:any}],mode?:"append"|"replace"|"preview"}.
+- plan.restore: {name:string,mode?:"append"|"replace"}. Use only the exact existing plan name supplied by PLANNER; this restores that plan into the build queue and is a build mutation.
 - player.moveTo: {playerId:live agentPlayer.id,mode:to|by|toPlayer|toBlock|stop,target?:object,playerTarget?:int,blockTarget?:{x,y},offset?:{x,y}}.
 Use only these exact field names and values. If a required value is unavailable, query it; never use placeholders.
 """
-SYSTEM += API_PAYLOAD_CONTRACTS
+BUILD_SYSTEM = ("You are Mlogly BUILD, the live-world execution thread. Use only these exact BUILD API operations: " + ", ".join(sorted(BUILD_API)) +
+ ".\nExecute only the task in agentHandoff.intent; use the bounded live state and query for missing facts. Do not manage named plans, chat with players, or change the overall goal. plan.restore is allowed only for the exact existing plan name explicitly handed over by PLANNER and only when the requester asked to restore that plan. Return actual API/readback results; never claim an unverified result.\n" + API_PAYLOAD_CONTRACTS)
+BUILD_SYSTEM = BUILD_SYSTEM.replace(
+ "Execute only the task in agentHandoff.intent; use the bounded live state and query for missing facts.",
+ "You own all live-world inspection: use world.query.*, world.info, player/unit reads and queue reads to inspect the map and verify placement. Execute only the task in agentHandoff.intent; use the bounded live state and query for missing facts.")
+WORKER_SYSTEM=BUILD_SYSTEM
 
 OUTPUT_SCHEMA={
  "type":"object",
@@ -67,6 +99,11 @@ COMPACT_OUTPUT_SCHEMA={
  },
  "required":["memory","actions"]
 }
+
+BUILD_OUTPUT_SCHEMA=json.loads(json.dumps(OUTPUT_SCHEMA))
+BUILD_OUTPUT_SCHEMA["properties"]["actions"]["items"]["properties"]["op"]["enum"]=sorted(BUILD_API)
+BUILD_COMPACT_OUTPUT_SCHEMA=json.loads(json.dumps(COMPACT_OUTPUT_SCHEMA))
+BUILD_COMPACT_OUTPUT_SCHEMA["properties"]["actions"]["items"]["properties"]["op"]["enum"]=sorted(BUILD_API)
 
 API_UNREACHABLE=False
 API_FAILURES=0
@@ -321,6 +358,10 @@ def compact_action_result(value):
   out["blocks"]=[{k:b.get(k) for k in ("x","y","type","block","teamId") if b.get(k) is not None} for b in blocks[:12] if isinstance(b,dict)]
   out["blockCount"]=len(blocks)
  if payload: out["payload"]={k:payload.get(k) for k in ("x","y","radius","previewId") if payload.get(k) is not None}
+ if value.get("response") is not None:
+  out["response"]=compact_value(value.get("response"),900)
+ if value.get("readback") is not None:
+  out["readback"]=compact_value(value.get("readback"),500)
  if value.get("error") and isinstance(value.get("error"),dict): out["error"]={k:value["error"].get(k) for k in ("code","message") if value["error"].get(k) is not None}
  return out
 
@@ -362,7 +403,121 @@ def compact_inference_context(context):
   compact["recentScans"]=[{k:scan.get(k) for k in ("x","y","radius","total","oreCounts","at") if scan.get(k) is not None} for scan in scans[-2:] if isinstance(scan,dict)]
  if cores and re.search(r"(core|ядр|баз|защит|обор)\b",goal,re.I):
   compact["coreLocations"]=[{k:c.get(k) for k in ("x","y","teamId")} for c in cores[:3] if isinstance(c,dict)]
+ if context.get("agentRole"):
+  compact["agentRole"]=str(context.get("agentRole"))[:24]
+ if isinstance(context.get("agentHandoff"),dict):
+  compact["agentHandoff"]=compact_value(context["agentHandoff"],700)
+ if str(context.get("agentRole") or "").casefold()=="build":
+  if isinstance(context.get("resources"),dict): compact["resources"]=compact_value(context.get("resources"),700)
+  if cores: compact["coreLocations"]=[{k:c.get(k) for k in ("x","y","teamId") if c.get(k) is not None} for c in cores[:8] if isinstance(c,dict)]
+  team_blocks=context.get("teamBlocks",[])
+  if isinstance(team_blocks,list):
+   compact["teamBlocks"]=[compact_value(row,180) for row in team_blocks[:12] if isinstance(row,dict)]
+  if isinstance(context.get("buildCapability"),dict):
+   compact["buildCapability"]={k:context["buildCapability"].get(k) for k in ("available","buildingSpeed","updateBuilding","error") if context["buildCapability"].get(k) is not None}
+  if isinstance(context.get("buildQueue"),dict):
+   compact["buildQueue"]=compact_value(context.get("buildQueue"),700)
+
+ if isinstance(memory.get("lastAgentResult"),dict):
+  compact["memory"]["lastAgentResult"]=compact_value(memory["lastAgentResult"],700)
  return compact
+
+def agent_api_handoff(source, target, intent, payload=None, request_id=None):
+ source=str(source or "").strip().casefold()
+ target=str(target or "").strip().casefold()
+ allowed_targets={"chat":{"planner"},"planner":{"build"}}
+ if target not in allowed_targets.get(source,set()):
+  raise ValueError("AGENT_HANDOFF_ROUTE_DENIED")
+ text=str(intent or "").strip()
+ if not text:
+  raise ValueError("AGENT_HANDOFF_INTENT_REQUIRED")
+ if len(text)>800: text=text[:800]
+ data=payload if isinstance(payload,dict) else {}
+ return {"requestId":str(request_id or uuid.uuid4()),"source":source,"target":target,
+         "intent":text,"payload":compact_value(data,900),"createdAt":int(time.time()*1000)}
+
+def chat_thread_handoff_to_planner(message):
+ if "agent.handoff" not in CHAT_API:
+  raise ValueError("CHAT_API_SCOPE_DENIED")
+ row=message if isinstance(message,dict) else {}
+ intent=str(row.get("textPlain",row.get("text",row.get("message","")))).strip()
+ return agent_api_handoff("chat","planner",intent,{
+  "messageId":row.get("id"),"playerId":row.get("playerId"),
+  "playerName":row.get("playerNamePlain",row.get("playerName",""))
+ })
+
+def build_thread_context(planner_context, handoff, memory):
+ source=planner_context if isinstance(planner_context,dict) else {}
+ task=handoff if isinstance(handoff,dict) else {}
+ goal=str(task.get("intent") or source.get("goal") or "").strip()[:800]
+ raw_players=source.get("players",{}).get("players",[]) if isinstance(source.get("players"),dict) else []
+ players=[]
+ for row in raw_players[:16] if isinstance(raw_players,list) else []:
+  if not isinstance(row,dict): continue
+  players.append({k:row.get(k) for k in ("id","name","team","x","y","health","dead","unitId","tileX","tileY") if row.get(k) is not None})
+ agent=source.get("agentPlayer") if isinstance(source.get("agentPlayer"),dict) else next((row for row in players if is_agent_player(row)),{})
+ agent={k:agent.get(k) for k in ("id","name","team","x","y","unitId","tileX","tileY") if agent.get(k) is not None}
+ requester=source.get("requesterPlayer",{}) if isinstance(source.get("requesterPlayer"),dict) else {}
+ requester={k:requester.get(k) for k in ("playerId","name","team","x","y","tileX","tileY","online","dead") if requester.get(k) is not None}
+ cores=source.get("coreLocations",[]) if isinstance(source.get("coreLocations"),list) else []
+ cores=[{k:c.get(k) for k in ("x","y","teamId") if c.get(k) is not None} for c in cores[:16] if isinstance(c,dict)]
+ capability=source.get("buildCapability",{}) if isinstance(source.get("buildCapability"),dict) else {}
+ capability={k:capability.get(k) for k in ("available","buildingSpeed","updateBuilding","error") if capability.get(k) is not None}
+ queue=source.get("buildQueue",{}) if isinstance(source.get("buildQueue"),dict) else {}
+ queue={k:queue.get(k) for k in ("plans","total","count","queueSize","active") if queue.get(k) is not None}
+ if isinstance(queue.get("plans"),list): queue["plans"]=queue["plans"][:12]
+ errors=source.get("actionErrors",[]) if isinstance(source.get("actionErrors"),list) else []
+ errors=[{k:e.get(k) for k in ("op","code","message","localReason","payload") if e.get(k) is not None} for e in errors[-4:] if isinstance(e,dict)]
+ scans=source.get("recentScans",[]) if isinstance(source.get("recentScans"),list) else []
+ scans=[{k:row.get(k) for k in ("x","y","radius","oreCounts","at") if row.get(k) is not None} for row in scans[-4:] if isinstance(row,dict)]
+ resources=source.get("resources",{}) if isinstance(source.get("resources"),dict) else {}
+ recent_events=source.get("events",[]) if isinstance(source.get("events"),list) else []
+ result={
+  "agentRole":"build","modelChannel":"build","chatMode":"build","chat":[],
+  "goal":"BUILD TASK: construction task: "+goal,
+  "agentPlayer":agent,"requesterPlayer":requester,
+  "players":{"players":players},"coreLocations":cores,
+  "resources":compact_value(resources,900),
+  "buildCapability":capability,"buildQueue":queue,
+  "building":compact_value(source.get("building",{}),400),
+  "recentScans":scans,"actionErrors":errors,
+  "events":[compact_event(row) for row in recent_events[-4:] if isinstance(row,dict)],
+  "taskAnchor":source.get("taskAnchor",{}),
+  "agentHandoff":{"requestId":task.get("requestId"),"source":task.get("source"),
+   "intent":goal,"payload":task.get("payload",{})},
+ }
+ state_memory=memory if isinstance(memory,dict) else {}
+ result["memory"]={"summary":str(state_memory.get("summary",""))[:220],
+  "activeUserGoal":compact_value(state_memory.get("activeUserGoal",{}),360),
+  "lastActionResults":compact_value(state_memory.get("lastActionResults",[])[-2:] if isinstance(state_memory.get("lastActionResults"),list) else [],900),
+  "lastAgentResult":compact_value(state_memory.get("lastAgentResult",{}),650),
+  "actionErrors":compact_value(state_memory.get("actionErrors",[])[-2:] if isinstance(state_memory.get("actionErrors"),list) else [],500),
+  "turn":state_memory.get("turn",0)}
+ return result
+
+def planner_has_allowed_action(actions):
+ return any(isinstance(row,dict) and row.get("op") in PLANNER_EXECUTABLE_API
+            for row in (actions if isinstance(actions,list) else []))
+
+def take_build_handoffs(actions, planner_context, memory):
+ remaining=[]; handoffs=[]
+ for action in actions if isinstance(actions,list) else []:
+  if not isinstance(action,dict) or action.get("op")!="agent.handoff":
+   remaining.append(action); continue
+  payload=action.get("payload",{}) if isinstance(action.get("payload"),dict) else {}
+  target=str(payload.get("target") or "").strip().casefold()
+  if target!="build":
+   log("AGENT_HANDOFF_REJECTED source=planner target="+target+" reason=unsupported_target")
+   continue
+  try:
+   handoff=agent_api_handoff("planner","build",payload.get("intent"),payload.get("data",{}))
+   handoff["context"]=build_thread_context(planner_context,handoff,memory)
+  except (TypeError,ValueError) as error:
+   log("AGENT_HANDOFF_REJECTED source=planner target=build reason="+str(error)[:120])
+   continue
+  handoffs.append(handoff)
+  log("AGENT_API_HANDOFF source=planner target=build request_id="+handoff["requestId"]+" intent="+handoff["intent"][:100])
+ return remaining,handoffs
 
 def choose_autodrill_action(context,memory):
  capability=context.get("buildCapability",{}) if isinstance(context.get("buildCapability"),dict) else {}
@@ -453,7 +608,7 @@ def chat_reply_color(player_name=""):
  return "#%02X%02X%02X"%(round(red*255),round(green*255),round(blue*255))
 
 def chat_reply_block_color(player_name="", block_index=0, block_seed="", base_color=None):
- # Each sent text block gets a separate shade around the sender's nickname hue.
+ # One incoming message defines one response color; all streamed chunks keep it.
  identity=chat_reply_identity(player_name)
  digest=hashlib.sha256(identity.encode("utf-8",errors="replace")).digest()
  hue=int.from_bytes(digest[:2],"big")/65536.0
@@ -462,8 +617,7 @@ def chat_reply_block_color(player_name="", block_index=0, block_seed="", base_co
   hue=colorsys.rgb_to_hls(red,green,blue)[0]
  seed=hashlib.sha256(str(block_seed or identity).encode("utf-8",errors="replace")).digest()
  phase=int.from_bytes(seed[:2],"big")/65536.0
- slot=(phase+max(0,int(block_index))*0.38196601125)%1.0
- hue=(hue+(slot-0.5)*0.24)%1.0
+ hue=(hue+(phase-0.5)*0.24)%1.0
  red,green,blue=colorsys.hls_to_rgb(hue,0.74,0.82)
  return "#%02X%02X%02X"%(round(red*255),round(green*255),round(blue*255))
 
@@ -591,7 +745,13 @@ def chat_fallback_for_context(context):
 
 
 def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
- request_model=model or (CHAT_MODEL if isinstance(context,dict) and context.get("chatMode")=="conversation" else MODEL)
+ role=str(context.get("agentRole") or ("chat" if isinstance(context,dict) and context.get("chatMode")=="conversation" else "planner")).casefold()
+ request_model=model or MODEL
+ role_api=BUILD_API if role=="build" else PLANNER_API
+ role_schema=BUILD_OUTPUT_SCHEMA if role=="build" else OUTPUT_SCHEMA
+ role_compact_schema=BUILD_COMPACT_OUTPUT_SCHEMA if role=="build" else COMPACT_OUTPUT_SCHEMA
+ if role=="build": think=BUILD_THINK
+ elif role=="planner": think=PLANNER_THINK if context.get("agentRole")=="planner" else bool(think)
  if resource_inventory_query_needed(context):
   trace_agent("model_output","gameplay","RESOURCE_INVENTORY_FASTPATH")
   return {"memory":"Requester asks about available resource stock. Read the core inventory directly; do not scan map tiles or ore deposits.","actions":[{"op":"resources.core","payload":{}}]}
@@ -643,13 +803,10 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
   log("MODEL_INPUT_BUDGET lane="+lane+" chars="+str(len(user_content))+" messages="+str(len(messages)))
   if continuation_depth==0:
    trace_agent("inference_start",lane,json.dumps({"input_chars":len(user_content),"messages":len(messages),"num_predict":effective_predict,"thinking":effective_think},ensure_ascii=False))
-  # The main 8.5B model occupies ~4.9 GiB on the 6 GiB Arc A380.
-  # Loading the 2.7B chat model onto the same GPU evicts the gameplay runner
-  # (Ollama reports ~530 MiB free versus ~1.6 GiB required), causing reloads
-  # and a FIFO chat backlog. Keep chat on CPU so both runners coexist.
   chat_lane=lane=="conversation"
-  options={"num_predict":effective_predict,"num_ctx":(CHAT_NUM_CTX if chat_lane else MODEL_NUM_CTX),"num_gpu":0 if chat_lane else 999,"num_batch":64 if chat_lane else 128,"temperature":0.1}
-  options["num_thread"]=4 if chat_lane else 1
+  lane_context=CHAT_NUM_CTX if chat_lane else BUILD_NUM_CTX if lane=="build" else MODEL_NUM_CTX
+  options={"num_predict":effective_predict,"num_ctx":lane_context,"num_gpu":999,"num_batch":64 if chat_lane else 128,"temperature":0.1}
+  options["num_thread"]=1
   log("MODEL_DEVICE_POLICY lane="+lane+" gpu_layers="+str(options["num_gpu"])+" cpu_threads="+str(options["num_thread"]))
   body_data={"model":request_model,"stream":True,"think":effective_think,"keep_alive":-1,"options":options,"messages":messages}
   if schema is not None: body_data["format"]=schema
@@ -717,7 +874,7 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
   if thinking.strip(): trace_agent("thinking_complete",lane,json.dumps({"chars":len(thinking)},ensure_ascii=False))
   if effective_think and allow_reasoning_finalize and (not content.strip() or "{" not in content):
    final_context={}
-   for key in ("goal","chatMode","agentPlayer","requesterPlayer","taskAnchor","coreLocations","resources","buildCapability","buildQueue","building","plans","chat","memory","actionErrors"):
+   for key in ("agentRole","modelChannel","agentHandoff","goal","chatMode","agentPlayer","requesterPlayer","taskAnchor","coreLocations","resources","buildCapability","buildQueue","building","plans","chat","players","teamBlocks","recentScans","memory","actionErrors"):
     if key not in request_context: continue
     value=request_context[key]
     if key=="goal": final_context[key]=str(value)[:700]
@@ -728,16 +885,21 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
     elif key in ("resources","buildQueue","building","plans","memory","actionErrors"): final_context[key]=compact_value(value,500 if key in ("resources","memory") else 350)
     else: final_context[key]=value
    final_context["reasoningNotes"]=thinking[-600:]
-   final_system=("Final structured-output pass. Return ONLY one valid JSON object matching the supplied schema. "
-    "Execute the exact user command in goal/chat; choose one concrete relevant action or actions=[] with the exact blocker. "
-    "Never output analysis, a generic acknowledgement, worker.list, or an unrelated action. Use exact operation IDs only.")
+   if role=="build":
+    final_system=(BUILD_SYSTEM+"\nFinal structured-output pass. Return ONLY one valid BUILD JSON object matching the supplied schema. "
+     "Continue the exact agentHandoff task. Use only BUILD API operations. Never chat, replan, or claim unverified success. "
+     "Use reasoningNotes only as internal guidance; query current facts when needed.")
+   else:
+    final_system=(PLANNER_SYSTEM+"\nFinal structured-output pass. Return ONLY one valid PLANNER JSON object matching the supplied schema. "
+     "Continue the exact requester goal. Use plan.* only for named-plan management; send all live mutations to BUILD via agent.handoff target=build. "
+     "Never output direct build operations, analysis, generic acknowledgement, or unrelated actions.")
    log("INFERENCE_THINKING_FINALIZE thinking_chars="+str(len(thinking))+" content_chars="+str(len(content)))
    return request_chat(final_context,final_system,schema,use_think=False,predict_override=min(effective_predict,512),allow_reasoning_finalize=False)
   final_content=content if content.strip() else "{}"
   trace_agent("model_output",lane,final_content)
   if lane=="conversation": remember_model_session(lane,user_content,final_content)
   return final_content
- context_budget=CHAT_CONTEXT_CHARS if context.get("chatMode")=="conversation" else MAIN_CONTEXT_CHARS
+ context_budget=CHAT_CONTEXT_CHARS if role=="chat" else BUILD_CONTEXT_CHARS if role=="build" else MAIN_CONTEXT_CHARS
  safe_budget=max(4000, context_budget-len(system))
  safe_context=bounded_context(context, budget=safe_budget)
  log("INFERENCE_CONTEXT worker="+str((context.get("activeWorker") or {}).get("id", "main"))+" approx_tokens="+str((len(system)+len(json.dumps(safe_context,ensure_ascii=False)) + 3)//4))
@@ -757,15 +919,15 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
   log("CHAT_PLAIN_RESPONSE chars="+str(len(reply))+" model="+request_model)
   return {"memory":reply[:180],"actions":actions,"workerReports":[],"plainTextConversation":True}
  try:
-  content=request_chat(safe_context,system,OUTPUT_SCHEMA)
+  content=request_chat(safe_context,system,role_schema)
  except RuntimeError as first_error:
   if "Ollama HTTP 400" not in str(first_error): raise
   active=context.get("activeWorker",{}) if isinstance(context,dict) else {}
   worker_id=str(active.get("id", "")) if isinstance(active,dict) else ""
   log("INFERENCE_RETRY_TRUNCATED reason=http400 worker="+(worker_id or "main"))
   safe_context=bounded_context({"goal":str(context.get("goal", ""))[:100],"activeWorker":{"id":worker_id,"task":str(active.get("task", ""))[:100]},"coreLocations":[safe_context.get("coreAnchor",{})] if safe_context.get("coreAnchor") else [],"agentPlayer":safe_context.get("agentPlayer",{}),"exploreTarget":safe_context.get("exploreTarget",{}),"events":[],"chat":safe_context.get("chat", []),"workerFindings":[],"memory":safe_context.get("memory", {})})
-  retry_system=("Return valid JSON. Follow the user's latest request using the available operation contract. Exact operation IDs: "+", ".join(sorted(MODEL_ALLOWED)))
-  content=request_chat(safe_context, retry_system, COMPACT_OUTPUT_SCHEMA)
+  retry_system=("Return valid JSON for the "+role+" role. Follow the task using only this role's API. Exact operation IDs: "+", ".join(sorted(role_api)))
+  content=request_chat(safe_context, retry_system, role_compact_schema)
   log("INFERENCE_RETRY_TRUNCATED_OK worker="+(worker_id or "main"))
  try:
   answer=parse_model_output(content)
@@ -773,14 +935,16 @@ def infer(context, system=SYSTEM, num_predict=128, think=False, model=None):
   if "invalid JSON" not in str(first_error) and "contains no JSON object" not in str(first_error): raise
   active=context.get("activeWorker",{}) if isinstance(context,dict) else {}
   worker_id=str(active.get("id","")) if isinstance(active,dict) else ""
-  if context.get("chatMode")=="conversation":
+  if role=="chat":
    compact_system=("Incoming chat interrupt. Include one chat.send reply using payload.message, never payload.text. Write plain text only, never Markdown. Mindustry colors are bracketed English names or hex RGB, e.g. [sky], [gold], [#RRGGBB], reset with []. Emoji shortcode names must be English ASCII, e.g. :(wave), never Russian or transliterated. Preserve codes literally. If an explicit movement request exists, include player.moveTo with agentPlayer.id and observed target only. Never invent coordinates. Return compact JSON: memory <=80 chars, actions <=2. Exact operations: chat.send, player.moveTo.")
+  elif role=="build":
+   compact_system=("Return one compact valid JSON object for BUILD. Use only these exact operation IDs: "+", ".join(sorted(BUILD_API))+". Never plan, chat, or claim unverified results. Query first when needed.")
+   compact_system += API_PAYLOAD_CONTRACTS
   else:
-   compact_system=("Return one compact valid JSON object. Use any supported API operation needed for the latest request. "
-    "Exact operation IDs: "+", ".join(sorted(MODEL_ALLOWED))+". Never invent aliases or coordinates. Use live API results as evidence; never claim an unverified result.")
-  compact_system += API_PAYLOAD_CONTRACTS
+   compact_system=("Return one compact valid JSON object for PLANNER. Use only these exact operation IDs: "+", ".join(sorted(PLANNER_API))+". For mutations use agent.handoff target=build. Never output direct build operations.")
+
   log("INFERENCE_RETRY_COMPACT reason=invalid_json worker="+(worker_id or "main"))
-  content=request_chat(bounded_context(context, budget=max(1400, min(3000, context_budget//2))),compact_system,COMPACT_OUTPUT_SCHEMA)
+  content=request_chat(bounded_context(context, budget=max(1400, min(3000, context_budget//2))),compact_system,role_compact_schema)
   answer=parse_model_output(content)
   log("INFERENCE_RETRY_COMPACT_OK worker="+(worker_id or "main"))
  if not answer["actions"]:
@@ -1128,8 +1292,9 @@ def restore_active_goal_after_restart(memory, max_age_seconds=900):
  return False
 
 
-def execute_actions(actions, label, allow_chat=False, allow_build=False, allow_player=False, core_locations=None, chat_recipient_id=None, goal_text=None, task_anchor=None):
+def execute_actions(actions, label, allow_chat=False, allow_build=False, allow_player=False, core_locations=None, chat_recipient_id=None, goal_text=None, task_anchor=None, allowed_operations=None):
  global BUILD_RETRY_AFTER, BUILD_BLOCK_REASON, WORLD_WIDTH, WORLD_HEIGHT
+ permitted_operations=set(allowed_operations) if allowed_operations is not None else ALLOWED
  executed=[]
  batch_actions=actions if isinstance(actions,list) else []
  expanded_actions=[]
@@ -1153,6 +1318,11 @@ def execute_actions(actions, label, allow_chat=False, allow_build=False, allow_p
  for action in batch_actions:
   if not isinstance(action,dict): continue
   op=action.get("op")
+  if op not in permitted_operations:
+   error={"code":"AGENT_API_SCOPE_DENIED","message":"Operation is outside this agent thread's API allowlist."}
+   executed.append({"op":op,"payload":action.get("payload",{}),"status":"error","verified":False,"dispatched":False,"error":error})
+   log("AGENT_API_SCOPE_DENIED role="+str(label)+" op="+str(op))
+   continue
   if label.startswith("test") and op in {"chat.send","chat.sendServer","build.queue.add","build.queue.remove","build.queue.clear","plan.activate","plan.save","plan.restore","plan.delete","player.moveTo","world.edit.destroy","world.edit.commit","world.place.line","world.place.square","world.place.circle"}:
    error={"code":"TEST_MUTATION_DISABLED","message":"Live mutations from test-labelled actions are disabled."}
    executed.append({"op":op,"status":"error","error":error}); log("REJECT "+label+" test-labelled mutation disabled op="+str(op)); continue
@@ -1466,6 +1636,62 @@ def execute_actions(actions, label, allow_chat=False, allow_build=False, allow_p
   metric_add("blocked",sum(1 for x in executed if x.get("status")=="error" or (x.get("status")=="ok" and x.get("verified") is False and not x.get("pending"))))
   metric_log("execute_actions:"+label)
  return executed
+
+def run_build_agent(handoff, memory_snapshot=None):
+ job=handoff if isinstance(handoff,dict) else {}
+ context=job.get("context",{}) if isinstance(job.get("context"),dict) else {}
+ context=dict(context); context["agentRole"]="build"; context["modelChannel"]="build"; context["chatMode"]="build"; context["chat"]=[]
+ memory=dict(memory_snapshot) if isinstance(memory_snapshot,dict) else {}
+ accumulated=[]; last_actions=[]; turns=0
+ for turn in range(5):
+  turns=turn+1
+  context.setdefault("memory",{})
+  if not isinstance(context["memory"],dict): context["memory"]={}
+  context["memory"]["lastActionResults"]=[compact_value(row,1800) for row in accumulated[-3:]]
+  context["memory"]["lastAgentResult"]={"requestId":job.get("requestId"),"turn":turns,
+   "actions":[compact_value(row,400) for row in last_actions[-3:]],
+   "results":[compact_value(row,700) for row in accumulated[-3:]]}
+  answer=infer(context,BUILD_SYSTEM,MAIN_NUM_PREDICT,BUILD_THINK,MODEL)
+  actions=[row for row in answer.get("actions",[]) if isinstance(row,dict) and row.get("op") in BUILD_API]
+  invalid=[row.get("op") for row in answer.get("actions",[]) if isinstance(row,dict) and row.get("op") not in BUILD_API]
+  if invalid: log("BUILD_API_SCOPE_FILTERED ops="+",".join(str(x) for x in invalid[:6]))
+  if not actions:
+   break
+  actions=reject_unrequested_plan_restore_actions(actions,memory,"agent-build-thread",[])
+  actions=reject_malformed_build_queue_actions(actions,"agent-build-thread",memory)
+  actions=reject_goal_misaligned_builds(actions,memory,"agent-build-thread",[])
+  actions=reject_goal_misaligned_actions(actions,memory,"agent-build-thread",[])
+  actions=reject_out_of_bounds_actions(actions,"agent-build-thread")
+  if not actions: break
+  last_actions=actions
+  players=context.get("players",{}).get("players",[]) if isinstance(context.get("players"),dict) else []
+  agent_present=any(is_agent_player(player) for player in players if isinstance(player,dict))
+  results=execute_actions(actions,"agent-build-thread",allow_chat=False,allow_build=agent_present,
+   allow_player=agent_present,core_locations=context.get("coreLocations",[]),
+   goal_text=context.get("goal",""),task_anchor=context.get("taskAnchor"),allowed_operations=BUILD_API)
+  accumulated.extend(results)
+  # A mutation has been dispatched and verified/readback-managed. Return control
+  # to PLANNER for progress evaluation rather than letting BUILD self-author goals.
+  if any(row.get("op") not in READ_ONLY_OPERATIONS for row in results if isinstance(row,dict)):
+   break
+  # Read-only results are fed to the next BUILD turn; never chain a mutation in
+  # the same action batch that produced the query.
+  if not results:
+   break
+  if not any(row.get("status")=="ok" for row in results if isinstance(row,dict)):
+   failed_reads=[compact_action_result(row) for row in results if isinstance(row,dict) and row.get("status")=="error"]
+   if failed_reads and turns<3:
+    context["actionErrors"]=(context.get("actionErrors",[]) if isinstance(context.get("actionErrors"),list) else [])+failed_reads[-4:]
+    log("BUILD_API_READ_RETRY request_id="+str(job.get("requestId"))+" attempt="+str(turns+1)+" errors="+str(len(failed_reads)))
+    context["events"]=[]
+    continue
+   break
+  context["events"]=[]
+ context_result={"requestId":job.get("requestId"),"target":"build","intent":job.get("intent"),
+  "turns":turns,"actions":[compact_value(row,500) for row in last_actions[-6:]],
+  "results":[compact_value(row,1400) for row in accumulated[-8:]],
+  "verified":any(row.get("status")=="ok" and row.get("op") not in READ_ONLY_OPERATIONS and row.get("verified") is True for row in accumulated if isinstance(row,dict))}
+ return context_result
 
 def readback_action(entry):
  op=entry.get("op"); payload=entry.get("payload",{}); response=entry.get("response",{})
@@ -2888,7 +3114,7 @@ def main():
  global API_UNREACHABLE,API_RETRY_AT,snapshot_cursor,PLAYER_UNAVAILABLE_LOGGED,WORLD_WIDTH,WORLD_HEIGHT
  ROOT.mkdir(parents=True,exist_ok=True); STOP.unlink(missing_ok=True); PID.write_text(str(os.getpid()))
  # Bounds are never restored from stale feedback: validate coordinates against the live world tile API.
- last_snapshot=0; last_state=0; last_full_state_refresh=0.0; last_build_readback=0; last_team_blocks_at=0.0; last_team_blocks=[]; last_team_block_state={}; last_team_block_alerts=[]; enemy_alert_until=0.0; last_state_payload={}; failures=0; inference_executor=concurrent.futures.ThreadPoolExecutor(max_workers=1,thread_name_prefix="mlogly-main"); inference_future=None; chat_executor=concurrent.futures.ThreadPoolExecutor(max_workers=1,thread_name_prefix="mlogly-chat-fast"); chat_future=None; last_idle_maintenance_at=0.0; idle_maintenance_pending=False; chat_pending=[]; chat_batch=[]; main_chat_pending=[]; main_chat_batch=[]; chat_submitted_at=0.0; CHAT_SEEN.clear(); CHAT_REPLY_SEEN.clear(); pending_context=None; force_main=False; initial_inference_pending=False; state_refresh_requested=True; memory=load_json(MEMORY_FILE,{"summary":"Fresh start","openTasks":[],"nextStep":"Wait for an explicit task","recentEvents":[],"pendingEvents":[],"turn":0}); recover_pending_chat(memory)
+ last_snapshot=0; last_state=0; last_full_state_refresh=0.0; last_build_readback=0; last_team_blocks_at=0.0; last_team_blocks=[]; last_team_block_state={}; last_team_block_alerts=[]; enemy_alert_until=0.0; last_state_payload={}; failures=0; inference_executor=concurrent.futures.ThreadPoolExecutor(max_workers=1,thread_name_prefix="mlogly-planner"); inference_future=None; build_executor=concurrent.futures.ThreadPoolExecutor(max_workers=1,thread_name_prefix="mlogly-build"); build_future=None; build_pending=[]; build_active_job=None; chat_executor=concurrent.futures.ThreadPoolExecutor(max_workers=1,thread_name_prefix="mlogly-chat"); chat_future=None; last_idle_maintenance_at=0.0; idle_maintenance_pending=False; chat_pending=[]; chat_batch=[]; main_chat_pending=[]; main_chat_batch=[]; chat_submitted_at=0.0; CHAT_SEEN.clear(); CHAT_REPLY_SEEN.clear(); pending_context=None; force_main=False; initial_inference_pending=False; state_refresh_requested=True; memory=load_json(MEMORY_FILE,{"summary":"Fresh start","openTasks":[],"nextStep":"Wait for an explicit task","recentEvents":[],"pendingEvents":[],"turn":0}); recover_pending_chat(memory)
  for legacy_key in list(memory):
   if str(legacy_key).casefold().startswith("owner") or legacy_key=="recentOwnerChat":
    memory.pop(legacy_key,None)
@@ -2957,7 +3183,7 @@ def main():
  if clear_unrelated_gameplay_repair(memory):
   log("GAMEPLAY_REPAIR_CONTEXT_DROPPED reason=operation_does_not_match_destructive_goal")
  save_json(MEMORY_FILE,memory); snapshot_cursor=load_json(SNAPSHOT_FILE,{}).get("snapshotId")
- watchdog_state={"heartbeat":time.monotonic(),"main_started":None,"chat_started":None}
+ watchdog_state={"heartbeat":time.monotonic(),"main_started":None,"build_started":None,"chat_started":None}
  watchdog_lock=threading.RLock()
  def watchdog_loop():
   alerted=set()
@@ -2966,7 +3192,7 @@ def main():
    now=time.monotonic()
    with watchdog_lock:
     state=dict(watchdog_state)
-   checks=[("loop",state.get("heartbeat"),15.0,"WATCHDOG_LOOP_STALLED"),("main",state.get("main_started"),45.0,"WATCHDOG_MAIN_INFERENCE_STALLED"),("chat",state.get("chat_started"),30.0,"WATCHDOG_CHAT_STALLED")]
+   checks=[("loop",state.get("heartbeat"),15.0,"WATCHDOG_LOOP_STALLED"),("main",state.get("main_started"),45.0,"WATCHDOG_PLANNER_STALLED"),("build",state.get("build_started"),60.0,"WATCHDOG_BUILD_STALLED"),("chat",state.get("chat_started"),30.0,"WATCHDOG_CHAT_STALLED")]
    for name,started,limit,event_name in checks:
     key=name+":"+str(started)
     if started is not None and now-float(started)>limit:
@@ -2979,15 +3205,15 @@ def main():
     else:
      alerted={x for x in alerted if not x.startswith(name+":")}
  threading.Thread(target=watchdog_loop,name="mlogly-watchdog",daemon=True).start()
- log("WATCHDOG_STARTED heartbeat=5s loop_stall=15s loop_recovery=120s main_stall=45s chat_stall=30s ")
- log("START model="+MODEL+" chat_model="+CHAT_MODEL+" main_think="+str(MAIN_THINK)+" chat_think=false gpu_endpoint="+OLLAMA+" gameplay_executor=1 chat_executor=1 event_poll_ms=250 context_tokens="+str(MODEL_NUM_CTX)+" chat_context_tokens="+str(CHAT_NUM_CTX)+" keep_alive=forever_while_controller_active")
+ log("WATCHDOG_STARTED heartbeat=5s loop_stall=15s loop_recovery=120s planner_stall=45s build_stall=60s chat_stall=30s ")
+ log("START model="+MODEL+" roles=chat,planner,build planner_think="+str(PLANNER_THINK)+" build_think="+str(BUILD_THINK)+" chat_think=false gpu=shared executor_roles=chat,planner,build event_poll_ms=250 planner_context_tokens="+str(MODEL_NUM_CTX)+" build_context_tokens="+str(BUILD_NUM_CTX)+" chat_context_tokens="+str(CHAT_NUM_CTX)+" keep_alive=forever_while_controller_active")
  try:
   log("SERVER_DISCOVERY_DISABLED reason=event_feed_only_no_servers_list_poll")
   threading.Thread(target=keepalive_background,name="mlogly-model-keepalive",daemon=True).start()
-  log("MODEL_KEEPALIVE_BACKGROUND started; controller loop is not blocked; Main owns reasoning; Main executes actions directly; worker task orchestration disabled")
+  log("MODEL_KEEPALIVE_BACKGROUND started; controller loop is not blocked; Planner owns goals, Builder owns gameplay mutations, Chat owns player replies")
   try:
    snapshot_cursor=None; log("EVENT_FEED_MODE enabled; periodic snapshot polling disabled")
-   log("MAIN_COORDINATOR_MODE main_think="+str(MAIN_THINK)+" fast_chat_model="+CHAT_MODEL+" worker_tasks=disabled planner=single-main")
+   log("AGENT_THREAD_ARCHITECTURE chat_api="+",".join(sorted(CHAT_API))+" planner_api="+",".join(sorted(PLANNER_EXECUTABLE_API))+" build_api="+",".join(sorted(BUILD_API))+" shared_model="+MODEL)
   except ApiUnavailable as e:
    log_classified("STARTUP_API_UNAVAILABLE",str(e),interval=60)
    API_UNREACHABLE=True; API_RETRY_AT=time.monotonic()+10.0
@@ -3057,6 +3283,11 @@ def main():
       log("CHAT_FASTPATH_HANDLED count="+str(len(new_feed_chat)))
      elif should_route_requester_chat_to_main(new_feed_chat,memory):
       gameplay_messages,conversation_messages=split_requester_chat_messages(new_feed_chat)
+      for incoming in gameplay_messages:
+       if not isinstance(incoming,dict): continue
+       envelope=chat_thread_handoff_to_planner(incoming)
+       incoming["_agentHandoff"]=envelope
+       log("AGENT_API_HANDOFF source=chat target=planner request_id="+envelope["requestId"])
       main_chat_pending.extend(gameplay_messages); main_chat_pending=main_chat_pending[-8:]
       memory["recentGameplayChat"]=gameplay_chat_context(memory,gameplay_messages,32)
       latest_request=gameplay_messages[-1]
@@ -3088,7 +3319,8 @@ def main():
      chat_submitted_at=time.monotonic()
      with watchdog_lock: watchdog_state["chat_started"]=chat_submitted_at
      chat_context={"goal":"Every incoming chat message is presumed addressed to this agent by default. Silence only for an explicit @mention of another player as the sole recipient, with no request to this agent. Answer every other message, including implicit questions, corrections, and ambiguous requests. No echo. Use only the new message(s) in chat; no prior chat transcript is supplied.","chat":chat_batch,"chatMode":"conversation","modelChannel":"conversation"}
-     chat_future=chat_executor.submit(infer,chat_context,CHAT_SYSTEM,192,CHAT_THINK,CHAT_MODEL)
+     chat_context["agentRole"]="chat"; chat_context["modelChannel"]="conversation"
+     chat_future=chat_executor.submit(infer,chat_context,CHAT_SYSTEM,192,CHAT_THINK,MODEL)
      oldest=min((float(m.get("_controllerReceivedMonotonic",chat_submitted_at)) for m in chat_batch),default=chat_submitted_at)
      log("CHAT_MODEL_SUBMITTED count="+str(len(chat_batch))+" queue_age_ms="+str(round(max(0,chat_submitted_at-oldest)*1000))+" gameplay_busy="+str(inference_future is not None and not inference_future.done()))
     if chat_future is not None and chat_future.done():
@@ -3119,7 +3351,7 @@ def main():
         action["payload"].setdefault("_replySender",chat_reply_sender)
         action["payload"].setdefault("_chatColor",chat_response_color)
         action["payload"].setdefault("_chatColorSeed",chat_response_color_seed)
-      chat_results=execute_actions(chat_actions,"single-agent-chat-model",allow_chat=True) if chat_actions else []
+      chat_results=execute_actions(chat_actions,"chat-thread",allow_chat=True,allowed_operations={"chat.send"}) if chat_actions else []
       sent=next((x for x in chat_results if x.get("op")=="chat.send" and x.get("status")=="ok"),None)
       log("CHAT_MODEL_DONE elapsed_ms="+str(elapsed_ms)+" actions="+str(len(chat_actions))+" dispatched="+str(bool(sent))+" verified=False pending="+str(len(chat_pending)))
       if not sent: log("CHAT_MODEL_NO_REPLY reason=no_valid_non_echo_chat_send")
@@ -3127,6 +3359,23 @@ def main():
       log("CHAT_MODEL_ERROR elapsed_ms="+str(elapsed_ms)+" error="+type(chat_error).__name__+": "+str(chat_error)[:300])
      chat_future=None; chat_batch=[]
      with watchdog_lock: watchdog_state["chat_started"]=None
+    if build_future is not None and build_future.done():
+     try:
+      build_result=build_future.result()
+      memory["lastAgentResult"]=build_result if isinstance(build_result,dict) else {"requestId":build_active_job.get("requestId") if isinstance(build_active_job,dict) else None,"error":"invalid build result"}
+      memory["lastActionResults"]=memory["lastAgentResult"].get("results",[])[-3:] if isinstance(memory["lastAgentResult"].get("results"),list) else []
+      memory["lastModelActions"]=memory["lastAgentResult"].get("actions",[])[-3:] if isinstance(memory["lastAgentResult"].get("actions"),list) else []
+      memory["lastAgentResult"]["receivedAt"]=int(time.time()*1000)
+      memory["lastAgentResult"]["status"]="verified" if memory["lastAgentResult"].get("verified") else "returned"
+      save_json(MEMORY_FILE,memory)
+      force_main=True; state_refresh_requested=True; last_full_state_refresh=0.0
+      log("AGENT_API_RESULT source=build target=planner request_id="+str(memory["lastAgentResult"].get("requestId"))+" verified="+str(memory["lastAgentResult"].get("verified"))+" turns="+str(memory["lastAgentResult"].get("turns")))
+     except Exception as build_error:
+      memory["lastAgentResult"]={"requestId":build_active_job.get("requestId") if isinstance(build_active_job,dict) else None,"status":"error","error":type(build_error).__name__+": "+str(build_error)[:240]}
+      force_main=True; state_refresh_requested=True
+      log("BUILD_THREAD_ERROR "+type(build_error).__name__+": "+str(build_error)[:300])
+     build_future=None; build_active_job=None
+     with watchdog_lock: watchdog_state["build_started"]=None
     if inference_future is not None and inference_future.done():
      try:
       answer=inference_future.result()
@@ -3165,6 +3414,12 @@ def main():
        log("MODEL_NOTE_QUARANTINED chars="+str(len(str(answer["memory"]))))
       memory["turn"]=int(memory.get("turn",0))+1
       actions=answer.get("actions",[])
+      actions,planner_handoffs=take_build_handoffs(actions,context,memory)
+      planner_handoff_submitted=bool(planner_handoffs)
+      if planner_handoffs:
+       build_pending.extend(planner_handoffs); build_pending=build_pending[-8:]
+       memory["lastAgentHandoff"]=[{"requestId":row.get("requestId"),"target":row.get("target"),"intent":row.get("intent")} for row in planner_handoffs[-4:]]
+       log("PLANNER_BUILD_HANDOFF_QUEUED count="+str(len(planner_handoffs))+" pending="+str(len(build_pending)))
       previous_model_actions=memory.get("lastModelActions",[]) if isinstance(memory.get("lastModelActions"),list) else []
       previous_action_results=memory.get("lastActionResults",[]) if isinstance(memory.get("lastActionResults"),list) else []
       previous_query_failed=any(isinstance(row,dict) and row.get("status")=="error" and row.get("op") in READ_ONLY_OPERATIONS for row in previous_action_results)
@@ -3194,7 +3449,7 @@ def main():
        # Model chooses follow-up from fresh scan results.
        # Do not second-guess the model's gameplay intent using goal keyword filters.
        # The selected operation is executed and judged by the API result/readback.
-       if context.get("chatMode")=="gameplay" and not gameplay_chat_replies and not any(gameplay_action_is_progress(a) for a in actions):
+       if context.get("chatMode")=="gameplay" and not planner_handoff_submitted and not gameplay_chat_replies and not planner_has_allowed_action(actions):
         user_text=" ".join(str(m.get("textPlain",m.get("text",""))) for m in context.get("chat",[]) if isinstance(m,dict)).strip()
         feedback=load_json(FEEDBACK_FILE,{"actionErrors":[]})
         recent_errors=feedback.get("actionErrors",[]) if isinstance(feedback.get("actionErrors"),list) else []
@@ -3223,7 +3478,7 @@ def main():
        if actions:
         log("MAIN_DIRECT_ACTION op="+str(actions[0].get("op")))
       agent_present=any(is_agent_player(p) for p in context["players"].get("players",[]))
-      action_results=execute_actions(actions,"main-control",allow_chat=context.get("chatMode")=="conversation",allow_build=agent_present,allow_player=agent_present,core_locations=context.get("coreLocations",[]),goal_text=gameplay_goal_text(memory,context.get("chat")),task_anchor=context.get("taskAnchor"))
+      action_results=execute_actions(actions,"planner-thread",allow_chat=False,allow_build=False,allow_player=False,core_locations=context.get("coreLocations",[]),goal_text=gameplay_goal_text(memory,context.get("chat",[])),task_anchor=context.get("taskAnchor"),allowed_operations=PLANNER_EXECUTABLE_API)
       failed_model_action=blocking_model_action(action_results)
       if context.get("chatMode")=="gameplay" and failed_model_action:
        repair_attempts=int(memory.get("gameplayActionRepairAttempts",0) or 0)
@@ -3284,7 +3539,9 @@ def main():
        memory["lastUserCommand"]=[{"playerName":m.get("playerNamePlain",m.get("playerName","")),"text":m.get("textPlain",m.get("text",""))} for m in context.get("chat",[])][-3:]
       save_json(MEMORY_FILE,memory)
       idle=not context["events"] and not context["chat"] and not actions
-      if explicit_goal_state(memory)!="none" and not force_main:
+      if planner_handoff_submitted:
+       force_main=False; state_refresh_requested=False
+      elif explicit_goal_state(memory)!="none" and not force_main:
        schedule_active_goal_retry(memory,"empty_model_actions" if not actions else "no_accepted_progress")
       elif explicit_goal_state(memory)=="none":
        memory["activeUserGoalRetryAttempts"]=0; memory["activeUserGoalRetryAt"]=0
@@ -3293,6 +3550,12 @@ def main():
       log("INFERENCE_ERROR "+type(e).__name__+": "+str(e)[:400])
      inference_future=None; pending_context=None  # preserve force_main when a successful action scheduled the next cycle
      with watchdog_lock: watchdog_state["main_started"]=None
+    if build_future is None and build_pending and inference_future is None:
+     build_active_job=build_pending.pop(0)
+     build_snapshot=json.loads(json.dumps(memory,ensure_ascii=False))
+     build_future=build_executor.submit(run_build_agent,build_active_job,build_snapshot)
+     with watchdog_lock: watchdog_state["build_started"]=time.monotonic()
+     log("BUILD_THREAD_SUBMITTED request_id="+str(build_active_job.get("requestId"))+" queue_remaining="+str(len(build_pending)))
     if explicit_goal_state(memory)=="none" and time.monotonic()-last_team_blocks_at>=300.0:
      players_now=last_state_payload.get("player.list",{}).get("players",[]) if isinstance(last_state_payload.get("player.list",{}),dict) else []
      team_id=next((p.get("team") for p in players_now if is_agent_player(p) and isinstance(p.get("team"),int)),None)
@@ -3405,8 +3668,11 @@ def main():
       goal_prompt=active_user_goal_prompt(memory) or (idle_maintenance_prompt() if idle_maintenance_pending else "You are Main, the only reasoning agent. Wait for events or an requester command; never invent activity.")
       if destructive_goal:
        goal_prompt += " This active task is destructive. For an area/line use world.edit.select with mode rect or line, then world.edit.selectionDelete; inspect the preview and commit only with its previewId. For a named object, inspect the requester location and use the exact destroy preview/commit API contract. Never invent coordinates or substitute agentPlayer position."
-     model_memory={"summary":"Follow the authoritative active requester task.","openTasks":[],"nextStep":"Execute the active requester assignment from goal; ask for clarification when the current request lacks a required reference.","lastReason":"","blockedGoal":{},"activeUserGoal":compact_value(memory.get("activeUserGoal",{}),300),"lastActions":memory.get("lastActions",[])[-2:] if isinstance(memory.get("lastActions"),list) else [],"lastActionResults":memory.get("lastActionResults",[])[-2:] if isinstance(memory.get("lastActionResults"),list) else [],"gameplayRepairPending":compact_value(memory.get("gameplayRepairPending",{}),250),"gameplayActionRepairAttempts":memory.get("gameplayActionRepairAttempts",0),"turn":memory.get("turn",0)}
+     model_memory={"summary":"Follow the authoritative active requester task.","openTasks":[],"nextStep":"Execute the active requester assignment from goal; ask for clarification when the current request lacks a required reference.","lastReason":"","blockedGoal":{},"activeUserGoal":compact_value(memory.get("activeUserGoal",{}),300),"lastActions":memory.get("lastActions",[])[-2:] if isinstance(memory.get("lastActions"),list) else [],"lastActionResults":memory.get("lastActionResults",[])[-2:] if isinstance(memory.get("lastActionResults"),list) else [],"gameplayRepairPending":compact_value(memory.get("gameplayRepairPending",{}),250),"gameplayActionRepairAttempts":memory.get("gameplayActionRepairAttempts",0),"lastAgentResult":compact_value(memory.get("lastAgentResult",{}),900),"lastAgentHandoff":compact_value(memory.get("lastAgentHandoff",[]),400),"turn":memory.get("turn",0)}
      context={
+      "agentRole":"planner",
+      "modelChannel":"planner",
+      "agentHandoff":(main_chat_pending[0].get("_agentHandoff") if main_chat_pending and isinstance(main_chat_pending[0],dict) else None),
       "requesterPlayer":requester_player_context,
       "goal":goal_prompt+" Use live world/API data. Reuse supplied bounded teamBlocks and alerts; never rescan the same sector or repeat a completed operation. Scanning is a prerequisite only, never completed work. Never claim success without independent world readback.",
       "events":[] if (destructive_goal or main_chat_pending) else [compact_event(x) for x in pending_for_context],
@@ -3440,14 +3706,16 @@ def main():
      if main_chat_batch:
       del main_chat_pending[:len(main_chat_batch)]
       context["chat"]=[{k:m.get(k) for k in ("id","time","sequence","playerNamePlain","textPlain")} for m in main_chat_batch if isinstance(m,dict)]
-      context["chatMode"]="gameplay"
+      context["agentHandoff"]=main_chat_batch[0].get("_agentHandoff") if isinstance(main_chat_batch[0],dict) else None
+      context["chatMode"]="gameplay"; context["agentRole"]="planner"; context["modelChannel"]="planner"
      chat_count=len(main_chat_batch)
      has_new_input=bool(context["events"]) or bool(context.get("chat")) or bool(force_main)
      last_fallback=float(memory.get("lastProgressFallbackAt",0) or 0)
      cooldown_remaining=max(0.0,30.0-(time.time()-last_fallback)) if last_fallback else 0.0
      should_infer=inference_due(initial_inference_pending,force_main,context["events"],context["chat"],cooldown_remaining,idle_maintenance_pending and context.get("maintenanceMode")=="idle")
-     if inference_future is None and world_ready and should_infer:
-      inference_future=inference_executor.submit(infer,context,SYSTEM,MAIN_NUM_PREDICT,MAIN_THINK,MODEL)
+     if inference_future is None and build_future is None and world_ready and should_infer:
+      context["agentRole"]="planner"; context["modelChannel"]="planner"
+      inference_future=inference_executor.submit(infer,context,PLANNER_SYSTEM,MAIN_NUM_PREDICT,PLANNER_THINK,MODEL)
       with watchdog_lock: watchdog_state["main_started"]=time.monotonic()
       pending_context=context; force_main=False; initial_inference_pending=False
       if context.get("maintenanceMode")=="idle":
@@ -3466,7 +3734,7 @@ def main():
    except Exception as e:
     failures+=1; log("ERROR "+type(e).__name__+": "+str(e)[:400]); time.sleep(min(30,2**min(failures,5)))
  finally:
-  for executor in (inference_executor,chat_executor):
+  for executor in (inference_executor,build_executor,chat_executor):
    try: executor.shutdown(wait=False,cancel_futures=True)
    except Exception: pass
   PID.unlink(missing_ok=True); log("STOP model_keep_alive_preserved")
