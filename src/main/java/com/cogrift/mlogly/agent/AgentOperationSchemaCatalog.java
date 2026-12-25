@@ -278,6 +278,13 @@ public final class AgentOperationSchemaCatalog {
 
         add("servers.list","http-json","none",false,true,schema(List.of(),props()),response(List.of("servers","catalogReady"),props("servers",array(objectAny(),256),"catalogReady",bool())));
         add("servers.join","http-json","always",false,true,"admin",schema(List.of("id"),props("id",str(128),"asPlayerName",str(64),"password",str(128))),response(List.of("ok","sessionId"),props("ok",bool(),"sessionId",str(128))));
+        add("servers.setReconnectTarget","http-json","always",false,true,"admin",
+            schema(List.of("id"),props("id",str(128),"enabled",bool(true))),
+            response(List.of("ok","target","enabled","state"),props("ok",bool(),"target",str(128),"enabled",bool(),"state",str(32))));
+        add("servers.reconnectStatus","http-json","none",false,true,schema(List.of(),props()),
+            response(List.of("enabled","target","connected","connecting","attempts","nextRetryMs"),
+                props("enabled",bool(),"target",nullableString(128),"connected",bool(),"connecting",bool(),
+                    "attempts",integer(0,100,null),"nextRetryMs",integer(0,null,null))));
         add("servers.leave","http-json","always",false,true,"admin",schema(List.of("sessionId"),props("sessionId",str(128))),response(List.of("ok"),props("ok",bool())));
         add("servers.launch","http-json","always",false,true,"admin",schema(List.of("mode"),props("mode",objectWith("type","string","enum",List.of("singleplayer","host","join")),"map",str(128),"port",integer(1,65535,null),"difficulty",str(32),"mods",array(str(128),128))),response(List.of("ok","serverId"),props("ok",bool(),"serverId",str(128),"address",str(256))));
         add("servers.stop","http-json","always",false,true,"admin",schema(List.of("serverId"),props("serverId",str(128))),response(List.of("ok"),props("ok",bool())));

@@ -13,11 +13,11 @@ class AgentOperationSchemaCatalogTest {
     @Test
     void publishesOneVersionedContractForEveryHttpAndWebSocketOperation() {
         Map<String, Object> all = AgentOperationSchemaCatalog.describeAll();
-        assertEquals(173, all.size());
+        assertEquals(175, all.size());
         assertTrue(all.containsKey("core.cancelTask"));
         assertTrue(all.containsKey("core.getTaskStatus"));
         assertTrue(all.containsKey("world.query.teamBlocks"));
-        assertEquals(169, AgentOperationSchemaCatalog.httpOperations().size());
+        assertEquals(171, AgentOperationSchemaCatalog.httpOperations().size());
         assertTrue(all.keySet().containsAll(AgentOperationSchemaCatalog.httpOperations()));
         assertEquals(1, AgentOperationSchemaCatalog.VERSION);
         assertEquals(7, AgentOperationSchemaCatalog.namespaces().get("debug").size());
@@ -147,6 +147,11 @@ class AgentOperationSchemaCatalogTest {
         assertTrue(AgentOperationSchemaCatalog.validateResponse("servers.list", Map.of("servers", List.of(), "catalogReady", false)).valid());
         assertFalse(AgentOperationSchemaCatalog.validateResponse("servers.list", Map.of("servers", List.of())).valid());
         assertTrue(valid("servers.join", Map.of("id", "remote-1")));
+        assertTrue(valid("servers.setReconnectTarget", Map.of("id", "31.76.108.228:6001")));
+        assertTrue(valid("servers.setReconnectTarget", Map.of("id", "example.org", "enabled", false)));
+        assertTrue(AgentOperationSchemaCatalog.validateResponse("servers.reconnectStatus",
+            Map.of("enabled", true, "target", "example.org:6567", "connected", false,
+                "connecting", true, "attempts", 2, "nextRetryMs", 3000)).valid());
         assertTrue(valid("admin.kick", Map.of("playerId", 4, "reason", "test")));
         assertTrue(valid("admin.ban", Map.of("ip", "127.0.0.1")));
         assertTrue(valid("admin.runCommand", Map.of("command", "status")));
