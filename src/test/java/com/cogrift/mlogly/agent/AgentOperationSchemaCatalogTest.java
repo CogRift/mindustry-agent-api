@@ -13,15 +13,16 @@ class AgentOperationSchemaCatalogTest {
     @Test
     void publishesOneVersionedContractForEveryHttpAndWebSocketOperation() {
         Map<String, Object> all = AgentOperationSchemaCatalog.describeAll();
-        assertEquals(175, all.size());
+        assertEquals(176, all.size());
         assertTrue(all.containsKey("core.cancelTask"));
         assertTrue(all.containsKey("core.getTaskStatus"));
         assertTrue(all.containsKey("world.query.teamBlocks"));
-        assertEquals(171, AgentOperationSchemaCatalog.httpOperations().size());
+        assertTrue(all.containsKey("world.query.blockCatalog"));
+        assertEquals(172, AgentOperationSchemaCatalog.httpOperations().size());
         assertTrue(all.keySet().containsAll(AgentOperationSchemaCatalog.httpOperations()));
         assertEquals(1, AgentOperationSchemaCatalog.VERSION);
         assertEquals(7, AgentOperationSchemaCatalog.namespaces().get("debug").size());
-        assertEquals(35, AgentOperationSchemaCatalog.namespaces().get("world").size());
+        assertEquals(36, AgentOperationSchemaCatalog.namespaces().get("world").size());
         assertEquals(4, AgentOperationSchemaCatalog.namespaces().get("config").size());
         assertEquals(2, AgentOperationSchemaCatalog.namespaces().get("display").size());
         assertNotNull(AgentOperationSchemaCatalog.revision());
@@ -88,9 +89,15 @@ class AgentOperationSchemaCatalogTest {
         assertTrue(valid("player.list", Map.of("team", 1)));
         assertTrue(valid("player.get", Map.of("id", 0)));
         assertFalse(valid("player.get", Map.of()));
+        Map<?, ?> playerGet = (Map<?, ?>) AgentOperationSchemaCatalog.describe("player.get");
+        Map<?, ?> playerGetResponse = (Map<?, ?>) playerGet.get("responseSchema");
+        assertTrue(((Map<?, ?>) playerGetResponse.get("properties")).containsKey("movementTargetPlayerId"));
         assertTrue(valid("player.moveTo", Map.of("playerId", 1, "mode", "to", "target", Map.of("x", 10, "y", 20))));
         assertTrue(valid("player.moveTo", Map.of("playerId", 1, "mode", "to", "target", Map.of("kind", "tile", "x", 370, "y", 537))));
         assertTrue(valid("player.moveTo", Map.of("playerId", 1, "mode", "to", "target", Map.of("kind", "player", "id", 27943506))));
+        Map<?, ?> moveTo = (Map<?, ?>) AgentOperationSchemaCatalog.describe("player.moveTo");
+        Map<?, ?> moveResponse = (Map<?, ?>) moveTo.get("responseSchema");
+        assertTrue(((Map<?, ?>) moveResponse.get("properties")).containsKey("targetPlayerId"));
         assertTrue(valid("player.moveTo", Map.of("playerId", 1, "mode", "by", "target", Map.of("x", -10, "y", 2))));
         assertTrue(valid("player.moveTo", Map.of("playerId", 1, "mode", "by", "target", Map.of("x", 1.5, "y", -2.5))));
         assertTrue(valid("player.moveTo", Map.of("playerId", 1, "mode", "to", "target", Map.of("x", -10, "y", -20))));

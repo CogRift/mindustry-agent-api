@@ -1,20 +1,22 @@
 package com.cogrift.mlogly;
 
 import arc.ApplicationListener;
+import arc.Input;
 import arc.Core;
 import arc.Events;
 import arc.files.Fi;
 import arc.util.CommandHandler;
 import arc.util.Log;
 import arc.input.KeyCode;
+import arc.input.KeyboardDevice;
 import com.cogrift.mlogly.agent.AgentHttpServer;
 import com.cogrift.mlogly.agent.AgentApiV1;
 import com.cogrift.mlogly.agent.AgentTraceBuffer;
 import com.cogrift.mlogly.testing.HeadlessTestFixtures;
-import com.cogrift.mlogly.ui.LogicEditorBridge;
 import com.cogrift.mlogly.ui.AgentActivityPanel;
 import mindustry.core.Version;
 import mindustry.game.EventType.ClientLoadEvent;
+import mindustry.input.Binding;
 import mindustry.mod.Mod;
 
 import java.io.IOException;
@@ -29,6 +31,9 @@ public final class MloglyAgentMod extends Mod {
     private String state = "not-started";
     private String failureCode = "";
     private int boundPort = -1;
+    private final PlayerListFocusGuard playerListFocusGuard = new PlayerListFocusGuard(
+        MloglyAgentMod::clearPlayerListInputState, MloglyAgentMod::clearKeyboardFocus
+    );
 
     @Override
     public void init() {
@@ -48,11 +53,9 @@ public final class MloglyAgentMod extends Mod {
             return;
         }
 
-        Events.on(ClientLoadEvent.class, event -> LogicEditorBridge.install(
-            () -> state,
-            () -> agentServer == null ? "" : agentServer.agentApiUrl(),
-            () -> agentServer == null ? java.util.List.of() : agentServer.commandDescriptors()
-        ));
+        // Run after SDL drains its input queue but before Mindustry consumes bindings.
+        Core.app.post(() -> Core.app.getListeners().insert(0, playerListFocusGuard));
+
 
         try {
             int port = configuredPort();
@@ -75,39 +78,6 @@ public final class MloglyAgentMod extends Mod {
                 public void update() {
                     if (traceBuffer != null) traceBuffer.sample();
                     if (activityPanel != null) activityPanel.update();
-                }
-
-                // Desktop focus changes can swallow the physical Tab key-up event.
-                // Mindustry's player-list binding is hold-based, so the scoreboard
-                // then remains open and subsequent Tab presses cannot close it.
-                @Override
-                public void pause() {
-                    releaseTabKey();
-                }
-
-                @Override
-                public void resume() {
-                    releaseTabKey();
-                }
-
-                private void releaseTabKey() {
-                    if (Core.input != null) {
-                        // Clear Arc's processed key binding state after a lost Tab key-up.
-                        Core.input.keyRelease(KeyCode.tab);
-                    }
-                    // Mindustry's scoreboard is hold-based; close a stale instance on
-                    // both focus loss and regain so it never opens by itself.
-                    if (mindustry.Vars.ui != null && mindustry.Vars.ui.listfrag != null) {
-                        try {
-                            Field visible = mindustry.ui.fragments.PlayerListFragment.class.getDeclaredField("visible");
-                            visible.setAccessible(true);
-                            if (visible.getBoolean(mindustry.Vars.ui.listfrag)) {
-                                mindustry.Vars.ui.listfrag.toggle();
-                            }
-                        } catch (ReflectiveOperationException failure) {
-                            Log.warn("[Mlogly] Could not close player list after focus change: @", failure.getClass().getSimpleName());
-                        }
-                    }
                 }
 
                 @Override
@@ -190,6 +160,24 @@ public final class MloglyAgentMod extends Mod {
                 failureCode.isEmpty() ? "none" : failureCode
             )
         );
+    }
+
+    private static void clearPlayerListInputState() {
+        if (Core.input == null) return;
+        try {
+            Field keyboardField = Input.class.getDeclaredField("keyboard");
+            keyboardField.setAccessible(true);
+            KeyboardDevice keyboard = (KeyboardDevice) keyboardField.get(Core.input);
+            KeyCode playerListKey = Binding.playerList.value == null
+                ? null : Binding.playerList.value.key;
+            PlayerListInputGuard.clearPendingInput(keyboard, playerListKey);
+        } catch (ReflectiveOperationException | RuntimeException failure) {
+            Log.warn("[Mlogly] Could not clear stale player-list input after focus transition: @", failure);
+        }
+    }
+
+    private static void clearKeyboardFocus() {
+        if (Core.scene != null) Core.scene.setKeyboardFocus(null);
     }
 
     private void startAiController() {

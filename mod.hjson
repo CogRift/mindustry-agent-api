@@ -1,7 +1,7 @@
 name: mlogly-agent
 displayName: Mlogly Agent
 author: CogRift
-description: Mlogly game-side Agent API provider with native schematic exchange and a lightweight built-in Logic Editor bridge.
+description: Mlogly Agent API provider with a built-in AI HUD activity panel and native schematic exchange.
 version: "0.3.0"
 minGameVersion: "160.5"
 main: com.cogrift.mlogly.MloglyAgentMod

@@ -115,6 +115,8 @@ public final class AgentApiV1 {
     private boolean agentBuildQueuePaused;
     private long lastBuildQueueReconcile;
     private final Map<Integer, Vec2> playerMoveTargets = new HashMap<>();
+    // Dynamic target-player tracking; the destination is refreshed every update tick.
+    private final Map<Integer, Integer> playerMoveTargetPlayers = new HashMap<>();
     private boolean autoBuildApproachActive;
     private final Map<String, SelectionState> worldSelections = new HashMap<>();
     private final List<Map<String,Object>> chatHistory = new ArrayList<>();
@@ -568,6 +570,7 @@ public final class AgentApiV1 {
             case "world.edit.cancel" -> cancelEdit(payload);
             case "world.info" -> worldInfo();
             case "world.query.tile" -> queryTile(payload);
+            case "world.query.blockCatalog" -> queryBlockCatalog(payload);
             case "world.query.blocksInRadius" -> queryBlocksInRadius(payload);
             case "world.query.radar" -> queryRadar(payload);
             case "world.query.teamBlocks" -> queryTeamBlocks(payload);
@@ -1188,7 +1191,18 @@ public final class AgentApiV1 {
 
     private Map<String,Object> listPlayers(Map<String,Object>payload){List<Map<String,Object>>players=new ArrayList<>();Integer team=payload.get("team") instanceof Number n?n.intValue():null;Groups.player.each(player->{if(team==null||player.team().id==team)players.add(playerDescriptor(player));});return AgentJson.object("players",players);}
     private Map<String,Object> getPlayer(Map<String,Object>payload){int id=requiredInt(payload.get("id"),"id");Player player=Groups.player.getByID(id);if(player==null)throw new ApiException("PLAYER_NOT_FOUND","Unknown player id",404,false);return playerDescriptor(player);}
-    private Map<String,Object> playerDescriptor(Player player){Unit unit=player.unit();Object controller=null,controlledBlock=null;if(unit!=null)try{Object c=unit.getClass().getMethod("controller").invoke(unit);controller=c==null?null:c.getClass().getSimpleName();}catch(ReflectiveOperationException ignored){}if(unit instanceof mindustry.gen.BlockUnitc blockUnit){Building building=blockUnit.tile();if(building!=null)controlledBlock=AgentJson.object("x",building.tileX(),"y",building.tileY(),"type",building.block.name,"id",building.id);}return AgentJson.object("id",player.id(),"name",player.name(),"team",player.team().id,"x",player.x,"y",player.y,"health",unit==null?null:unit.health,"maxHealth",unit==null?null:unit.maxHealth,"dead",player.dead(),"unitId",unit==null?null:unit.id,"controllerType",controller,"controlledBlock",controlledBlock);}
+    private Map<String,Object> playerDescriptor(Player player){Unit unit=player.unit();Object controller=null,controlledBlock=null;if(unit!=null)try{Object c=unit.getClass().getMethod("controller").invoke(unit);controller=c==null?null:c.getClass().getSimpleName();}catch(ReflectiveOperationException ignored){}if(unit instanceof mindustry.gen.BlockUnitc blockUnit){Building building=blockUnit.tile();if(building!=null)controlledBlock=AgentJson.object("x",building.tileX(),"y",building.tileY(),"type",building.block.name,"id",building.id);}Map<String,Object> descriptor=AgentJson.object("id",player.id(),"name",player.name(),"team",player.team().id,"x",player.x,"y",player.y,"health",unit==null?null:unit.health,"maxHealth",unit==null?null:unit.maxHealth,"dead",player.dead(),"unitId",unit==null?null:unit.id,"controllerType",controller,"controlledBlock",controlledBlock);Integer followed=playerMoveTargetPlayers.get(player.id());if(followed!=null)descriptor.put("movementTargetPlayerId",followed);return descriptor;}
+
+    private Player resolveMovementPlayerTarget(Map<String,Object> ref) {
+        Player found = null;
+        if (ref.get("id") instanceof Number n) found = Groups.player.getByID(n.intValue());
+        else if (ref.get("name") instanceof String name) {
+            String wanted = name.trim().toLowerCase(Locale.ROOT);
+            found = Groups.player.find(candidate -> candidate.name().equalsIgnoreCase(wanted));
+        }
+        if (found == null || found.dead()) throw new ApiException("TARGET_NOT_FOUND", "Player target is not online or is dead", 404, false);
+        return found;
+    }
 
     /** Resolves symbolic world references shared by movement and query operations. */
     private Vec2 resolveAbstractTarget(Map<String,Object> ref, Player requester) {
@@ -1199,13 +1213,7 @@ public final class AgentApiV1 {
             return new Vec2(tile.worldx(), tile.worldy());
         }
         if ("player".equals(kind)) {
-            Player found = null;
-            if (ref.get("id") instanceof Number n) found = Groups.player.getByID(n.intValue());
-            else if (ref.get("name") instanceof String name) {
-                String wanted = name.trim().toLowerCase(Locale.ROOT);
-                found = Groups.player.find(candidate -> candidate.name().equalsIgnoreCase(wanted));
-            }
-            if (found == null || found.dead()) throw new ApiException("TARGET_NOT_FOUND", "Player target is not online or is dead", 404, false);
+            Player found = resolveMovementPlayerTarget(ref);
             return new Vec2(found.x, found.y);
         }
         if ("unit".equals(kind)) {
@@ -1260,12 +1268,29 @@ public final class AgentApiV1 {
         String mode = requiredText(payload.get("mode"), "mode");
         if ("stop".equals(mode)) {
             playerMoveTargets.remove(player.id());
+            playerMoveTargetPlayers.remove(player.id());
             player.unit().vel.setZero();
             return AgentJson.object("ok", true, "moving", false, "x", player.x, "y", player.y);
         }
         float x = player.x, y = player.y;
+        Player followedPlayer = null;
         Map<String,Object> target = mapOrEmpty(payload.get("target")), offset = mapOrEmpty(payload.get("offset"));
-        if (target.get("kind") instanceof String) {
+        if ("player".equals(target.get("kind"))) {
+            Player targetPlayer = resolveMovementPlayerTarget(target);
+            if (Boolean.TRUE.equals(payload.get("follow"))) {
+                followedPlayer = targetPlayer;
+                x = targetPlayer.x; y = targetPlayer.y;
+            } else {
+                // A request to fly to a player is a one-shot approach, not implicit follow.
+                // Keep 128 world units (~16 tiles) of clearance. This is a one-shot
+                // rendezvous point, not an instruction to collide with or follow the player.
+                float dx = player.x - targetPlayer.x, dy = player.y - targetPlayer.y;
+                float length = (float)Math.sqrt(dx * dx + dy * dy);
+                if (length < 0.001f) { dx = 1f; dy = 0f; length = 1f; }
+                x = targetPlayer.x + dx / length * 128f;
+                y = targetPlayer.y + dy / length * 128f;
+            }
+        } else if (target.get("kind") instanceof String) {
             Vec2 resolved = resolveAbstractTarget(target, player);
             x = resolved.x; y = resolved.y;
         } else if ("to".equals(mode)) {
@@ -1275,9 +1300,18 @@ public final class AgentApiV1 {
             x += (float)requiredFiniteNumber(target.get("x"), "target.x");
             y += (float)requiredFiniteNumber(target.get("y"), "target.y");
         } else if ("toPlayer".equals(mode)) {
-            Player other = Groups.player.getByID(requiredInt(payload.get("playerTarget"), "playerTarget"));
-            if (other == null) throw new ApiException("PLAYER_NOT_FOUND", "Target player not found", 404, false);
-            x = other.x; y = other.y;
+            Player targetPlayer = Groups.player.getByID(requiredInt(payload.get("playerTarget"), "playerTarget"));
+            if (targetPlayer == null || targetPlayer.dead()) throw new ApiException("PLAYER_NOT_FOUND", "Target player not found or is dead", 404, false);
+            if (Boolean.TRUE.equals(payload.get("follow"))) {
+                followedPlayer = targetPlayer;
+                x = targetPlayer.x; y = targetPlayer.y;
+            } else {
+                float dx = player.x - targetPlayer.x, dy = player.y - targetPlayer.y;
+                float length = (float)Math.sqrt(dx * dx + dy * dy);
+                if (length < 0.001f) { dx = 1f; dy = 0f; length = 1f; }
+                x = targetPlayer.x + dx / length * 128f;
+                y = targetPlayer.y + dy / length * 128f;
+            }
         } else if ("toBlock".equals(mode)) {
             Map<String,Object> b = mapOrEmpty(payload.get("blockTarget"));
             mindustry.world.Tile tile = requireTile(requiredInt(b.get("x"), "blockTarget.x"), requiredInt(b.get("y"), "blockTarget.y"));
@@ -1286,9 +1320,13 @@ public final class AgentApiV1 {
             throw new ApiException("INVALID_ARGUMENT", "mode must be to, by, toPlayer, toBlock or stop", 400, false);
         }
         x += (float)numberOrZero(offset.get("x")); y += (float)numberOrZero(offset.get("y"));
+        if (followedPlayer == null) playerMoveTargetPlayers.remove(player.id());
+        else playerMoveTargetPlayers.put(player.id(), followedPlayer.id());
         playerMoveTargets.put(player.id(), new Vec2(x, y));
-        return AgentJson.object("ok", true, "moving", true, "x", player.x, "y", player.y,
-            "targetX", x, "targetY", y, "movement", "continuous-unit-control");
+        Map<String,Object> response = AgentJson.object("ok", true, "moving", true, "x", player.x, "y", player.y,
+            "targetX", x, "targetY", y, "movement", followedPlayer == null ? "continuous-unit-control" : "follow-player");
+        if (followedPlayer != null) response.put("targetPlayerId", followedPlayer.id());
+        return response;
     }
 
     private boolean isBuildPlanPlaceableAtExecution(BuildPlan plan, Player player) {
@@ -1303,11 +1341,29 @@ public final class AgentApiV1 {
         Player player = Vars.player;
         if (player == null || player.dead() || player.unit() == null) {
             playerMoveTargets.clear();
+            playerMoveTargetPlayers.clear();
             autoBuildApproachActive = false;
             return;
         }
         Unit unit = player.unit();
+        Integer followedPlayerId = playerMoveTargetPlayers.get(player.id());
         Vec2 destination = playerMoveTargets.get(player.id());
+        if (followedPlayerId != null) {
+            Player followed = Groups.player.getByID(followedPlayerId);
+            if (followed == null || followed.dead()) {
+                playerMoveTargetPlayers.remove(player.id());
+                playerMoveTargets.remove(player.id());
+                unit.approach(new Vec2());
+                if (unit.vel.len2() <= 0.01f) unit.vel.setZero();
+                return;
+            }
+            if (destination == null) {
+                destination = new Vec2(followed.x, followed.y);
+                playerMoveTargets.put(player.id(), destination);
+            } else {
+                destination.set(followed.x, followed.y);
+            }
+        }
         float stopDistance = 5f;
         if (destination == null && !Vars.state.rules.infiniteResources && player.isBuilder()
             && unit.updateBuilding() && unit.plans() != null && unit.plans().size > 0) {
@@ -1351,7 +1407,8 @@ public final class AgentApiV1 {
             // Brake with the native acceleration model; never snap velocity to zero.
             unit.approach(new Vec2());
             if (unit.vel.len2() <= 0.01f) {
-                if (playerMoveTargets.remove(player.id()) != null || autoBuildApproachActive) unit.vel.setZero();
+                // Keep following after catching up; static destinations are consumed once reached.
+                if (followedPlayerId == null && (playerMoveTargets.remove(player.id()) != null || autoBuildApproachActive)) unit.vel.setZero();
                 autoBuildApproachActive = false;
             }
             return;
@@ -2273,6 +2330,31 @@ public final class AgentApiV1 {
             "sandbox",mode==mindustry.game.Gamemode.sandbox,
             "attackMode",rules!=null&&rules.attackMode,"pvp",rules!=null&&rules.pvp,
             "infiniteResources",rules!=null&&rules.infiniteResources,"editor",rules!=null&&rules.editor);
+    }
+
+    private Map<String,Object> queryBlockCatalog(Map<String,Object> payload) {
+        requireWorld();
+        String query = String.valueOf(payload.getOrDefault("query", "")).trim().toLowerCase(Locale.ROOT);
+        int limit = boundedInt(payload.get("limit"), 100, 1, 200, "limit");
+        List<Map<String,Object>> blocks = new ArrayList<>();
+        try {
+            Object values = Vars.content.getClass().getMethod("blocks").invoke(Vars.content);
+            if (values instanceof Iterable<?> iterable) for (Object value : iterable) {
+                if (!(value instanceof mindustry.world.Block block) || block.name == null) continue;
+                String localized = block.localizedName == null ? block.name : block.localizedName;
+                if (!query.isEmpty() && !block.name.toLowerCase(Locale.ROOT).contains(query)
+                    && !localized.toLowerCase(Locale.ROOT).contains(query)) continue;
+                blocks.add(AgentJson.object("name", block.name, "localizedName", localized,
+                    "id", (int) block.id, "size", block.size, "health", block.health,
+                    "category", block.category == null ? null : block.category.name()));
+            }
+        } catch (ReflectiveOperationException error) {
+            throw new ApiException("BLOCK_CATALOG_UNAVAILABLE", "Mindustry block catalog could not be read", 503, true);
+        }
+        blocks.sort(Comparator.comparing(row -> String.valueOf(row.get("localizedName")), String.CASE_INSENSITIVE_ORDER));
+        int total = blocks.size();
+        if (blocks.size() > limit) blocks = new ArrayList<>(blocks.subList(0, limit));
+        return AgentJson.object("blocks", List.copyOf(blocks), "total", total, "returned", blocks.size(), "query", query);
     }
 
     private Map<String, Object> queryTile(Map<String, Object> payload) {
