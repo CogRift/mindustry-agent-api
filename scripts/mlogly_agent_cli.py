@@ -79,12 +79,23 @@ def parse_cli_arguments(tokens: list[str]) -> dict[str, Any]:
                 value = scalar(tokens[i])
             else:
                 value = True
+        explicit_array = key.endswith("[]")
+        if explicit_array:
+            key = key[:-2]
+            if not key:
+                raise ValueError("empty array field name")
         singular_flag = key in SINGULAR_FLAGS
         key = SINGULAR_FLAGS.get(key, key)
         if key in ("plans", "blocks", "ids", "players", "events", "tags", "links", "items", "liquids", "points", "coordinates") and isinstance(value, str) and "=" in value:
             value = _parse_record(value)
-        if singular_flag and key in ("plans", "blocks", "ids", "players", "events", "links", "items", "liquids", "points", "coordinates"):
-            payload.setdefault(key, []).append(value)
+        if explicit_array or (singular_flag and key in ("plans", "blocks", "ids", "players", "events", "links", "items", "liquids", "points", "coordinates")):
+            cursor=payload
+            path_parts=key.split(".")
+            for part in path_parts[:-1]:
+                child=cursor.get(part)
+                if not isinstance(child,dict): child={}; cursor[part]=child
+                cursor=child
+            cursor.setdefault(path_parts[-1],[]).append(value)
         else:
             _path_set(payload, key, value)
         i += 1
@@ -115,13 +126,17 @@ def _flatten_value(key: str, value: Any, parts: list[str]) -> None:
             _flatten_value(f"{key}.{child_key}", child_value, parts)
         return
     if isinstance(value, list):
-        singular = next((name for name, plural in SINGULAR_FLAGS.items() if plural == key), key)
+        singular = next((name for name, plural in SINGULAR_FLAGS.items() if plural == key), None)
         for item in value:
-            if isinstance(item, dict):
-                record = ",".join(f"{name}={json.dumps(v,ensure_ascii=False,separators=(',',':')) if isinstance(v,(dict,list)) else str(v)}" for name, v in item.items())
-                parts.extend((f"--{singular}", shlex.quote(record)))
+            if singular is not None:
+                if isinstance(item, dict):
+                    record = ",".join(f"{name}={json.dumps(v,ensure_ascii=False,separators=(',',':')) if isinstance(v,(dict,list)) else str(v)}" for name, v in item.items())
+                    parts.extend((f"--{singular}", shlex.quote(record)))
+                else:
+                    parts.extend((f"--{singular}", _quote(item)))
             else:
-                parts.extend((f"--{singular}", _quote(item)))
+                # Preserve arbitrary schema-defined arrays such as build.patchProgram.edits.
+                parts.extend((f"--{key}[]", _quote(item)))
         return
     parts.extend((f"--{key}", _quote(value)))
 
@@ -130,7 +145,8 @@ def format_cli_command(operation: str, payload: dict[str, Any] | None = None) ->
         raise ValueError("invalid operation name")
     parts = [operation]
     for key, value in (payload or {}).items():
-        _flatten_value(str(key), value, parts)
+        flag_key = "meta" if key == "_agentMeta" else str(key)
+        _flatten_value(flag_key, value, parts)
     return " ".join(parts)
 
 def parse_cli_command(line: str) -> tuple[str, dict[str, Any]]:

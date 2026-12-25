@@ -1340,21 +1340,36 @@ public final class AgentApiV1 {
         }
         if (destination == null) {
             if (autoBuildApproachActive) {
-                unit.vel.setZero();
-                autoBuildApproachActive = false;
+                unit.approach(new Vec2());
+                if (unit.vel.len2() <= 0.01f) autoBuildApproachActive = false;
             }
             return;
         }
         float dx = destination.x - unit.x, dy = destination.y - unit.y;
         float distance = (float)Math.sqrt(dx * dx + dy * dy);
         if (distance <= stopDistance) {
-            if (playerMoveTargets.remove(player.id()) != null || autoBuildApproachActive) unit.vel.setZero();
-            autoBuildApproachActive = false;
+            // Brake with the native acceleration model; never snap velocity to zero.
+            unit.approach(new Vec2());
+            if (unit.vel.len2() <= 0.01f) {
+                if (playerMoveTargets.remove(player.id()) != null || autoBuildApproachActive) unit.vel.setZero();
+                autoBuildApproachActive = false;
+            }
             return;
         }
-        // Follow the target at the unit's native top speed instead of accelerating from rest every tick.
-        float movementSpeed = unit.speed() * 1.10f;
-        unit.vel.set(dx / distance * movementSpeed, dy / distance * movementSpeed);
+        float desiredAngle = (float)Math.toDegrees(Math.atan2(dy, dx));
+        unit.rotation = arc.math.Angles.moveToward(unit.rotation, desiredAngle,
+            unit.type.rotateSpeed * arc.util.Time.delta);
+        float maxSpeed = unit.speed();
+        float effectiveAcceleration = Math.max(0.001f, unit.type.accel * Math.max(0.01f, maxSpeed));
+        float brakingDistance = maxSpeed * maxSpeed / (2f * effectiveAcceleration);
+        float remainingDistance = Math.max(0f, distance - stopDistance);
+        float desiredSpeed = maxSpeed;
+        if (remainingDistance <= brakingDistance) {
+            desiredSpeed = Math.min(maxSpeed, (float)Math.sqrt(2f * effectiveAcceleration * remainingDistance));
+        }
+        Vec2 desiredVelocity = new Vec2(dx, dy).setLength(desiredSpeed);
+        if (remainingDistance <= brakingDistance) unit.approach(desiredVelocity);
+        else unit.moveAt(desiredVelocity);
     }
 
     private Map<String,Object> respawnPlayer(Map<String,Object>payload){Player player=Groups.player.getByID(requiredInt(payload.get("playerId"),"playerId"));if(player==null)throw new ApiException("PLAYER_NOT_FOUND","Unknown player id",404,false);if(!player.dead())throw new ApiException("PLAYER_NOT_DEAD","Player is not dead",409,false);mindustry.world.blocks.storage.CoreBlock.CoreBuild core=null;if(payload.get("coreBlock") instanceof Map<?,?> raw){Map<String,Object>b=mapOrEmpty(raw);mindustry.world.Tile tile=requireTile(requiredInt(b.get("x"),"coreBlock.x"),requiredInt(b.get("y"),"coreBlock.y"));if(tile.build instanceof mindustry.world.blocks.storage.CoreBlock.CoreBuild c)core=c;else throw new ApiException("CORE_NOT_FOUND","Specified tile is not a core",400,false);}else core=player.bestCore();if(core==null)throw new ApiException("CORE_NOT_FOUND","No core available for respawn",409,false);Call.playerSpawn(core.tile,player);return AgentJson.object("ok",true,"pos",AgentJson.object("x",core.tileX(),"y",core.tileY()));}
